@@ -44,8 +44,10 @@ jobs:
             exit 1
           fi
           # The credentials go through a helper that reads the environment, so they are never
-          # part of a command line or of the saved configuration of the clone.
-          git -c credential.helper='!f() { echo "username=${TIMEPERIOD_GIT_USER:-x-token-auth}"; echo "password=${TIMEPERIOD_GIT_TOKEN}"; }; f' \
+          # part of a command line or of the saved configuration of the clone. The empty helper
+          # comes first: it takes away the helpers of the machine, which would keep the token
+          # after the clone (the credential manager of the Windows runners).
+          git -c credential.helper= -c credential.helper='!f() { echo "username=${TIMEPERIOD_GIT_USER:-x-token-auth}"; echo "password=${TIMEPERIOD_GIT_TOKEN}"; }; f' \
             clone --quiet --depth 1 --branch develop \
             https://bitbucket.org/siwuerthphoenix/timeperiod.git siwuerthphoenix-timeperiod
       - name: Install the system libraries the build needs
