@@ -67,12 +67,14 @@ pub fn minimal() -> (Value, Value) {
 }
 
 /// A test case that opens a page in the browser.
+#[cfg_attr(not(windows), expect(dead_code, reason = "only the tests that start a run use it, and a run starts on Windows first"))]
 pub fn page(url: &str) -> (Value, Value) {
     testcase(vec![json!({"id": "n2", "type": "web.goto", "inputs": {"url": {"value": url}}})])
 }
 
 /// A test case with the file parameter `data`: it gives the file to a page, which shows the name
 /// and the text of the file, and checks that they are `expected`.
+#[cfg_attr(not(windows), expect(dead_code, reason = "only the tests that start a run use it, and a run starts on Windows first"))]
 pub fn giving_file(expected: &str) -> (Value, Value) {
     let page = "data:text/html,<input type=file aria-label=Data><p></p><script>document.querySelector('input').addEventListener('change', async (event) => { \
                 const file = event.target.files[0]; document.querySelector('p').textContent = file.name + ': ' + await file.text(); });</script>";
@@ -87,11 +89,13 @@ pub fn giving_file(expected: &str) -> (Value, Value) {
 
 /// The bytes of the file of a test case. The runtime writes the file, started as the user of the
 /// test: only the runtime knows the format.
+#[cfg_attr(not(windows), expect(dead_code, reason = "only the tests that start a run use it, and a run starts on Windows first"))]
 pub async fn archive(definition: (Value, Value)) -> Vec<u8> {
     archive_requiring(definition, "").await
 }
 
 /// The bytes of the file of a test case with this `requirements.txt`; an empty text is no file.
+#[cfg_attr(not(windows), expect(dead_code, reason = "only the tests that start a run use it, and a run starts on Windows first"))]
 pub async fn archive_requiring((testcase, layout): (Value, Value), requirements: &str) -> Vec<u8> {
     let folder = std::env::temp_dir().join(format!("alyvix-archive-test-{}", uuid::Uuid::new_v4().simple()));
     tokio::fs::create_dir(&folder).await.unwrap();

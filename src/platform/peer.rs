@@ -312,7 +312,7 @@ mod imp {
         Ok(Peer {
             pid,
             account: AccountId(row.uid),
-            image: PathBuf::from(image),
+            image,
             started: start_time(pid)?,
             is_admin: row.uid == 0,
         })
