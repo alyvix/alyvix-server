@@ -22,18 +22,12 @@
 #                                `alyvix-server` (docs/containers.md, "The license"). Without it
 #                                the scheduler starts no run: the check leaves out the scheduled
 #                                runs and says so with a warning.
-#
-# The job is long (a release build and two images), so it starts only when the container files
-# change, or by hand.
 
 name: Containers
 
 on:
   push:
     branches: [main]
-    paths:
-      - packaging/**
-      - .github/workflows/containers.yml
   workflow_dispatch:
 
 permissions:

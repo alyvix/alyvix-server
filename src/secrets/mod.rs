@@ -151,6 +151,13 @@ impl SecretKey {
             _ => return None,
         })
     }
+
+    /// The key of a file of the store, from its relative path without the extension. The file
+    /// name is the path with its extension replaced, so the file of `pki/internal_ca.key` has
+    /// lost its `.key`.
+    fn of_file(relative: &str) -> Option<Self> {
+        if relative == "pki/internal_ca" { Some(Self::InternalCaKey) } else { Self::parse(relative) }
+    }
 }
 
 pub struct SecretStore {
@@ -272,7 +279,7 @@ impl SecretStore {
                 } else if path.extension().is_some_and(|ext| ext == EXTENSION) {
                     let relative = path.strip_prefix(&self.root).unwrap_or(&path).with_extension("");
                     let relative = relative.to_string_lossy().replace('\\', "/");
-                    keys.extend(SecretKey::parse(&relative));
+                    keys.extend(SecretKey::of_file(&relative));
                 }
             }
         }
@@ -513,10 +520,14 @@ mod tests {
     fn rotation_keeps_every_value() {
         let (_dir, mut store) = TempStore::new();
         store.put(SecretKey::AgentPassword(1), "one").unwrap();
+        // Its path ends with an extension of its own, which the file name does not keep.
+        store.put(SecretKey::InternalCaKey, "key of the authority").unwrap();
+        assert_eq!(store.list().unwrap(), vec![SecretKey::AgentPassword(1), SecretKey::InternalCaKey]);
         let old_id = store.primary.id.clone();
         let new_id = store.rotate(&mut |_, _| Ok(())).unwrap();
         assert_ne!(old_id, new_id);
         assert_eq!(store.get(SecretKey::AgentPassword(1)).unwrap().unwrap().expose(), "one");
+        assert_eq!(store.get(SecretKey::InternalCaKey).unwrap().unwrap().expose(), "key of the authority");
     }
 
     #[test]
