@@ -12,9 +12,9 @@
 use std::collections::HashMap;
 
 use chrono::{DateTime, TimeDelta, Utc};
-use opentelemetry::metrics::{Meter, MeterProvider as _};
 use opentelemetry::trace::{Span as _, Status, TraceContextExt, Tracer, TracerProvider as _};
 use opentelemetry::{Context, KeyValue};
+use opentelemetry_proto::tonic::metrics::v1::{Gauge, Metric, NumberDataPoint, metric, number_data_point};
 use sea_orm::{ActiveEnum, ConnectionTrait, DbErr, EntityTrait, QuerySelect};
 use uuid::Uuid;
 
@@ -216,37 +216,56 @@ where
     }
 }
 
-/// A point of the duration gauge for each measure that was executed. A measure that was not
-/// executed has no duration, and no point.
-pub fn record_measures(meter: &Meter, stored: &StoredRun) {
-    let gauge = meter.f64_gauge(DURATION_GAUGE).with_unit("ms").with_description("The duration of a measure of a run").build();
+/// A point of the duration gauge for each measure that was executed, at the moment when the
+/// measure started: the time of its line of the line protocol. A measure that was not executed
+/// has no duration, and no point.
+pub fn duration_points(stored: &StoredRun) -> Vec<NumberDataPoint> {
     let run = &stored.run;
-    for span in stored.measures() {
-        let Some(duration_us) = span.duration_us else { continue };
-        let mut attributes = vec![
-            KeyValue::new("measure", span.name.clone()),
-            KeyValue::new("item_ref", span.item_ref.clone()),
-            KeyValue::new("testcase", stored.testcase.clone()),
-            KeyValue::new("testcase_id", run.testcase_id.to_string()),
-            KeyValue::new("tenant", stored.tenant.clone()),
-            KeyValue::new("status", span.status.to_value()),
-        ];
-        attributes.extend(run.location.clone().map(|location| KeyValue::new("location", location)));
-        if !span.iteration.is_empty() {
-            attributes.push(KeyValue::new("iteration", span.iteration.join("/")));
-        }
-        gauge.record(duration_us as f64 / 1000.0, &attributes);
-    }
+    stored
+        .measures()
+        .filter_map(|span| {
+            let duration_us = span.duration_us?;
+            let mut attributes = vec![
+                ("measure", span.name.clone()),
+                ("item_ref", span.item_ref.clone()),
+                ("testcase", stored.testcase.clone()),
+                ("testcase_id", run.testcase_id.to_string()),
+                ("tenant", stored.tenant.clone()),
+                ("status", span.status.to_value()),
+            ];
+            attributes.extend(run.location.clone().map(|location| ("location", location)));
+            if !span.iteration.is_empty() {
+                attributes.push(("iteration", span.iteration.join("/")));
+            }
+            // Zero is the "unknown" of OTLP, for a time that has no place in the 64 bits of a point.
+            let time_unix_nano = stored.start_of(span).unwrap_or(run.started_at).timestamp_nanos_opt().and_then(|nanoseconds| u64::try_from(nanoseconds).ok()).unwrap_or_default();
+            Some(NumberDataPoint {
+                attributes: attributes.into_iter().map(|(key, value)| otel::text_attribute(key, value)).collect(),
+                time_unix_nano,
+                value: Some(number_data_point::Value::AsDouble(duration_us as f64 / 1000.0)),
+                ..Default::default()
+            })
+        })
+        .collect()
 }
 
 /// Sends a run to an OpenTelemetry channel: its trace through the batch processor of the channel,
-/// which sends it on its own thread, and its gauges at once. A failure is logged once for the run.
+/// which sends it on its own thread, and its gauge at once. A failure is logged once for the run.
 pub async fn export(otel: &OtelExporter, channel: &OtelChannel, stored: &StoredRun) {
     let result = async {
         record_trace(&otel.provider(channel).await?.tracer(channel.service_name.clone()), stored);
-        let meters = otel.meter_provider(channel).await?;
-        record_measures(&meters.meter(METER), stored);
-        otel::flush_metrics(meters).await
+        let data_points = duration_points(stored);
+        if data_points.is_empty() {
+            return Ok(());
+        }
+        let gauge = Metric {
+            name: DURATION_GAUGE.to_owned(),
+            description: "The duration of a measure of a run".to_owned(),
+            unit: "ms".to_owned(),
+            data: Some(metric::Data::Gauge(Gauge { data_points })),
+            ..Default::default()
+        };
+        otel.send_metric(channel, METER, gauge).await
     }
     .await;
     if let Err(err) = result {
@@ -259,8 +278,7 @@ mod tests {
     use chrono::TimeZone;
     use opentelemetry::Value;
     use opentelemetry::trace::SpanId;
-    use opentelemetry_sdk::metrics::data::{AggregatedMetrics, MetricData};
-    use opentelemetry_sdk::metrics::{InMemoryMetricExporter, SdkMeterProvider};
+    use opentelemetry_proto::tonic::common::v1::any_value;
     use opentelemetry_sdk::trace::{InMemorySpanExporter, SdkTracerProvider};
     use serde_json::json;
 
@@ -467,28 +485,25 @@ mod tests {
     }
 
     #[test]
-    fn each_executed_measure_is_a_point_of_the_duration_gauge() {
-        let exporter = InMemoryMetricExporter::default();
-        let provider = SdkMeterProvider::builder().with_periodic_exporter(exporter.clone()).build();
+    fn each_executed_measure_is_a_point_of_the_duration_gauge_at_the_start_of_the_measure() {
         let stored = fixed_run();
-        record_measures(&provider.meter(METER), &stored);
-        provider.force_flush().unwrap();
-        let exported = exporter.get_finished_metrics().unwrap();
-        let metric = exported.iter().flat_map(|resource| resource.scope_metrics()).flat_map(|scope| scope.metrics()).find(|metric| metric.name() == DURATION_GAUGE).expect("the gauge is sent");
-        assert_eq!(metric.unit(), "ms");
-        let AggregatedMetrics::F64(MetricData::Gauge(gauge)) = metric.data() else { panic!("not a gauge of f64: {:?}", metric.data()) };
-        let mut points: Vec<(String, f64, Vec<String>)> = gauge
-            .data_points()
+        let mut points: Vec<(String, f64, Vec<String>, u64)> = duration_points(&stored)
+            .into_iter()
             .map(|point| {
-                let mut attributes: Vec<String> = point.attributes().map(|attribute| format!("{}={}", attribute.key, attribute.value)).collect();
+                let text = |attribute: &opentelemetry_proto::tonic::common::v1::KeyValue| match attribute.value.as_ref().and_then(|value| value.value.as_ref()) {
+                    Some(any_value::Value::StringValue(value)) => format!("{}={value}", attribute.key),
+                    other => panic!("not a text: {other:?}"),
+                };
+                let mut attributes: Vec<String> = point.attributes.iter().map(text).collect();
                 attributes.sort();
                 let measure = attributes.iter().find_map(|attribute| attribute.strip_prefix("measure=")).unwrap_or_default().to_owned();
-                (measure, point.value(), attributes)
+                let Some(number_data_point::Value::AsDouble(value)) = point.value else { panic!("not a double: {:?}", point.value) };
+                (measure, value, attributes, point.time_unix_nano)
             })
             .collect();
         points.sort_by(|a, b| a.0.cmp(&b.0));
         // The four measures that were executed; the one that was not has no point.
-        let names: Vec<(&str, f64)> = points.iter().map(|(name, value, _)| (name.as_str(), *value)).collect();
+        let names: Vec<(&str, f64)> = points.iter().map(|(name, value, ..)| (name.as_str(), *value)).collect();
         assert_eq!(names, [("Login", 10_001.0), ("main", 10_004.0), ("open_login", 10_000.0), ("say \"hi\", to\\all\nnow", 1.5)]);
         let common = |item: &str, measure: &str, status: &str| {
             vec![format!("item_ref={item}"), "location=rome".to_owned(), format!("measure={measure}"), format!("status={status}"), "tenant=our tenant".to_owned(), "testcase=portal login".to_owned(), format!("testcase_id={TESTCASE_ID}")]
@@ -497,6 +512,9 @@ mod tests {
         let mut looped = common("main/node/n4/detail/a,b=c", "say \"hi\", to\\all\nnow", "warning");
         looped.insert(1, "iteration=2/b".to_owned());
         assert_eq!(points[3].2, looped);
+        // The time of a point is the start of its measure, not the moment of the sending.
+        let at = |us: i64| u64::try_from((stored.run.started_at + TimeDelta::microseconds(us)).timestamp_nanos_opt().unwrap()).unwrap();
+        assert_eq!((points[1].3, points[2].3), (at(310_000), at(312_000)));
     }
 
     #[test]

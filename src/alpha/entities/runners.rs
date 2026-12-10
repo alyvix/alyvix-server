@@ -10,8 +10,8 @@ pub struct Model {
     #[sea_orm(primary_key)]
     pub id: i64,
     pub name: String,
-    /// `None`: the shared pool, where runs of different tenants follow each other.
-    pub tenant_id: Option<i32>,
+    /// The only tenant that the runner serves. It never changes.
+    pub tenant_id: i32,
     pub location: String,
     pub slots: i32,
     /// SHA-256 of the one-time token of the enrolment.

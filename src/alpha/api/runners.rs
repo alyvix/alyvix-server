@@ -34,12 +34,9 @@ fn revoked() -> ApiError {
     ApiError::conflict("runner_revoked", REVOKED)
 }
 
-/// A tenant id of a body must name a tenant; `None` is the shared pool.
-pub(super) async fn check_tenant(db: &impl ConnectionTrait, tenant_id: Option<i32>) -> ApiResult<()> {
-    let Some(id) = tenant_id else {
-        return Ok(());
-    };
-    if tenants::Entity::find_by_id(id).one(db).await?.is_some() {
+/// A tenant id of a body must name a tenant.
+pub(super) async fn check_tenant(db: &impl ConnectionTrait, tenant_id: i32) -> ApiResult<()> {
+    if tenants::Entity::find_by_id(tenant_id).one(db).await?.is_some() {
         return Ok(());
     }
     Err(ApiError::invalid("tenant_unknown", "No tenant has the id of tenant_id."))
@@ -67,8 +64,7 @@ async fn create(db: &impl ConnectionTrait, body: RunnerCreate) -> ApiResult<Runn
 
 async fn change(db: &impl ConnectionTrait, runner_id: i64, body: RunnerUpdate) -> ApiResult<Model> {
     active(db, runner_id).await?;
-    check_tenant(db, body.tenant_id).await?;
-    let change = Change { tenant_id: body.tenant_id, location: body.location.as_str(), slots: body.slots.get() };
+    let change = Change { location: body.location.as_str(), slots: body.slots.get() };
     // Revoked in the meantime.
     runners::change(db, runner_id, change).await?.ok_or_else(revoked)
 }
@@ -195,20 +191,19 @@ mod tests {
         let tenant = tenants::ActiveModel { name: ActiveValue::Set("ours".to_owned()), ..Default::default() }.insert(db).await.unwrap().id;
 
         let created = create(db, body(json!({"name": "rome-1", "tenant_id": tenant, "slots": 2}))).await.unwrap();
-        assert_eq!((created.runner.tenant_id, created.runner.location.as_str(), created.runner.enrolled), (Some(tenant), "default", false));
+        assert_eq!((created.runner.tenant_id, created.runner.location.as_str(), created.runner.enrolled), (tenant, "default", false));
         assert_eq!(created.enrolment.token.len(), 64);
         // The answer holds no hash; the token is in the enrolment part only.
         let shown = serde_json::to_value(&created.runner).unwrap();
         assert!(shown.get("enrolment_token_sha256").is_none() && !shown.to_string().contains(&created.enrolment.token));
 
-        assert_eq!(status(create(db, body(json!({"name": "rome-1", "tenant_id": null, "slots": 1}))).await), StatusCode::CONFLICT);
+        assert_eq!(status(create(db, body(json!({"name": "rome-1", "tenant_id": tenant, "slots": 1}))).await), StatusCode::CONFLICT);
         assert_eq!(status(create(db, body(json!({"name": "rome-2", "tenant_id": tenant + 1, "slots": 1}))).await), StatusCode::UNPROCESSABLE_ENTITY);
 
         let id = created.runner.id;
-        let changed = change(db, id, body(json!({"tenant_id": null, "location": "rome", "slots": 3}))).await.unwrap();
-        assert_eq!((changed.tenant_id, changed.location.as_str(), changed.slots), (None, "rome", 3));
-        assert_eq!(status(change(db, id, body(json!({"tenant_id": tenant + 1, "location": "rome", "slots": 3}))).await), StatusCode::UNPROCESSABLE_ENTITY);
-        assert_eq!(status(change(db, i64::MAX, body(json!({"tenant_id": null, "location": "rome", "slots": 3}))).await), StatusCode::NOT_FOUND);
+        let changed = change(db, id, body(json!({"location": "rome", "slots": 3}))).await.unwrap();
+        assert_eq!((changed.tenant_id, changed.location.as_str(), changed.slots), (tenant, "rome", 3));
+        assert_eq!(status(change(db, i64::MAX, body(json!({"location": "rome", "slots": 3}))).await), StatusCode::NOT_FOUND);
 
         let token = enrolment_token(db, id).await.unwrap();
         assert!(token.token != created.enrolment.token && token.token.len() == 64);
@@ -220,7 +215,7 @@ mod tests {
         assert_eq!(revoke(db, id).await.unwrap().revoked_at, revoked.revoked_at);
         assert_eq!(status(revoke(db, i64::MAX).await), StatusCode::NOT_FOUND);
         assert_eq!(status(enrolment_token(db, id).await), StatusCode::CONFLICT);
-        assert_eq!(status(change(db, id, body(json!({"tenant_id": null, "location": "oslo", "slots": 1}))).await), StatusCode::CONFLICT);
+        assert_eq!(status(change(db, id, body(json!({"location": "oslo", "slots": 1}))).await), StatusCode::CONFLICT);
         database.drop().await;
     }
 }

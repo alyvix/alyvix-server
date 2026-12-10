@@ -165,11 +165,8 @@ pub struct RunnerCreate {
     /// Unique among the runners.
     #[schema(value_type = String, example = "rome-1", pattern = "^[A-Za-z0-9._-]{1,64}$")]
     pub name: RunnerName,
-    /// The only tenant that the runner serves. `null`: the shared pool, where runs of different
-    /// tenants follow each other. Required, so that no runner is shared by mistake.
-    #[serde(deserialize_with = "Option::deserialize")]
-    #[schema(required = true)]
-    pub tenant_id: Option<i32>,
+    /// The only tenant that the runner serves. It cannot be changed later.
+    pub tenant_id: i32,
     /// The label that a schedule can ask for. Not `local`, which is the label of the slots of the
     /// server.
     #[serde(default)]
@@ -180,14 +177,11 @@ pub struct RunnerCreate {
     pub slots: Slots,
 }
 
-/// Body of `PUT /alpha/v1/super-admin/runners/{runner_id}`: every field is required.
+/// Body of `PUT /alpha/v1/super-admin/runners/{runner_id}`: every field is required. The tenant
+/// of a runner is not among them: it is set at the creation, for good.
 #[derive(Debug, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct RunnerUpdate {
-    /// The only tenant that the runner serves; `null`: the shared pool.
-    #[serde(deserialize_with = "Option::deserialize")]
-    #[schema(required = true)]
-    pub tenant_id: Option<i32>,
     #[schema(value_type = String, example = "rome", pattern = "^[A-Za-z0-9._-]{1,64}$")]
     pub location: Location,
     #[schema(value_type = i32, minimum = 1, maximum = 64)]
@@ -200,8 +194,8 @@ pub struct RunnerInfo {
     pub id: i64,
     #[schema(example = "rome-1")]
     pub name: String,
-    /// The only tenant that the runner serves; `null`: the shared pool.
-    pub tenant_id: Option<i32>,
+    /// The only tenant that the runner serves.
+    pub tenant_id: i32,
     #[schema(example = "default")]
     pub location: String,
     pub slots: i32,
@@ -1255,39 +1249,40 @@ mod tests {
     #[test]
     fn a_runner_is_created_with_a_safe_name_and_the_default_location() {
         let created = create(json!({"name": "rome-1.eu_west", "tenant_id": 3, "slots": 2})).unwrap();
-        assert_eq!((created.name.as_str(), created.tenant_id, created.location.as_str(), created.slots.get()), ("rome-1.eu_west", Some(3), "default", 2));
-        let shared = create(json!({"name": "s", "tenant_id": null, "location": "oslo", "slots": 64})).unwrap();
-        assert_eq!((shared.tenant_id, shared.location.as_str(), shared.slots.get()), (None, "oslo", 64));
+        assert_eq!((created.name.as_str(), created.tenant_id, created.location.as_str(), created.slots.get()), ("rome-1.eu_west", 3, "default", 2));
+        let far = create(json!({"name": "s", "tenant_id": 1, "location": "oslo", "slots": 64})).unwrap();
+        assert_eq!((far.location.as_str(), far.slots.get()), ("oslo", 64));
     }
 
     #[test]
     fn a_name_or_a_location_outside_the_safe_characters_is_refused() {
         let long = "x".repeat(LABEL_MAX + 1);
         for name in ["", "rome 1", "röma", "a/b", "a\nb", long.as_str()] {
-            let refused = create(json!({"name": name, "tenant_id": null, "slots": 1})).unwrap_err();
+            let refused = create(json!({"name": name, "tenant_id": 1, "slots": 1})).unwrap_err();
             assert!(refused.contains("A name has 1 to 64"), "{name:?}: {refused}");
         }
-        assert!(create(json!({"name": "x".repeat(LABEL_MAX), "tenant_id": null, "slots": 1})).is_ok());
+        assert!(create(json!({"name": "x".repeat(LABEL_MAX), "tenant_id": 1, "slots": 1})).is_ok());
         for location in ["", "a b", "a;b"] {
-            assert!(update(json!({"tenant_id": null, "location": location, "slots": 1})).unwrap_err().contains("A location has"));
+            assert!(update(json!({"location": location, "slots": 1})).unwrap_err().contains("A location has"));
         }
         for location in ["local", "LOCAL"] {
-            assert!(update(json!({"tenant_id": null, "location": location, "slots": 1})).unwrap_err().contains("the slots of the server"));
+            assert!(update(json!({"location": location, "slots": 1})).unwrap_err().contains("the slots of the server"));
         }
     }
 
     #[test]
     fn slots_out_of_range_and_missing_or_unknown_fields_are_refused() {
         for slots in [json!(0), json!(-1), json!(65), json!(i64::MAX), json!("2"), json!(1.5)] {
-            assert!(create(json!({"name": "r", "tenant_id": null, "slots": slots})).is_err(), "{slots}");
+            assert!(create(json!({"name": "r", "tenant_id": 1, "slots": slots})).is_err(), "{slots}");
         }
-        assert!(create(json!({"name": "r", "tenant_id": null, "slots": 0})).unwrap_err().contains("1 to 64 slots"));
-        // A body without the tenant never means the shared pool.
+        assert!(create(json!({"name": "r", "tenant_id": 1, "slots": 0})).unwrap_err().contains("1 to 64 slots"));
+        // Every runner has a tenant, and an update cannot give it another one.
         assert!(create(json!({"name": "r", "slots": 1})).unwrap_err().contains("tenant_id"));
-        assert!(update(json!({"location": "rome", "slots": 1})).unwrap_err().contains("tenant_id"));
+        assert!(create(json!({"name": "r", "tenant_id": null, "slots": 1})).is_err());
+        assert!(update(json!({"tenant_id": 1, "location": "rome", "slots": 1})).unwrap_err().contains("unknown field"));
         // An update sets every field: none is left out.
-        assert!(update(json!({"tenant_id": 1, "slots": 1})).unwrap_err().contains("location"));
-        assert!(create(json!({"name": "r", "tenant_id": null, "slots": 1, "token": "x"})).unwrap_err().contains("unknown field"));
+        assert!(update(json!({"slots": 1})).unwrap_err().contains("location"));
+        assert!(create(json!({"name": "r", "tenant_id": 1, "slots": 1, "token": "x"})).unwrap_err().contains("unknown field"));
     }
 
     #[test]

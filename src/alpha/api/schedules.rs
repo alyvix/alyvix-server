@@ -39,9 +39,8 @@ pub struct SchedulePath {
 /// A place that the tenant may use: its location, and its capabilities when they are known.
 type Place = (String, Option<Vec<String>>);
 
-/// The places that the tenant may use: its runners and the ones of the shared pool, from the
-/// registry, so a runner counts also while it is not connected; and the slots of the server, when
-/// it has some.
+/// The places that the tenant may use: its runners, from the registry, so a runner counts also
+/// while it is not connected; and the slots of the server, when it has some.
 async fn places(db: &impl ConnectionTrait, tenant_id: i32, capacity: &Capacity) -> Result<Vec<Place>, DbErr> {
     let mut places: Vec<Place> = runners::of_tenant(db, tenant_id).await?.into_iter().map(|(location, capabilities)| (location, Some(capabilities))).collect();
     if capacity.local_slots > 0 {
@@ -284,7 +283,7 @@ mod tests {
         .id
     }
 
-    async fn runner(db: &DatabaseConnection, name: &str, tenant_id: Option<i32>, location: &str, capabilities: &[&str]) -> i64 {
+    async fn runner(db: &DatabaseConnection, name: &str, tenant_id: i32, location: &str, capabilities: &[&str]) -> i64 {
         let (runner, _) = runners::create(db, NewRunner { name, tenant_id, location, slots: 1, created_by: None }).await.unwrap();
         let capabilities: Vec<String> = capabilities.iter().map(|capability| (*capability).to_owned()).collect();
         runners::seen(db, runner.id, "2.9.1", None, &capabilities).await.unwrap();
@@ -400,19 +399,19 @@ mod tests {
 
     #[tokio::test]
     #[ignore = "needs ALYVIX_TEST_DATABASE_URL"]
-    async fn the_places_of_a_tenant_are_its_runners_the_shared_ones_and_the_local_slots() {
+    async fn the_places_of_a_tenant_are_its_runners_and_the_local_slots() {
         let database = TestDatabase::with_alpha().await;
         let db = &database.db;
         let (ours, others) = (tenant(db, "ours").await, tenant(db, "others").await);
         let (login, _) = testcase(db, ours, "login").await;
-        runner(db, "rome-1", Some(ours), "rome", &["browser"]).await;
-        runner(db, "shared-1", None, "default", &[]).await;
-        runner(db, "oslo-1", Some(others), "oslo", &["browser"]).await;
-        let gone = runner(db, "paris-1", Some(ours), "paris", &["browser"]).await;
+        runner(db, "rome-1", ours, "rome", &["browser"]).await;
+        runner(db, "bare-1", ours, "default", &[]).await;
+        runner(db, "oslo-1", others, "oslo", &["browser"]).await;
+        let gone = runner(db, "paris-1", ours, "paris", &["browser"]).await;
         runners::revoke(db, gone).await.unwrap();
 
         assert_eq!(labels(&places(db, ours, &Capacity::default()).await.unwrap()), ["default", "rome"]);
-        assert_eq!(labels(&places(db, others, &Capacity { local_slots: 2, runners: Vec::new() }).await.unwrap()), ["default", "local", "oslo"]);
+        assert_eq!(labels(&places(db, others, &Capacity { local_slots: 2, runners: Vec::new() }).await.unwrap()), ["local", "oslo"]);
 
         // Two labels: a schedule without a location warns; at a location where only a runner
         // without the browser is, the browser is missing.

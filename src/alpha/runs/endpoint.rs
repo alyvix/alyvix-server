@@ -14,6 +14,8 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::fmt::Arguments;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -43,6 +45,8 @@ const PENDING_CALLERS: usize = 64;
 /// The pause after an accept that failed: a failure that stays, such as no file handle left,
 /// would turn the loop into a busy one.
 const ACCEPT_PAUSE: Duration = Duration::from_millis(100);
+/// How often the log gets the count of the callers that were turned away.
+const REFUSALS_PERIOD: Duration = Duration::from_secs(600);
 
 /// A run for the runner of a connection, and where its result goes.
 pub type Job = (Request, oneshot::Sender<Result<Executed, Failure>>);
@@ -70,6 +74,8 @@ pub struct Endpoint {
     /// changed.
     connected: Mutex<HashMap<i64, CancellationToken>>,
     pending: Arc<Semaphore>,
+    /// The callers that were turned away since the count was last written in the log.
+    refusals: AtomicU64,
 }
 
 fn certificate_message(certificate: RunnerCertificate) -> Certificate {
@@ -95,15 +101,38 @@ impl Endpoint {
             heartbeat,
             connected: Mutex::new(HashMap::new()),
             pending: Arc::new(Semaphore::new(PENDING_CALLERS)),
+            refusals: AtomicU64::new(0),
         })
+    }
+
+    /// A caller was turned away. Each one is a warning, which the log of the default level does
+    /// not show: many callers must not fill the log. The count is written as an error once per
+    /// period instead.
+    fn refuse(&self, what: Arguments<'_>) {
+        self.refusals.fetch_add(1, Ordering::Relaxed);
+        tracing::warn!("{what}");
+    }
+
+    /// The line about the callers that were turned away since the last one, and the count
+    /// starts again. `None`: there were none.
+    pub fn refusals_summary(&self) -> Option<String> {
+        let refused = self.refusals.swap(0, Ordering::Relaxed);
+        (refused > 0).then(|| format!("The runner endpoint turned away {refused} callers in the last {} minutes. The log level \"debug\" shows each of them.", REFUSALS_PERIOD.as_secs() / 60))
     }
 
     /// Accepts runners until `shutdown`. Each connection is served by its own task.
     pub async fn serve(self: Arc<Self>, listener: TcpListener, tls: Arc<ServerConfig>, shutdown: CancellationToken) {
         let acceptor = TlsAcceptor::from(tls);
+        let mut summary = tokio::time::interval(REFUSALS_PERIOD);
         loop {
             let accepted = tokio::select! {
                 () = shutdown.cancelled() => return,
+                _ = summary.tick() => {
+                    if let Some(line) = self.refusals_summary() {
+                        tracing::error!("{line}");
+                    }
+                    continue;
+                }
                 accepted = listener.accept() => accepted,
             };
             let (stream, address) = match accepted {
@@ -116,13 +145,14 @@ impl Endpoint {
             };
             // Too many callers that are still unknown: this one is closed at once.
             let Ok(permit) = Arc::clone(&self.pending).try_acquire_owned() else {
+                self.refuse(format_args!("Too many callers of the runner endpoint did not say who they are yet: {address} was closed"));
                 continue;
             };
             let (endpoint, acceptor, shutdown) = (Arc::clone(&self), acceptor.clone(), shutdown.clone());
             tokio::spawn(async move {
                 let handshake = tokio::time::timeout(ANSWER_WAIT, acceptor.accept(stream)).await;
                 let Ok(Ok(stream)) = handshake else {
-                    tracing::warn!("A caller of the runner endpoint failed the TLS handshake: {address}");
+                    endpoint.refuse(format_args!("A caller of the runner endpoint failed the TLS handshake: {address}"));
                     return;
                 };
                 let fingerprint = stream.get_ref().1.peer_certificates().and_then(<[_]>::first).map(|certificate| Sha256::digest(certificate).to_vec());
@@ -188,11 +218,11 @@ impl Endpoint {
     /// The only thing a caller without a certificate can do.
     async fn enrol(&self, reader: &mut (impl AsyncBufRead + Unpin), writer: &mut (impl AsyncWrite + Unpin), address: &str) {
         let Ok(FromRunner::Enrol { protocol_version, token, request_pem }) = wire::receive(reader).await else {
-            tracing::warn!("A caller of the runner endpoint without a certificate did not ask to enrol: {address}");
+            self.refuse(format_args!("A caller of the runner endpoint without a certificate did not ask to enrol: {address}"));
             return;
         };
         let answer = if protocol_version != wire::PROTOCOL_VERSION {
-            tracing::warn!("A runner that asked to enrol speaks version {protocol_version} of the runner protocol, this server version {}: {address}", wire::PROTOCOL_VERSION);
+            self.refuse(format_args!("A runner that asked to enrol speaks version {protocol_version} of the runner protocol, this server version {}: {address}", wire::PROTOCOL_VERSION));
             refused("protocol_version", &format!("This server speaks version {} of the runner protocol.", wire::PROTOCOL_VERSION))
         } else {
             match runners::enrol(&self.db, &token, |runner_id| self.ca.sign_runner(&request_pem, runner_id)).await {
@@ -201,7 +231,7 @@ impl Endpoint {
                     FromOrchestrator::Enrolled(certificate_message(certificate))
                 }
                 Ok(None) => {
-                    tracing::warn!("An enrolment with a token that is unknown, used or expired was refused: {address}");
+                    self.refuse(format_args!("An enrolment with a token that is unknown, used or expired was refused: {address}"));
                     refused("enrolment_refused", "The enrolment token is unknown, was used before, or is expired.")
                 }
                 Err(error) => {
@@ -219,7 +249,7 @@ impl Endpoint {
         let runner = match runners::with_certificate(&self.db, fingerprint).await {
             Ok(Some(runner)) => runner,
             Ok(None) => {
-                tracing::warn!("A certificate that no runner has, or of a revoked runner, was refused: {address}");
+                self.refuse(format_args!("A certificate that no runner has, or of a revoked runner, was refused: {address}"));
                 return None;
             }
             Err(error) => {
@@ -228,11 +258,11 @@ impl Endpoint {
             }
         };
         let Ok(FromRunner::Hello { protocol_version, executable_version, runtime_version, platform: _, capabilities }) = wire::receive(reader).await else {
-            tracing::warn!("The runner \"{}\" did not say who it is: {address}", runner.name);
+            self.refuse(format_args!("The runner \"{}\" did not say who it is: {address}", runner.name));
             return None;
         };
         if protocol_version != wire::PROTOCOL_VERSION {
-            tracing::warn!("The runner \"{}\" speaks version {protocol_version} of the runner protocol, this server version {}", runner.name, wire::PROTOCOL_VERSION);
+            self.refuse(format_args!("The runner \"{}\" speaks version {protocol_version} of the runner protocol, this server version {}", runner.name, wire::PROTOCOL_VERSION));
             let _ = wire::send(writer, &refused("protocol_version", &format!("This server speaks version {} of the runner protocol.", wire::PROTOCOL_VERSION))).await;
             return None;
         }
@@ -260,7 +290,7 @@ impl Endpoint {
         let (assign, mut assigned) = oneshot::channel::<Job>();
         let place = Runner { name: runner.name.clone(), tenant: runner.tenant_id, location: runner.location.clone(), capabilities, slots };
         let Ok(number) = self.pool.connected(place, assign) else {
-            tracing::warn!("The runner \"{}\" opened more connections than its {slots} slots", runner.name);
+            self.refuse(format_args!("The runner \"{}\" opened more connections than its {slots} slots", runner.name));
             let _ = wire::send(&mut writer, &refused("too_many_connections", "The runner has a connection for each of its slots already.")).await;
             return;
         };
@@ -302,7 +332,7 @@ impl Endpoint {
             return false;
         };
         // The message that closes the connections of a revoked or changed runner can be lost.
-        let same = |now: Model| (now.tenant_id, now.slots) == (runner.tenant_id, runner.slots) && now.location == runner.location;
+        let same = |now: Model| now.slots == runner.slots && now.location == runner.location;
         if !self.registered(runner.id).await.is_some_and(same) {
             tracing::info!("The runner \"{}\" was revoked or changed: its connection is closed", runner.name);
             return false;

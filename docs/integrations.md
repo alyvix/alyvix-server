@@ -61,7 +61,7 @@ The batch processor exports on its own thread and uses reqwest's **blocking** HT
 
 As with NATS, update and delete of the channel call `invalidate` and shut the provider down.
 
-The runs of the new test cases also send a gauge, `alyvix.measure.duration`, to `<endpoint>/v1/metrics` of the same collector, through a `SdkMeterProvider` of the channel (`meter_provider`, made the first time a run needs it, with a 10 second request timeout): see "Publication of a stored run" in [alpha.md](alpha.md).
+The runs of the new test cases also send a gauge, `alyvix.measure.duration`, to `<endpoint>/v1/metrics` of the same collector, in an OTLP request that the server makes itself so that each point has the time of its measure (`send_metric`, with a 10 second request timeout): see "Publication of a stored run" in [alpha.md](alpha.md).
 
 ## Timeperiods
 

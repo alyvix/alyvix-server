@@ -263,7 +263,7 @@ password (`server.database.password` the first time, or `server.database.passwor
 | `alpha.runtime_home` | empty | Folder of the Python executable of the runtime of the new test cases, apart from `system.python_home`. Empty: no new test case runs on this machine. |
 | `alpha.run_time_limit_minutes` | `30` | The longest time of one run of a new test case. After it the run is killed and stored as failed. See [The scheduler](docs/alpha.md#the-scheduler). |
 | `alpha.identity_provider` | missing | An identity provider (OpenID Connect) whose tokens the routes of the new test cases take too: `issuer`, `jwks_url`, `audience`, `mapping`. See [A second issuer of signed tokens](docs/alpha.md#a-second-issuer-of-signed-tokens). |
-| `alpha.runner.listen` | empty | Address and port where the orchestrator listens for runners of the new test cases. Empty: no runner can connect. See [Runners](docs/alpha.md#runners). |
+| `alpha.runner.listen` | empty | Address and port where the orchestrator listens for runners of the new test cases. Empty: no runner can connect. The callers that the endpoint turns away are not logged one by one at the default level: the log gets one `error` line every ten minutes with their count, and each caller is a line at the level `debug`. See [Runners](docs/alpha.md#runners). |
 
 `agents` was called `sessions` before: that name is still read. `server.jwt_bypass_address` no
 longer exists (every request needs a token); when it is still in the file, it is ignored with a

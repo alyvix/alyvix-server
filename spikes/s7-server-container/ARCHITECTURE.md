@@ -501,7 +501,7 @@ back is checked against what it was given._
 | --- | --- | --- |
 | Public API | The tenant names are read from the token with `mapping.json`. Outside its tenants only an administrator passes | **Host**; the same code in a container |
 | Secrets | Only the orchestrator reads the store. A run gets the secrets of that run, nothing more | **Host** for agents, **Designed** for runs |
-| Runner | A runner belongs to one tenant: it gets only the runs of that tenant. A runner of the shared pool serves all tenants, one run after another, and the API says `shared` for it | **Designed** |
+| Runner | A runner belongs to one tenant: it gets only the runs of that tenant, and its tenant never changes. No runner serves every tenant | **Designed** |
 | Container | Each runner has its own file system and listens on no port, so one runner cannot call another | **Checked** |
 | Ingest | Run id, test case and tenant are checked against what was assigned; sizes and counts are limited | **Designed** |
 | Publication | Measures go only to the NATS and OpenTelemetry channels of the tenant of the run | **Host** |

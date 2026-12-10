@@ -725,12 +725,13 @@ Passphrases are read with a hidden prompt, never from the command line.
   (`local_slots` is 0). **On a runner the code of a test case can read what the account of the
   runner can read, and this includes the key and the certificate of the runner**
   (`identity.json` in its state folder). A program that holds them can connect to the
-  orchestrator as that runner and be given the runs of the tenants that the runner serves, with
+  orchestrator as that runner and be given the runs of the tenant that the runner serves, with
   their secrets and their files; and the code of a run can change the folder of the Python
-  packages for the runs after it. Until the account for each tenant is built: a runner of the
-  shared pool runs only test cases of tenants that trust each other, a tenant whose code is not
-  trusted gets runners of its own, and a runner is revoked, which closes its connections and
-  refuses its certificate, when a test case that ran on it is in doubt.
+  packages for the runs after it. **For this reason a runner serves one tenant only**: the
+  tenant is set when the runner is created, no request changes it, and no runner serves every
+  tenant, so what the code of a run can reach on a runner belongs to its own tenant. A runner is
+  revoked, which closes its connections and refuses its certificate, when a test case that ran
+  on it is in doubt; a machine that passes to another tenant is revoked and created again.
 - **Verification on real machines**: the assumptions this design relies on were checked on Windows
   Server 2019 (LocalSystem reading other users' processes, socket owner lookup, a non-admin virtual
   account on port 443, DPAPI machine scope, RDP over TLS/NLA). The Linux checks (`tools/verify/

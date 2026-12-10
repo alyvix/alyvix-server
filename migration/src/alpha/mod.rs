@@ -14,6 +14,7 @@ use sea_orm_migration::prelude::*;
 mod m0001_schema;
 mod m0002_parameters_and_requirements;
 mod m0003_tenant_files;
+mod m0004_runner_of_one_tenant;
 
 /// Name of the schema; the server creates it before it runs the migrations.
 pub const SCHEMA: &str = "alpha";
@@ -23,6 +24,11 @@ pub struct Migrator;
 #[async_trait::async_trait]
 impl MigratorTrait for Migrator {
     fn migrations() -> Vec<Box<dyn MigrationTrait>> {
-        vec![Box::new(m0001_schema::Migration), Box::new(m0002_parameters_and_requirements::Migration), Box::new(m0003_tenant_files::Migration)]
+        vec![
+            Box::new(m0001_schema::Migration),
+            Box::new(m0002_parameters_and_requirements::Migration),
+            Box::new(m0003_tenant_files::Migration),
+            Box::new(m0004_runner_of_one_tenant::Migration),
+        ]
     }
 }

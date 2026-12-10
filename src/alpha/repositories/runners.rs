@@ -21,17 +21,15 @@ const ENROLMENT_HOURS: i64 = 1;
 
 pub struct NewRunner<'a> {
     pub name: &'a str,
-    /// `None`: the shared pool.
-    pub tenant_id: Option<i32>,
+    pub tenant_id: i32,
     pub location: &'a str,
     pub slots: i32,
     pub created_by: Option<&'a str>,
 }
 
-/// What an administrator may change of a runner after its creation.
+/// What an administrator may change of a runner after its creation. Not its tenant: the code of
+/// a run can read the key of the runner, so a key never passes from one tenant to another.
 pub struct Change<'a> {
-    /// `None`: the shared pool.
-    pub tenant_id: Option<i32>,
     pub location: &'a str,
     pub slots: i32,
 }
@@ -85,12 +83,11 @@ pub async fn id_by_name(db: &impl ConnectionTrait, name: &str) -> Result<Option<
     Entity::find().filter(Column::Name.eq(name)).select_only().column(Column::Id).into_tuple().one(db).await
 }
 
-/// The location and the capabilities of every runner that the tenant may use: its own and the
-/// ones of the shared pool, connected or not, not revoked. The capabilities are the ones that the
+/// The location and the capabilities of every runner of the tenant, connected or not, not revoked. The capabilities are the ones that the
 /// runner said the last time it connected.
 pub async fn of_tenant(db: &impl ConnectionTrait, tenant_id: i32) -> Result<Vec<(String, Vec<String>)>, DbErr> {
     Entity::find()
-        .filter(Condition::any().add(Column::TenantId.eq(tenant_id)).add(Column::TenantId.is_null()))
+        .filter(Column::TenantId.eq(tenant_id))
         .filter(Column::RevokedAt.is_null())
         .select_only()
         .columns([Column::Location, Column::Capabilities])
@@ -99,11 +96,10 @@ pub async fn of_tenant(db: &impl ConnectionTrait, tenant_id: i32) -> Result<Vec<
         .await
 }
 
-/// Changes the tenant, the location and the slots of a runner. Its open connections keep what
+/// Changes the location and the slots of a runner. Its open connections keep what
 /// they had: the caller closes them. `None`: no such runner, or it is revoked.
 pub async fn change(db: &impl ConnectionTrait, runner_id: i64, change: Change<'_>) -> Result<Option<Model>, DbErr> {
     let changed = Entity::update_many()
-        .col_expr(Column::TenantId, Expr::value(change.tenant_id))
         .col_expr(Column::Location, Expr::value(change.location))
         .col_expr(Column::Slots, Expr::value(change.slots))
         .filter(Column::Id.eq(runner_id))
@@ -230,8 +226,12 @@ mod tests {
     use crate::alpha::db::testing::TestDatabase;
     use crate::pki::{InternalCa, runner_request};
 
-    fn new(name: &str) -> NewRunner<'_> {
-        NewRunner { name, tenant_id: None, location: "default", slots: 2, created_by: Some("admin") }
+    async fn tenant(db: &impl ConnectionTrait) -> i32 {
+        crate::entities::tenants::ActiveModel { name: ActiveValue::Set("ours".to_owned()), ..Default::default() }.insert(db).await.unwrap().id
+    }
+
+    fn new(name: &str, tenant_id: i32) -> NewRunner<'_> {
+        NewRunner { name, tenant_id, location: "default", slots: 2, created_by: Some("admin") }
     }
 
     #[tokio::test]
@@ -239,11 +239,12 @@ mod tests {
     async fn a_token_enrols_once_and_the_certificate_is_known_until_the_runner_is_revoked() {
         let database = TestDatabase::with_alpha().await;
         let db = &database.db;
+        let tenant = tenant(db).await;
         let ca = InternalCa::for_tests();
         let (_, request) = runner_request().unwrap();
         let sign = |id: i64| ca.sign_runner(&request, id);
 
-        let (created, token) = create(db, new("rome-1")).await.unwrap();
+        let (created, token) = create(db, new("rome-1", tenant)).await.unwrap();
         assert_eq!((created.slots, created.location.as_str(), created.certificate_sha256.as_ref()), (2, "default", None));
         assert_ne!(created.enrolment_token_sha256.as_deref(), Some(token.expose().as_bytes()));
 
@@ -281,22 +282,23 @@ mod tests {
     async fn a_token_that_is_too_old_or_of_a_revoked_runner_does_not_enrol() {
         let database = TestDatabase::with_alpha().await;
         let db = &database.db;
+        let tenant = tenant(db).await;
         let ca = InternalCa::for_tests();
         let (_, request) = runner_request().unwrap();
         let sign = |id: i64| ca.sign_runner(&request, id);
 
-        let (old, old_token) = create(db, new("old")).await.unwrap();
+        let (old, old_token) = create(db, new("old", tenant)).await.unwrap();
         let mut aged: ActiveModel = old.into();
         aged.enrolment_expires_at = ActiveValue::Set(Some(Utc::now() - Duration::seconds(1)));
         aged.update(db).await.unwrap();
         assert!(enrol(db, old_token.expose(), sign).await.unwrap().is_none());
 
-        let (gone, gone_token) = create(db, new("gone")).await.unwrap();
+        let (gone, gone_token) = create(db, new("gone", tenant)).await.unwrap();
         revoke(db, gone.id).await.unwrap();
         assert!(enrol(db, gone_token.expose(), sign).await.unwrap().is_none());
 
         // A request that cannot be signed still uses the token up.
-        let (_, bad_token) = create(db, new("bad")).await.unwrap();
+        let (_, bad_token) = create(db, new("bad", tenant)).await.unwrap();
         assert!(enrol(db, bad_token.expose(), |id| ca.sign_runner("not a request", id)).await.is_err());
         assert!(enrol(db, bad_token.expose(), sign).await.unwrap().is_none());
         database.drop().await;
@@ -307,11 +309,12 @@ mod tests {
     async fn a_new_enrolment_token_replaces_the_old_one_and_nothing_changes_a_revoked_runner() {
         let database = TestDatabase::with_alpha().await;
         let db = &database.db;
+        let tenant = tenant(db).await;
         let ca = InternalCa::for_tests();
         let (_, request) = runner_request().unwrap();
         let sign = |id: i64| ca.sign_runner(&request, id);
 
-        let (created, first) = create(db, new("lost")).await.unwrap();
+        let (created, first) = create(db, new("lost", tenant)).await.unwrap();
         let (_, certificate) = enrol(db, first.expose(), sign).await.unwrap().unwrap();
         let (second, expires_at) = new_enrolment_token(db, created.id).await.unwrap().unwrap();
         assert!(second.expose() != first.expose() && expires_at > Utc::now());
@@ -325,21 +328,18 @@ mod tests {
         assert!(with_certificate(db, &enrolled_again.sha256).await.unwrap().is_some());
         assert!(enrol(db, second.expose(), sign).await.unwrap().is_none());
 
-        let tenant = crate::entities::tenants::ActiveModel { name: ActiveValue::Set("ours".to_owned()), ..Default::default() }.insert(db).await.unwrap().id;
-        let changed = change(db, created.id, Change { tenant_id: Some(tenant), location: "rome", slots: 4 }).await.unwrap().unwrap();
-        assert_eq!((changed.tenant_id, changed.location.as_str(), changed.slots), (Some(tenant), "rome", 4));
+        let changed = change(db, created.id, Change { location: "rome", slots: 4 }).await.unwrap().unwrap();
+        assert_eq!((changed.tenant_id, changed.location.as_str(), changed.slots), (tenant, "rome", 4));
         // A change keeps the certificate.
         assert_eq!(changed.certificate_sha256.as_deref(), Some(enrolled_again.sha256.as_slice()));
-        let shared = change(db, created.id, Change { tenant_id: None, location: "rome", slots: 4 }).await.unwrap().unwrap();
-        assert_eq!(shared.tenant_id, None);
 
-        create(db, new("alpha")).await.unwrap();
+        create(db, new("alpha", tenant)).await.unwrap();
         let names: Vec<String> = list(db).await.unwrap().into_iter().map(|runner| runner.name).collect();
         assert_eq!(names, ["alpha", "lost"]);
 
         assert!(revoke(db, created.id).await.unwrap());
         assert!(new_enrolment_token(db, created.id).await.unwrap().is_none());
-        assert!(change(db, created.id, Change { tenant_id: None, location: "oslo", slots: 1 }).await.unwrap().is_none());
+        assert!(change(db, created.id, Change { location: "oslo", slots: 1 }).await.unwrap().is_none());
         assert_eq!(by_id(db, created.id).await.unwrap().unwrap().location, "rome");
         assert!(new_enrolment_token(db, i64::MAX).await.unwrap().is_none());
         assert!(by_id(db, i64::MAX).await.unwrap().is_none());

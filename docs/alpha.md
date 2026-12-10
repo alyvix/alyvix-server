@@ -47,7 +47,7 @@ As every key, they can be set with a variable: `ALYVIX_ALPHA__ENABLED=true`,
 | `src/alpha/runs/` | Executing a run: `run.rs` (`Request`, `Failure`, `converse`), `process.rs` (`Process`, the job object), `local.rs` (`execute`), `pool.rs` (`RunnerPool`), `wire.rs`, `endpoint.rs` (`Endpoint`) and `remote.rs` for runners |
 | `src/alpha/scheduler.rs` | When a run starts: the schedules that are due, the queue, the seats of the license, "run now" (`Scheduler`, `parallel_runs`) |
 | `src/alpha/ingest/` | Storing a run: `mod.rs` takes every run that leaves the scheduler (`run`), `report.rs` reads a report file or a test case file as untrusted input (`read`, `read_testcase`, `Report`, `Invalid`), `store.rs` writes its rows in one transaction (`store`, `store_failed`) |
-| `src/alpha/publication.rs` | What a stored run sends to the channels of its tenant: `StoredRun`, the lines of version 2 of the line protocol (`line_protocol_v2`), the trace (`record_trace`), the gauge (`record_measures`) and the export to an OpenTelemetry channel (`export`). `src/services/publication.rs: schedule_run` starts it after the commit |
+| `src/alpha/publication.rs` | What a stored run sends to the channels of its tenant: `StoredRun`, the lines of version 2 of the line protocol (`line_protocol_v2`), the trace (`record_trace`), the points of the gauge (`duration_points`) and the export to an OpenTelemetry channel (`export`). `src/services/publication.rs: schedule_run` starts it after the commit |
 | `src/alpha/runner.rs` | The role `runner` of the executable, with the installation of the Python packages of a run |
 | `src/alpha/repositories/runners.rs` | The registry of the runners: enrolment token, fingerprint of the certificate, renewal, changes, revocation; the runners that a tenant may use (`of_tenant`) |
 | `src/alpha/repositories/schedules.rs` | The schedules that are due and their next time; the revision and the archive of a run; the schedules of a tenant as the API reads and changes them |
@@ -149,8 +149,8 @@ takes no slot.
   its tenant, which is not built yet, so the pool of the orchestrator has no local slots yet.
 - **`runners`** are the runners with at least one open connection, by name. `free` counts the
   connections that wait for a run, `busy` the ones with a run. A runner may have fewer connections
-  than `slots` while it starts or after a connection ended. `tenant_id` is `null` for a runner of
-  the shared pool. Without `alpha.runner.listen` the list is empty.
+  than `slots` while it starts or after a connection ended. `tenant_id` is the only tenant that
+  the runner serves. Without `alpha.runner.listen` the list is empty.
 
 `scheduler` is `Scheduler::status` of the orchestrator, read through
 `GET /web/v1/alpha/scheduler` of the internal endpoint.
@@ -374,8 +374,8 @@ save; each has a stable `code` and a `message`:
 The last two are the decisions of `RunnerPool::take` made in advance: the run itself would be
 stored as failed with the same code.
 
-**The places of a tenant** are the runners of the registry that are not revoked, of the tenant or
-of the shared pool, connected or not, with the capabilities they said at their last connection
+**The places of a tenant** are the runners of the tenant in the registry that are not revoked,
+connected or not, with the capabilities they said at their last connection
 (`repositories/runners.rs: of_tenant`); and `local` when the server has local slots, as the
 orchestrator says (`OrchestratorClient::alpha_capacity`). `GET .../locations` lists their labels.
 A runner that is offline counts, so a schedule for it is saved without a warning. The capabilities
@@ -1043,7 +1043,7 @@ erDiagram
     tenants ||--o{ tenant_packages : "tenant_id (cascade)"
     tenants ||--o| tenant_parameters : "tenant_id (cascade)"
     tenants ||--o{ tenant_files : "tenant_id (cascade)"
-    tenants |o--o{ runners : "tenant_id, null for the shared pool"
+    tenants ||--o{ runners : "tenant_id (restrict)"
     tenants ||--o{ blobs : "tenant_id (restrict)"
     blobs |o--o{ blobs : "base_blob_id (restrict)"
     testcases ||--o{ runs : "testcase_id"
@@ -1063,7 +1063,8 @@ _The tables of the schema `alpha` and what each one points to; `tenants` and `ti
 tables of the public schema. The table `sync_state` (one row for a peer server and a tenant) is
 left out: nothing uses it yet. The columns are in `migration/src/alpha/m0001_schema.sql`, and
 `m0002_parameters_and_requirements.sql` adds `tenant_parameters` and the column `requirements` of
-`testcase_revisions`, and `m0003_tenant_files.sql` adds `tenant_files`._
+`testcase_revisions`, `m0003_tenant_files.sql` adds `tenant_files`, and
+`m0004_runner_of_one_tenant.sql` makes the tenant of a runner required._
 
 - **Made only with the switch on.** The orchestrator makes the schema and applies its migrations
   at its start (`alpha::db::migrate`), after the ones of the public schema. The web server waits
@@ -1291,8 +1292,8 @@ flowchart TB
 _`RunnerPool::take`. A `Slot` gives its place back when it is dropped. The location of the slot is
 stored with the run. `endpoint.rs: execute_on` executes a run on the connection of a slot._
 
-- The local slots serve every tenant and have the location `local`. A runner serves its tenant, or
-  all tenants when it is of the shared pool.
+- The local slots serve every tenant and have the location `local`. A runner serves one tenant
+  only, the one it was created for.
 - A run that names a location never goes elsewhere: when the places of that location are busy it
   waits.
 - The seats of the license are not counted here: the scheduler does it.
@@ -1610,7 +1611,7 @@ OpenTelemetry channels get a trace and a gauge for each measure, the NATS channe
 of the line protocol. The channels are the ones of Alyvix 4 (`/super-admin/otel`,
 `/super-admin/nats-influxdb`), with their credentials from the secrets store. The code is in
 `src/alpha/publication.rs` (what is sent), `src/services/publication.rs: schedule_run` (when) and
-`src/integrations/` (how: `nats.rs: publish_v2`, `otel.rs: meter_provider`, `flush_metrics`).
+`src/integrations/` (how: `nats.rs: publish_v2`, `otel.rs: send_metric`).
 
 ```mermaid
 sequenceDiagram
@@ -1694,9 +1695,11 @@ collector: the traces go to `<endpoint>/v1/traces`, as for Alyvix 4, and the gau
 | `alyvix.measure.duration` (gauge) | `ms` | `duration_us` / 1000 | `measure` (the name of the span), `item_ref`, `iteration` (only inside a loop), `testcase`, `testcase_id`, `tenant`, `location` (when the run has one), `status` |
 
 There is one point for each measure that was executed; a measure that was not executed has no
-duration and no point. The points of a run are sent at once, with delta temporality, so a value
-is sent once. The time of a point is the moment it is sent, not the time of the measure: a
-dashboard that needs the time of the measure reads the trace or the line protocol.
+duration and no point. The points of a run are sent at once, in one request, so a value is sent
+once. **The time of a point is the start of its measure**, the same time as its line of the line
+protocol and as the start of its span in the trace. The server makes the OTLP request itself
+(`otel.rs: send_metric`) for this reason: a meter of the OpenTelemetry SDK gives every point the
+time of the sending. Two runs that end together keep a point each.
 
 ### NATS: line protocol version 2
 
@@ -1746,10 +1749,10 @@ writes with the secrets masked, is the description of an error status.
 ### When a channel fails
 
 - **OpenTelemetry, traces**: the batch processor of the channel sends them on its own thread. A
-  request that fails is logged once for each batch (`Unable to send ... spans on OTEL channel`),
-  and its spans are lost.
-- **OpenTelemetry, gauges**: the request has a timeout of 10 seconds, and the wait for it 12. A
-  failure is logged once for the run (`Unable to send the run ... on OTEL channel`).
+  request has a timeout of 10 seconds; one that fails is logged once for each batch (`Unable to
+  send ... spans on OTEL channel`), and its spans are lost.
+- **OpenTelemetry, gauges**: the request has a timeout of 10 seconds. A failure, or an answer
+  that is not a success, is logged once for the run (`Unable to send the run ... on OTEL channel`).
 - **NATS**: the connection and the flush have 10 seconds each, the whole sending 20. A failure is
   logged once for the run, and the connection is closed: the next run opens a new one.
 - **Every case**: the other channels and the next runs go on, and nothing is sent again. The run
@@ -1768,7 +1771,7 @@ Plain tests (`cargo test alpha::publication`) build a run by hand and check the 
 version 2 (tags, fields, escaping, a measure that was not executed, the timestamps, a run without
 a location), the trace with an in-memory exporter (parents, times, error status, attributes,
 nothing of the arguments or of the text attributes), the trace of a run without a report, the
-points of the gauge, and the path of the run for a tenant name with a space and a slash.
+points of the gauge with their times, and the path of the run for a tenant name with a space and a slash.
 `cargo test integrations::nats` checks the subject of version 2, and that version 1 gives the
 lines of before.
 
@@ -1963,9 +1966,9 @@ body of [Errors of `/alpha/v1`](#errors-of-alphav1) (`name_taken`, `runner_revok
 
 | Route | Does |
 | --- | --- |
-| `GET /alpha/v1/super-admin/runners` | Every runner, revoked ones too, by name: id, name, `tenant_id` (`null`: the shared pool), location, slots, `enrolled`, `certificate_expires_at`, the versions and capabilities it said at its last connection, `last_seen_at`, `revoked_at`, and `open_connections` now (`null` when the orchestrator could not be asked). Never a token or a hash. |
+| `GET /alpha/v1/super-admin/runners` | Every runner, revoked ones too, by name: id, name, `tenant_id`, location, slots, `enrolled`, `certificate_expires_at`, the versions and capabilities it said at its last connection, `last_seen_at`, `revoked_at`, and `open_connections` now (`null` when the orchestrator could not be asked). Never a token or a hash. |
 | `POST /alpha/v1/super-admin/runners` | Creates a runner: `name`, `tenant_id`, `location` (default `default`), `slots`. The answer (201) holds the one-time enrolment token, shown once. |
-| `PUT /alpha/v1/super-admin/runners/{runner_id}` | Sets `tenant_id`, `location` and `slots`, all three, then closes the open connections of the runner. 409 for a revoked runner. |
+| `PUT /alpha/v1/super-admin/runners/{runner_id}` | Sets `location` and `slots`, both, then closes the open connections of the runner. The tenant of a runner cannot be changed. 409 for a revoked runner. |
 | `POST /alpha/v1/super-admin/runners/{runner_id}/enrolment-token` | A new one-time token, for a runner that lost its state folder. The token before it stops working; the certificate in use keeps working until the runner enrols with the new token. 409 for a revoked runner. |
 | `DELETE /alpha/v1/super-admin/runners/{runner_id}` | Revokes the runner, then closes its open connections. Sent again, it closes them again. |
 
@@ -1976,15 +1979,18 @@ a rule gets 422 (`invalid_request`) with the `details` that say where:
   logs, in the start-up report and in the tags of the telemetry. A name is unique (409 when it is
   taken). The location `local` belongs to the slots of the server and is refused.
 - **`slots`**: 1 to 64.
-- **`tenant_id`** is always required, so that no runner is put in the shared pool by mistake:
-  `null` is the shared pool, a number must be the id of a tenant.
+- **`tenant_id`** is required at the creation and must be the id of a tenant. **A runner serves
+  one tenant, and no request gives it another one**: the code of a run can read the key of the
+  runner (see "Limits and open items" of `SECURITY.md`), so a key must never pass from a tenant
+  to another. A machine that changes tenant is revoked and created again, which gives it a new
+  key. No runner serves every tenant.
 - Unknown fields are refused.
 
 **Closing the connections.** The registry is changed first. Then the web server asks the
 orchestrator, through the internal endpoint, to close the connections of the runner
 (`POST /web/v1/alpha/runners/{id}/disconnect`, `Endpoint::disconnect`). A revoked runner is then
 refused at its next connection; a changed runner connects again, and the pool takes the new
-tenant, location and slots. **A run in progress on the runner ends too**, as `runner_lost`.
+location and slots. **A run in progress on the runner ends too**, as `runner_lost`.
 
 ```mermaid
 sequenceDiagram
@@ -2082,6 +2088,12 @@ at most 64 callers can be in that part at the same time._
   only then.
 - **A runner that goes away during a run** gives a run that failed with `runner_lost`. The run is
   not repeated.
+- **The callers that are turned away are counted.** A caller that fails the TLS handshake, has a
+  certificate that no runner has, uses a wrong token or opens too many connections is a line of
+  the log at the level `debug` only, so that many callers cannot fill the log. At the default
+  level `error` the log gets one line every ten minutes in which a caller was turned away, with
+  their count (`Endpoint::refusals_summary`): `The runner endpoint turned away 42 callers in the
+  last 10 minutes.`
 
 ### On the machine of the runner
 
@@ -2178,7 +2190,7 @@ list is `alyvix.packages.folder` of the runtime, the same for the installer and 
   - A folder that is there is used as it is: its files are not checked again. Old folders are
     not removed.
   - The runs have the account of the runner, so the code of a run can change the folder of the
-    packages for the runs after it, also of other tenants on a runner of the shared pool. For
+    packages for the runs after it, which are runs of the same tenant. For
     the same reason the code of a run can read the key of the runner: see "Limits and open
     items" of `SECURITY.md` for what follows from it and what to do until each tenant has an
     account of its own.

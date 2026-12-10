@@ -54,7 +54,9 @@ async fn create_any(db: &impl ConnectionTrait, user: &str, body: &TokenCreate, n
     if body.role == TokenRole::Admin && body.tenant_id.is_some() {
         return Err(role_refused(ADMIN_OF_ONE_TENANT));
     }
-    check_tenant(db, body.tenant_id).await?;
+    if let Some(tenant_id) = body.tenant_id {
+        check_tenant(db, tenant_id).await?;
+    }
     create(db, user, body.tenant_id, &body.name, body.role, body.expires_in_days, now).await
 }
 

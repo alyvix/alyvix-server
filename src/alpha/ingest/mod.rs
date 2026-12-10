@@ -406,7 +406,7 @@ mod tests {
         let testcase_id = manifest.testcase_id;
 
         // A runner and two schedules: one of them has a timeperiod with no moment inside.
-        let (runner, _token) = runners::create(db, NewRunner { name: "rome-1", tenant_id: None, location: "rome", slots: 2, created_by: None }).await.unwrap();
+        let (runner, _token) = runners::create(db, NewRunner { name: "rome-1", tenant_id, location: "rome", slots: 2, created_by: None }).await.unwrap();
         let never = timeperiods::ActiveModel {
             display_name: ActiveValue::Set("Never".to_owned()),
             object_name: ActiveValue::Set("never".to_owned()),

@@ -6,7 +6,7 @@
 //! Each channel has its own tracer provider (the global one is never touched) with a batch span
 //! processor: spans are recorded without I/O and exported by the processor's own thread, which
 //! is why the exporter uses the blocking HTTP client. The runs of the new test cases also send
-//! gauges, through a meter provider of the channel that is made the first time it is needed.
+//! gauges, as OTLP requests that are made here, so that each point keeps the time of its measure.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -17,13 +17,18 @@ use opentelemetry::trace::{
     Span, SpanKind, Status, TraceContextExt, Tracer, TracerProvider as _,
 };
 use opentelemetry::{Context, KeyValue, Value as OtelValue};
-use opentelemetry_otlp::{MetricExporter, Protocol, SpanExporter, WithExportConfig, WithHttpConfig};
+use opentelemetry_otlp::{Protocol, SpanExporter, WithExportConfig, WithHttpConfig};
+use opentelemetry_proto::tonic::collector::metrics::v1::ExportMetricsServiceRequest;
+use opentelemetry_proto::tonic::common::v1::{AnyValue, InstrumentationScope, KeyValue as OtlpKeyValue, any_value};
+use opentelemetry_proto::tonic::metrics::v1::{Metric, ResourceMetrics, ScopeMetrics};
+use opentelemetry_proto::tonic::resource::v1::Resource as OtlpResource;
 use opentelemetry_sdk::Resource;
 use opentelemetry_sdk::error::OTelSdkResult;
-use opentelemetry_sdk::metrics::{SdkMeterProvider, Temporality};
 use opentelemetry_sdk::trace::{
     Sampler, SdkTracerProvider, SpanData, SpanExporter as SdkSpanExporter,
 };
+use prost::Message as _;
+use reqwest::header::{AUTHORIZATION, CONTENT_TYPE};
 use serde_json::{Map, Value};
 use tokio::sync::Mutex;
 
@@ -31,10 +36,8 @@ use crate::pyjson::py_str;
 use crate::secrets::SecretString;
 use crate::version::SERVER_VERSION;
 
-/// The longest wait for one request that sends gauges to the collector of a channel.
-const METRICS_TIMEOUT: Duration = Duration::from_secs(10);
-/// What a flush of the gauges may take on top of its request.
-const FLUSH_MARGIN: Duration = Duration::from_secs(2);
+/// The longest wait for one request to the collector of a channel, with spans or with gauges.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// A channel with its credentials, decrypted from the secrets store into memory.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -212,11 +215,10 @@ impl SdkSpanExporter for LoggingExporter {
     }
 }
 
-/// An HTTP client that trusts the CA of the channel.
-fn client(channel: &OtelChannel) -> Result<reqwest::blocking::ClientBuilder> {
-    let certificate = reqwest::Certificate::from_pem(channel.ca_certificate.expose().as_bytes())
-        .with_context(|| format!("invalid CA certificate of OTEL channel {}", channel.id))?;
-    Ok(reqwest::blocking::Client::builder().add_root_certificate(certificate))
+/// The CA that the collector of the channel is checked against.
+fn ca_certificate(channel: &OtelChannel) -> Result<reqwest::Certificate> {
+    reqwest::Certificate::from_pem(channel.ca_certificate.expose().as_bytes())
+        .with_context(|| format!("invalid CA certificate of OTEL channel {}", channel.id))
 }
 
 /// The OTLP path of a signal on the collector of the channel: traces and metrics go to the same one.
@@ -231,26 +233,36 @@ fn headers(channel: &OtelChannel) -> HashMap<String, String> {
     )])
 }
 
+/// What every span and every gauge of a channel says about its sender.
+fn resource_attributes(channel: &OtelChannel) -> [(&'static str, String); 5] {
+    [
+        ("service.name", channel.service_name.clone()),
+        ("service.version", SERVER_VERSION.to_owned()),
+        ("host.name", hostname()),
+        ("deployment.environment", channel.deployment_environment.clone()),
+        ("tenant_secret", channel.tenant_secret.expose().to_owned()),
+    ]
+}
+
 fn resource(channel: &OtelChannel) -> Resource {
-    Resource::builder()
-        .with_attributes([
-            KeyValue::new("service.name", channel.service_name.clone()),
-            KeyValue::new("service.version", SERVER_VERSION),
-            KeyValue::new("host.name", hostname()),
-            KeyValue::new("deployment.environment", channel.deployment_environment.clone()),
-            KeyValue::new("tenant_secret", channel.tenant_secret.expose().to_owned()),
-        ])
-        .build()
+    Resource::builder().with_attributes(resource_attributes(channel).map(|(key, value)| KeyValue::new(key, value))).build()
+}
+
+/// An attribute with a text value, as an OTLP request writes it.
+pub fn text_attribute(key: &str, value: String) -> OtlpKeyValue {
+    OtlpKeyValue { key: key.to_owned(), value: Some(AnyValue { value: Some(any_value::Value::StringValue(value)) }), ..Default::default() }
 }
 
 /// Blocking: builds the HTTP client.
 fn create_provider(channel: &OtelChannel) -> Result<SdkTracerProvider> {
     let exporter = SpanExporter::builder()
         .with_http()
-        .with_http_client(client(channel)?.build()?)
+        // The deadline of the exporter does not stop a request that is under way: the client does.
+        .with_http_client(reqwest::blocking::Client::builder().add_root_certificate(ca_certificate(channel)?).timeout(REQUEST_TIMEOUT).build()?)
         .with_protocol(Protocol::HttpBinary)
         .with_endpoint(endpoint(channel, "traces"))
         .with_headers(headers(channel))
+        .with_timeout(REQUEST_TIMEOUT)
         .build()?;
     Ok(SdkTracerProvider::builder()
         .with_resource(resource(channel))
@@ -262,36 +274,9 @@ fn create_provider(channel: &OtelChannel) -> Result<SdkTracerProvider> {
         .build())
 }
 
-/// Blocking: builds the HTTP client. The periodic reader of the provider has a thread of its own.
-fn create_meter_provider(channel: &OtelChannel) -> Result<SdkMeterProvider> {
-    // The deadline of the exporter does not stop a request that is under way: the client does.
-    let client = client(channel)?.timeout(METRICS_TIMEOUT).build()?;
-    let exporter = MetricExporter::builder()
-        .with_http()
-        .with_http_client(client)
-        .with_protocol(Protocol::HttpBinary)
-        .with_endpoint(endpoint(channel, "metrics"))
-        .with_headers(headers(channel))
-        .with_timeout(METRICS_TIMEOUT)
-        // Each value is sent once: a gauge that nothing records again is not sent again.
-        .with_temporality(Temporality::Delta)
-        .build()?;
-    Ok(SdkMeterProvider::builder()
-        .with_resource(resource(channel))
-        .with_periodic_exporter(exporter)
-        .build())
-}
-
-/// Sends at once what the gauges of a provider recorded, off the async threads. The request has
-/// its own timeout, and the wait is bounded too.
-pub async fn flush_metrics(provider: SdkMeterProvider) -> Result<()> {
-    let flushed = tokio::task::spawn_blocking(move || provider.force_flush());
-    match tokio::time::timeout(METRICS_TIMEOUT + FLUSH_MARGIN, flushed).await {
-        Ok(Ok(Ok(()))) => Ok(()),
-        Ok(Ok(Err(err))) => bail!("the gauges were not sent: {err}"),
-        Ok(Err(err)) => bail!("the gauges were not sent: {err}"),
-        Err(_) => bail!("the collector did not answer within {} seconds", METRICS_TIMEOUT.as_secs()),
-    }
+/// Blocking: builds the HTTP client that sends the gauges of a channel.
+fn create_metrics_client(channel: &OtelChannel) -> Result<reqwest::Client> {
+    Ok(reqwest::Client::builder().add_root_certificate(ca_certificate(channel)?).timeout(REQUEST_TIMEOUT).build()?)
 }
 
 /// Flushes and stops a provider off the async threads.
@@ -307,7 +292,7 @@ async fn shutdown(stop: impl FnOnce() -> OTelSdkResult + Send + 'static) {
 #[derive(Default)]
 pub struct OtelExporter {
     providers: Mutex<HashMap<i32, (OtelChannel, SdkTracerProvider)>>,
-    meter_providers: Mutex<HashMap<i32, (OtelChannel, SdkMeterProvider)>>,
+    metrics_clients: Mutex<HashMap<i32, (OtelChannel, reqwest::Client)>>,
 }
 
 impl OtelExporter {
@@ -315,21 +300,40 @@ impl OtelExporter {
         Self::default()
     }
 
-    /// The meter provider of a channel, made again when the channel changed.
-    pub async fn meter_provider(&self, channel: &OtelChannel) -> Result<SdkMeterProvider> {
-        let mut providers = self.meter_providers.lock().await;
-        if let Some((cached, provider)) = providers.get(&channel.id)
+    /// The HTTP client for the gauges of a channel, made again when the channel changed.
+    async fn metrics_client(&self, channel: &OtelChannel) -> Result<reqwest::Client> {
+        let mut clients = self.metrics_clients.lock().await;
+        if let Some((cached, client)) = clients.get(&channel.id)
             && cached == channel
         {
-            return Ok(provider.clone());
-        }
-        if let Some((_, old)) = providers.remove(&channel.id) {
-            shutdown(move || old.shutdown()).await;
+            return Ok(client.clone());
         }
         let owned = channel.clone();
-        let provider = tokio::task::spawn_blocking(move || create_meter_provider(&owned)).await??;
-        providers.insert(channel.id, (channel.clone(), provider.clone()));
-        Ok(provider)
+        let client = tokio::task::spawn_blocking(move || create_metrics_client(&owned)).await??;
+        clients.insert(channel.id, (channel.clone(), client.clone()));
+        Ok(client)
+    }
+
+    /// Sends one metric to the collector of a channel and waits for the answer. The request is
+    /// made here and not by a meter of the SDK, which gives every point the time of the sending:
+    /// the points arrive with the times that they carry.
+    pub async fn send_metric(&self, channel: &OtelChannel, scope: &str, metric: Metric) -> Result<()> {
+        let client = self.metrics_client(channel).await?;
+        let resource = OtlpResource { attributes: resource_attributes(channel).into_iter().map(|(key, value)| text_attribute(key, value)).collect(), ..Default::default() };
+        let scope_metrics = ScopeMetrics { scope: Some(InstrumentationScope { name: scope.to_owned(), ..Default::default() }), metrics: vec![metric], ..Default::default() };
+        let request = ExportMetricsServiceRequest { resource_metrics: vec![ResourceMetrics { resource: Some(resource), scope_metrics: vec![scope_metrics], ..Default::default() }] };
+        let response = client
+            .post(endpoint(channel, "metrics"))
+            .header(CONTENT_TYPE, "application/x-protobuf")
+            .header(AUTHORIZATION, channel.authorization_header.expose())
+            .body(request.encode_to_vec())
+            .send()
+            .await
+            .map_err(|err| anyhow!("the gauges were not sent: {}", err.without_url()))?;
+        if !response.status().is_success() {
+            bail!("the collector answered {} to the gauges", response.status());
+        }
+        Ok(())
     }
 
     pub async fn provider(&self, channel: &OtelChannel) -> Result<SdkTracerProvider> {
@@ -377,10 +381,7 @@ impl OtelExporter {
         if let Some((_, provider)) = removed {
             shutdown(move || provider.shutdown()).await;
         }
-        let removed = self.meter_providers.lock().await.remove(&channel_id);
-        if let Some((_, provider)) = removed {
-            shutdown(move || provider.shutdown()).await;
-        }
+        self.metrics_clients.lock().await.remove(&channel_id);
     }
 
     pub async fn close_all(&self) {
@@ -394,9 +395,6 @@ impl OtelExporter {
         for provider in providers {
             shutdown(move || provider.shutdown()).await;
         }
-        let meter_providers: Vec<SdkMeterProvider> = self.meter_providers.lock().await.drain().map(|(_, (_, provider))| provider).collect();
-        for provider in meter_providers {
-            shutdown(move || provider.shutdown()).await;
-        }
+        self.metrics_clients.lock().await.clear();
     }
 }

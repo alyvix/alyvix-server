@@ -791,10 +791,10 @@ mod tests {
             schedule_rows::Entity::update_many().col_expr(schedule_rows::Column::NextRunAt, past).filter(schedule_rows::Column::Id.eq(schedule_id)).exec(self.db()).await.unwrap();
         }
 
-        /// One connection of a runner of the shared pool, as the runner endpoint gives it.
-        fn connection(&self, runner: &str, location: &str) -> oneshot::Receiver<Job> {
+        /// One connection of a runner of a tenant, as the runner endpoint gives it.
+        fn connection(&self, runner: &str, tenant: i32, location: &str) -> oneshot::Receiver<Job> {
             let (connection, job) = oneshot::channel();
-            let runner = Runner { name: runner.to_owned(), tenant: None, location: location.to_owned(), capabilities: vec!["browser".to_owned()], slots: 8 };
+            let runner = Runner { name: runner.to_owned(), tenant, location: location.to_owned(), capabilities: vec!["browser".to_owned()], slots: 8 };
             assert!(self.pool.connected(runner, connection).is_ok());
             job
         }
@@ -838,7 +838,7 @@ mod tests {
         .unwrap()
         .id;
         let outside = fixture.schedule(ours, testcase, Some(never)).await;
-        let (first, second) = (fixture.connection("rome-1", "default"), fixture.connection("rome-1", "default"));
+        let (first, second) = (fixture.connection("rome-1", ours, "default"), fixture.connection("rome-1", ours, "default"));
 
         fixture.scheduler.pass().await.unwrap();
         assert_eq!(fixture.counts(), (0, 1));
@@ -887,7 +887,7 @@ mod tests {
         for (tenant, testcase) in [(ours, login), (ours, search), (others, theirs)] {
             fixture.schedule(tenant, testcase, None).await;
         }
-        let connections = [fixture.connection("rome-1", "default"), fixture.connection("rome-1", "default"), fixture.connection("rome-1", "default")];
+        let connections = [fixture.connection("rome-1", ours, "default"), fixture.connection("oslo-1", others, "default"), fixture.connection("rome-1", ours, "default")];
 
         // Three runs are due and three slots are free, but the license has two seats.
         fixture.scheduler.pass().await.unwrap();
@@ -907,7 +907,7 @@ mod tests {
         let ask = |tenant_id, testcase_id, location: Option<&str>| RunNow { tenant_id, testcase_id, revision_id: None, location: location.map(str::to_owned), arguments: Map::new() };
         assert_eq!(fixture.scheduler.run_now(ask(others, login, None)).await.unwrap(), Asked::NotFound);
         assert_eq!(fixture.scheduler.run_now(ask(ours, login, Some("oslo"))).await.unwrap(), Asked::Queued);
-        let manual = fixture.connection("rome-1", "default");
+        let manual = fixture.connection("rome-1", ours, "default");
         fixture.scheduler.pass().await.unwrap();
         // No place has the location: the run fails at once, it does not wait.
         let refused = fixture.next_ended().await;
@@ -925,7 +925,7 @@ mod tests {
         looping.await.unwrap();
 
         // A desktop session holds a seat of the license, also when idle.
-        let _idle = fixture.connection("rome-1", "default");
+        let _idle = fixture.connection("rome-1", ours, "default");
         assert_eq!(fixture.scheduler.seats().await.unwrap(), 2);
         crate::entities::agents::ActiveModel {
             domain: ActiveValue::Set(".".to_owned()),
@@ -957,7 +957,7 @@ mod tests {
         for (tenant, name, value) in [(ours, "password", "s3cret"), (ours, "unused", "u"), (others, "token", "theirs")] {
             assert!(tenant_secrets::put(&fixture.secrets, tenant, name.to_owned(), crate::secrets::SecretString::new(value)).await.unwrap());
         }
-        let connection = fixture.connection("rome-1", "default");
+        let connection = fixture.connection("rome-1", ours, "default");
 
         // The schedule says the city; the tenant gives the region. A name that the revision does
         // not declare as a value is not sent, and neither is a secret of another tenant.
@@ -984,7 +984,7 @@ mod tests {
 
         // With the version in its allow list the run starts, and takes the hash of the list.
         packages::replace(fixture.db(), ours, numpy("2.0.0")).await.unwrap();
-        let connection = fixture.connection("rome-1", "default");
+        let connection = fixture.connection("rome-1", ours, "default");
         let ask = RunNow { tenant_id: ours, testcase_id: login, revision_id: None, location: None, arguments: Map::new() };
         assert_eq!(fixture.scheduler.run_now(ask).await.unwrap(), Asked::Queued);
         fixture.scheduler.pass().await.unwrap();
@@ -1010,7 +1010,7 @@ mod tests {
         let ask = |arguments: Value| RunNow { tenant_id: ours, testcase_id: login, revision_id: None, location: None, arguments: arguments.as_object().cloned().unwrap() };
 
         // Without a value the parameter gets the file with its own name.
-        let connection = fixture.connection("rome-1", "default");
+        let connection = fixture.connection("rome-1", ours, "default");
         assert_eq!(fixture.scheduler.run_now(ask(json!({}))).await.unwrap(), Asked::Queued);
         fixture.scheduler.pass().await.unwrap();
         let request = taken(connection, LOST).await;
@@ -1021,7 +1021,7 @@ mod tests {
         let schedule = fixture.schedule(ours, login, None).await;
         let named = Expr::value(json!({"city": "rome", "data": "customers"}));
         schedule_rows::Entity::update_many().col_expr(schedule_rows::Column::Parameters, named).filter(schedule_rows::Column::Id.eq(schedule)).exec(fixture.db()).await.unwrap();
-        let connection = fixture.connection("rome-1", "default");
+        let connection = fixture.connection("rome-1", ours, "default");
         fixture.scheduler.pass().await.unwrap();
         let request = taken(connection, LOST).await;
         assert_eq!(given(&request), [("data".to_owned(), "customers.csv".to_owned(), format!("customers of {ours}").into_bytes())]);
@@ -1031,7 +1031,7 @@ mod tests {
         // A file of another tenant, or one that is not there, is not given: the runtime refuses
         // the run and names the parameter.
         for name in ["theirs", "missing"] {
-            let connection = fixture.connection("rome-1", "default");
+            let connection = fixture.connection("rome-1", ours, "default");
             assert_eq!(fixture.scheduler.run_now(ask(json!({"data": name}))).await.unwrap(), Asked::Queued);
             fixture.scheduler.pass().await.unwrap();
             assert!(taken(connection, LOST).await.files.is_empty());

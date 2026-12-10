@@ -49,6 +49,8 @@ jsonwebtoken = { version = "11", features = ["rust_crypto"] }
 opentelemetry = "0.33"
 opentelemetry-otlp = { version = "0.33", default-features = false, features = ["trace", "http-proto", "reqwest-blocking-client"] }
 opentelemetry_sdk = { version = "0.33", features = ["trace"] }
+opentelemetry-proto = { version = "0.33", default-features = false, features = ["gen-tonic-messages", "metrics"] }
+prost = "0.14"
 pbkdf2 = { version = "0.13.0", features = ["hmac", "sha2"] }
 rand = "0.8.5"
 # `x509-parser`: the orchestrator reads the certificate request of a runner.

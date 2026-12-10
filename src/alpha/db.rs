@@ -185,7 +185,7 @@ pub(crate) mod tests {
         assert!(schema_is_current(db).await.unwrap());
         // A second start changes nothing.
         migrate(db).await.unwrap();
-        assert_eq!(count(db, "SELECT count(*) FROM alpha.seaql_migrations", vec![]).await, 3);
+        assert_eq!(count(db, "SELECT count(*) FROM alpha.seaql_migrations", vec![]).await, 4);
         // The list of the public schema did not see the new migrations, and is still current.
         assert_eq!(count(db, public, vec![]).await, applied);
         assert!(bootstrap::schema_is_current(db).await.unwrap());
@@ -309,11 +309,11 @@ pub(crate) mod tests {
         .unwrap();
         assert!(tenant_packages::Entity::find_by_id((tenant_id, "requests".to_owned())).one(db).await.unwrap().is_some());
 
-        let runner = runners::ActiveModel { name: ActiveValue::Set("r1".to_owned()), ..Default::default() }
+        let runner = runners::ActiveModel { name: ActiveValue::Set("r1".to_owned()), tenant_id: ActiveValue::Set(tenant_id), ..Default::default() }
             .insert(db)
             .await
             .unwrap();
-        assert_eq!((runner.location.as_str(), runner.slots, runner.tenant_id), ("default", 1, None));
+        assert_eq!((runner.location.as_str(), runner.slots, runner.tenant_id), ("default", 1, tenant_id));
         assert!(runner.capabilities.is_empty());
 
         let key = blobs::ActiveModel {
@@ -407,7 +407,7 @@ pub(crate) mod tests {
 
         // A test case and a runner keep their tenant.
         testcase(db, acme, "login").await;
-        runners::ActiveModel { name: ActiveValue::Set("r1".to_owned()), tenant_id: ActiveValue::Set(Some(other)), ..Default::default() }.insert(db).await.unwrap();
+        runners::ActiveModel { name: ActiveValue::Set("r1".to_owned()), tenant_id: ActiveValue::Set(other), ..Default::default() }.insert(db).await.unwrap();
         assert!(keeps_tenant(db, acme).await.unwrap() && keeps_tenant(db, other).await.unwrap());
         assert!(!keeps_tenant(db, free).await.unwrap());
         assert!(tenants::Entity::delete_by_id(free).exec(db).await.is_ok());
