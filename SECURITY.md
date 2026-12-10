@@ -529,6 +529,7 @@ on demand. `<data>` is `%ProgramData%\Alyvix` on Windows; on Linux the configura
 | --- | --- | --- |
 | Data folders themselves | SYSTEM, Administrators full; Users read; owner Administrators | `root 0755` |
 | `config.json`, `mapping.json`, `certs/jwt/`, `certs/webserver/` | SYSTEM, Administrators full; web server account read | `root:alyvix-web 0640` (folders `0750`) |
+| `server_id` (a file on Linux only) | a registry value that every user reads | `root:alyvix-web 0640` |
 | `certs/` (configuration and state), the folder itself | as the data folders | `root 0755` |
 | `certs/internal/ca.crt` | SYSTEM, Administrators full; Users and web server account read | `root 0644` |
 | `secrets/` | SYSTEM, Administrators only | `root 0700`, files `0600` |

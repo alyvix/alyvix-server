@@ -8,6 +8,7 @@
 //! | --- | --- | --- |
 //! | data folder, the `certs` folders themselves | Admins full, Users read, nobody else creates | root 0755 |
 //! | `config.json`, `mapping.json`, `certs/jwt`, `certs/webserver` | Admins full, web server read | root:alyvix-web 0640 / 0750 |
+//! | `server_id` (a file on Linux only) | a registry value that users read | root:alyvix-web 0640 |
 //! | `certs/internal/ca.crt` | Admins full, Users read | root 0644 |
 //! | `secrets/`, `license/`, `certs/local/`, orchestrator logs | Admins only | root 0700 / 0600 |
 //! | web server logs | Admins full, web server modify | alyvix-web 0750 |
@@ -44,6 +45,10 @@ pub fn apply_all(paths: &Paths, web_server: Option<&AccountId>) -> Vec<String> {
     }
     apply(&mut errors, &paths.config_file(), "config.json", |path| acl::readable_by_web_server(path, web_server));
     apply(&mut errors, &paths.mapping_file(), "mapping.json", |path| acl::readable_by_web_server(path, web_server));
+    // The web server names this server in the reports it takes, and the orchestrator creates the
+    // file for root only.
+    #[cfg(unix)]
+    apply(&mut errors, &paths.server_id_file(), "server id", |path| acl::readable_by_web_server(path, web_server));
     // The web server must pass through certs to its certificate and to the JWT key. The folder is
     // created with the file mask of the service, so for root only, when the certificate is made.
     apply(&mut errors, &paths.config_certs(), "certificates folder of the configuration", acl::data_root);

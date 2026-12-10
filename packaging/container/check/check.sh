@@ -182,6 +182,7 @@ echo "web_account_uid $(id -u alyvix-web)"
 echo "password_file $(stat --format '%U %a' /run/secrets/alyvix_db_password)"
 echo "master_key $(stat --format '%U %a' /var/lib/alyvix/secrets/master.key)"
 echo "server_id $(cat /etc/alyvix/server_id)"
+echo "server_id_file $(stat --format '%U:%G %a' /etc/alyvix/server_id)"
 echo "host_name $(cat /proc/sys/kernel/hostname)"
 if grep --quiet --extended-regexp '"(encrypted_)?password"' /etc/alyvix/config.json; then
     echo "config_password yes"
@@ -207,6 +208,8 @@ ok "the database password is a file of root, mode 600"
 ok "config.json holds no password, clear or encrypted"
 [ "$(fact master_key)" = "root 600" ] || fail "the master key is $(fact master_key), not root 600"
 ok "the master key is in the state volume, root 600"
+[ "$(fact server_id_file)" = "root:alyvix-web 640" ] || fail "the server id file is $(fact server_id_file), so the web server cannot read it"
+ok "the web server can read the server id, other users cannot"
 [ "$(fact host_name)" = alyvix-server ] || fail "the host name is $(fact host_name)"
 ok "the host name is fixed: alyvix-server"
 server_id=$(fact server_id)
@@ -267,7 +270,9 @@ ok "the runner reported its runtime and the capability browser"
 runner_facts=$(compose exec -T runner bash -s <<'SCRIPT'
 set -u
 grep --extended-regexp '^(Uid|CapPrm|CapEff|CapBnd|CapAmb|NoNewPrivs|Seccomp):' /proc/1/status
-echo "listening $(awk 'NR > 1 && $4 == "0A"' /proc/net/tcp /proc/net/tcp6 | wc -l)"
+# Sockets in the state LISTEN. The name resolver of Docker has one on 127.0.0.11 in every
+# container of a Compose network: it is not of the runner.
+echo "listening $(awk '$4 == "0A" && $2 !~ /^0B00007F:/ {print $2}' /proc/net/tcp /proc/net/tcp6 | tr '\n' ' ')"
 echo "state $(stat --format '%U %a' /var/lib/alyvix-runner)"
 echo "identity $(stat --format '%U %a' /var/lib/alyvix-runner/identity.json)"
 case ",$(awk '$2 == "/" {print $4}' /proc/mounts)," in
@@ -284,7 +289,7 @@ for capability in CapPrm: CapEff: CapBnd: CapAmb:; do
 done
 [ "$(runner_fact NoNewPrivs:)" = 1 ] && [ "$(runner_fact Seccomp:)" = 2 ] || fail "the runner has no no-new-privs or no system call filter"
 ok "the runner runs as 10001 with no capability, no-new-privileges and a system call filter"
-[ "$(runner_fact listening)" = 0 ] || fail "the runner listens on a port"
+[ -z "$(runner_fact listening)" ] || fail "the runner listens on a port: $(runner_fact listening)"
 ok "the runner listens on no port"
 [ "$(runner_fact root_file_system)" = read-only ] || fail "the root file system of the runner is writable"
 ok "the root file system of the runner is read-only"
