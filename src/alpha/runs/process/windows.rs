@@ -8,16 +8,12 @@
 //!   can leave the job, and closing the job kills the whole tree;
 //! - it inherits the three ends of its pipes and no other handle of the server;
 //! - its environment is the one given here, with nothing of the server's.
-//!
-//! The process is treated as one that can be taken over: it executes the code of a user and
-//! drives a browser on pages nobody controls.
 
 use std::ffi::{OsStr, c_void};
 use std::fs::File;
 use std::io::{self, Read};
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
-use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{HANDLE, HANDLE_FLAG_INHERIT, SetHandleInformation, WAIT_OBJECT_0, WAIT_TIMEOUT};
@@ -36,28 +32,10 @@ use windows::Win32::System::Threading::{
 };
 use windows::core::{PCWSTR, PWSTR};
 
-/// How much of the standard error of a run is kept: it is a log for the people of the server.
-const STDERR_KEPT_BYTES: usize = 64 * 1024;
+use super::{Ended, Limits, Spec, keep, tail};
+
 /// How long the system may take to end the processes of a job that was terminated.
 const KILL_WAIT: Duration = Duration::from_secs(5);
-
-/// What the processes of one run may use, all together.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Limits {
-    /// Processes alive at the same time.
-    pub processes: u32,
-    pub memory_bytes: u64,
-}
-
-pub struct Spec {
-    pub program: PathBuf,
-    pub arguments: Vec<String>,
-    /// The working folder of the process.
-    pub folder: PathBuf,
-    /// The whole environment of the process.
-    pub environment: Vec<(String, String)>,
-    pub limits: Limits,
-}
 
 /// The two pipes that the host of the run speaks on.
 pub struct Pipes {
@@ -71,15 +49,6 @@ pub struct Process {
     process: OwnedHandle,
     /// Closed last: the job has "kill on close".
     job: OwnedHandle,
-}
-
-/// How a run left the machine.
-#[derive(Debug)]
-pub struct Ended {
-    /// `None` when the program was still running and was killed.
-    pub exit_code: Option<u32>,
-    /// The end of what the run wrote on its standard error.
-    pub stderr: String,
 }
 
 fn os_error(what: &'static str) -> impl Fn(windows::core::Error) -> io::Error {
@@ -250,13 +219,9 @@ fn drain(mut pipe: File) -> Vec<u8> {
     let mut chunk = [0_u8; 8192];
     // An error ends the reading as the end of the stream does: the log is only shorter.
     while let Ok(read @ 1..) = pipe.read(&mut chunk) {
-        kept.extend_from_slice(&chunk[..read]);
-        if kept.len() > 2 * STDERR_KEPT_BYTES {
-            kept.drain(..kept.len() - STDERR_KEPT_BYTES);
-        }
+        keep(&mut kept, &chunk[..read]);
     }
-    let cut = kept.len().saturating_sub(STDERR_KEPT_BYTES);
-    kept.split_off(cut)
+    tail(kept)
 }
 
 /// Starts the program. The calls to the system block for a short time: call it on the blocking pool.
@@ -376,6 +341,8 @@ impl Process {
 
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
+
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     use super::*;

@@ -1115,7 +1115,7 @@ const PACKAGES_MAX: usize = 500;
 pub struct PackageName(String);
 
 impl PackageName {
-    #[cfg_attr(all(not(windows), not(test)), expect(dead_code, reason = "only a runner uses it, and the runner is written for Windows first"))]
+    #[cfg_attr(all(not(any(windows, target_os = "linux")), not(test)), expect(dead_code, reason = "only a runner uses it, and the runner is written for Windows and for Linux"))]
     pub fn as_str(&self) -> &str {
         &self.0
     }
@@ -1139,7 +1139,7 @@ impl TryFrom<String> for PackageName {
 pub struct PackageVersion(String);
 
 impl PackageVersion {
-    #[cfg_attr(all(not(windows), not(test)), expect(dead_code, reason = "only a runner uses it, and the runner is written for Windows first"))]
+    #[cfg_attr(all(not(any(windows, target_os = "linux")), not(test)), expect(dead_code, reason = "only a runner uses it, and the runner is written for Windows and for Linux"))]
     pub fn as_str(&self) -> &str {
         &self.0
     }

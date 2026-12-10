@@ -243,7 +243,7 @@ impl InternalCa {
 
 /// A new key pair of a runner (the private key, which never leaves the runner) and the
 /// certificate request for it.
-#[cfg_attr(all(not(windows), not(test)), expect(dead_code, reason = "only a runner uses it, and the runner is written for Windows first"))]
+#[cfg_attr(all(not(any(windows, target_os = "linux")), not(test)), expect(dead_code, reason = "only a runner uses it, and the runner is written for Windows and for Linux"))]
 pub fn runner_request() -> Result<(SecretString, String)> {
     let key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256)?;
     let request = CertificateParams::default().serialize_request(&key)?;

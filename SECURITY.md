@@ -720,8 +720,11 @@ Passphrases are read with a hidden prompt, never from the command line.
   a cached logon; while it fails the agent is refused.
 - **Memory**: secrets are not wiped from memory after use.
 - **Runs of the new test cases** (`docs/alpha.md`): a run has the account of the process that
-  starts it, inside a job with limits and with an environment of its own; an account for each
-  tenant is not built yet. Runs on the machine of the server are off for this reason
+  starts it and an environment of its own. On Windows it is inside a job object with limits,
+  which nothing it starts can leave. On Linux it is a process group: a process that leaves the
+  group on purpose is not killed with the run, and the processes and the memory of one run are
+  not limited, so a runner on Linux belongs in a container or in a service with limits of its
+  own. An account for each tenant is not built yet. Runs on the machine of the server are off for this reason
   (`local_slots` is 0). **On a runner the code of a test case can read what the account of the
   runner can read, and this includes the key and the certificate of the runner**
   (`identity.json` in its state folder). A program that holds them can connect to the

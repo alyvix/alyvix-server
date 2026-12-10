@@ -499,7 +499,7 @@ async fn install_in(place: &Place, folder: &Path, archive: &[u8], packages: &[Pa
         .collect();
     environment.push((PACKAGES_VARIABLE.to_owned(), text(target)?));
     let arguments = vec!["-I".to_owned(), "-m".to_owned(), "alyvix".to_owned(), "packages".to_owned(), "install".to_owned(), text(&testcase_file)?, "--hashes".to_owned(), text(&hashes_file)?];
-    let spec = Spec { program: place.runtime_home.join("python.exe"), arguments, folder: folder.to_owned(), environment, limits: place.limits };
+    let spec = Spec { program: place.runtime_home.join(local::PYTHON), arguments, folder: folder.to_owned(), environment, limits: place.limits };
     let (process, Pipes { stdin, mut stdout }) = Process::spawn(spec).await.context("start the installer")?;
     drop(stdin);
     // The standard output only says what the installer does; its errors are on the standard error.
@@ -668,7 +668,7 @@ mod tests {
                 token_file: Some(home.join("token")),
                 state_dir: home.join("state"),
                 runtime_home: testing::runtime_home(),
-                browsers: PathBuf::from(std::env::var("LOCALAPPDATA").unwrap()).join("alyvix-alpha").join("browsers"),
+                browsers: testing::browsers(),
                 work_dir: home.join("work"),
                 max_processes: default_processes(),
                 max_memory_mb: default_memory_mb(),

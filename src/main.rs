@@ -311,12 +311,12 @@ async fn dispatch(cli: Cli) -> Result<()> {
 
 async fn runner() -> Result<()> {
     logging::init_console();
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     {
         let file = platform::Paths::resolve()?.config_dir.join("runner.json");
         alpha::runner::run(alpha::runner::RunnerSettings::load(&file)?, shutdown_on_signal()).await
     }
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "linux")))]
     anyhow::bail!("The runner role is not available on this system yet.")
 }
 

@@ -23,8 +23,8 @@ pub mod packages;
 pub mod publication;
 pub mod repositories;
 pub mod retention;
-// A runner starts the process of a run, which is written for Windows first.
-#[cfg(windows)]
+// A runner starts the process of a run, which is written for Windows and for Linux.
+#[cfg(any(windows, target_os = "linux"))]
 pub mod runner;
 pub mod runs;
 pub mod scheduler;

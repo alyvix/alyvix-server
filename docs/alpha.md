@@ -44,7 +44,7 @@ As every key, they can be set with a variable: `ALYVIX_ALPHA__ENABLED=true`,
 | `src/alpha/retention.rs` | What the cleaner deletes of the new test cases (`pass`): expired months and runs, pictures that no run shows, leases that ended. See [Retention](#retention) |
 | `migration/src/alpha/` | The migrations of the schema `alpha`, a list apart from the ones of the public schema |
 | `src/alpha/session/` | The session protocol spoken with the process of a run: `framing.rs`, `client.rs` (`Session`), `messages.rs` |
-| `src/alpha/runs/` | Executing a run: `run.rs` (`Request`, `Failure`, `converse`), `process.rs` (`Process`, the job object), `local.rs` (`execute`), `pool.rs` (`RunnerPool`), `wire.rs`, `endpoint.rs` (`Endpoint`) and `remote.rs` for runners |
+| `src/alpha/runs/` | Executing a run: `run.rs` (`Request`, `Failure`, `converse`), `process/` (`Process`: a job object on Windows, a process group on Linux), `local.rs` (`execute`), `pool.rs` (`RunnerPool`), `wire.rs`, `endpoint.rs` (`Endpoint`) and `remote.rs` for runners |
 | `src/alpha/scheduler.rs` | When a run starts: the schedules that are due, the queue, the seats of the license, "run now" (`Scheduler`, `parallel_runs`) |
 | `src/alpha/ingest/` | Storing a run: `mod.rs` takes every run that leaves the scheduler (`run`), `report.rs` reads a report file or a test case file as untrusted input (`read`, `read_testcase`, `Report`, `Invalid`), `store.rs` writes its rows in one transaction (`store`, `store_failed`) |
 | `src/alpha/publication.rs` | What a stored run sends to the channels of its tenant: `StoredRun`, the lines of version 2 of the line protocol (`line_protocol_v2`), the trace (`record_trace`), the points of the gauge (`duration_points`) and the export to an OpenTelemetry channel (`export`). `src/services/publication.rs: schedule_run` starts it after the commit |
@@ -1207,16 +1207,16 @@ flowchart TB
         take["open_report: one plain file, size limit"]
         remove["remove_folder"]
     end
-    subgraph process ["process.rs: Process"]
-        spawn["spawn: suspended, job object, clean environment"]
-        stop["end: wait, then kill the job"]
+    subgraph process ["process/: Process"]
+        spawn["spawn: clean environment, in a job object (Windows) or a process group (Linux)"]
+        stop["end: wait, then kill the job or the group"]
     end
     runtime["python -I -m alyvix session --stdio, and its browser"]
     spool["spool: &lt;run_id&gt;.alyvix-report"]
 
     request -->|"bytes of the test case file and of the files of the run"| folder
     folder -->|"Spec: program, folder, environment, Limits"| spawn
-    spawn -->|"starts inside the job"| runtime
+    spawn -->|"starts inside the job or the group"| runtime
     spawn -->|"Pipes: stdin, stdout"| converse
     converse -->|"initialize, load, run, shutdown"| runtime
     runtime -->|"report file in the report folder"| take
@@ -1229,19 +1229,28 @@ flowchart TB
 _One local run in `local::execute`. The result is `Executed` (runtime version, platform,
 `RunFinished`, path of the report in the spool) or a `Failure` with a stable code._
 
-- **The job object** (`process.rs`, Windows) holds the runtime and everything it starts: the
-  browser, its helpers. It has a limit of processes and of memory, and it kills all of them when
-  its handle is closed, so a server that dies leaves no run behind. The process starts suspended
-  and is put in the job before it executes anything.
+- **On Windows, the job object** (`process/windows.rs`) holds the runtime and everything it
+  starts: the browser, its helpers. It has a limit of processes and of memory, and it kills all
+  of them when its handle is closed, so a server that dies leaves no run behind. The process
+  starts suspended and is put in the job before it executes anything.
+- **On Linux, a process group** (`process/linux.rs`). The runtime leads a new group, and the end
+  of the run kills the whole group, also after a normal end. Two things are weaker than on
+  Windows, and are left to the container or to the service of the runner: a process that leaves
+  the group on purpose (a new session) is not killed with the run, and nothing sets the
+  processes and the memory of one run. When the runner dies, the runtime of a run in progress
+  ends at the end of its input; what else the run started ends with the container or with the
+  service.
 - **Only three handles are inherited**: the pipes of standard input, output and error. Standard
   error is the technical log of the runtime; the server keeps its last 64 KiB for its own log.
-- **The environment is written from nothing**: the system folder, a `PATH` with the system folders
-  only, and `TEMP`, `USERPROFILE`, `APPDATA` and `LOCALAPPDATA` inside the folder of the run, plus
-  the folder of the browsers and, on a runner, the folder of the Python packages
-  (`ALYVIX_PACKAGES_DIR`). No variable of the server reaches the run. Python starts in isolated
-  mode (`-I`), so the folder of the run is not a place where it looks for modules.
+- **The environment is written from nothing.** On Windows: the system folder, a `PATH` with the
+  system folders only, and `TEMP`, `USERPROFILE`, `APPDATA` and `LOCALAPPDATA` inside the folder
+  of the run. On Linux: a `PATH` with the system folders only, `HOME` and `TMPDIR` inside the
+  folder of the run, and `LANG=C.UTF-8`. On both, the folder of the browsers and, on a runner,
+  the folder of the Python packages (`ALYVIX_PACKAGES_DIR`). No variable of the server reaches
+  the run. Python starts in isolated mode (`-I`), so the folder of the run is not a place where
+  it looks for modules.
 - **The time limit covers the whole run**, from the start of the process. After it, or after any
-  error of the session, the job is killed at once (`run_time_limit`, `runtime_lost`). After a
+  error of the session, everything is killed at once (`run_time_limit`, `runtime_lost`). After a
   normal end the runtime has ten seconds to leave.
 - **The report is untrusted input.** It is taken only when every process of the run is dead: the
   report folder must be a plain folder with one plain file under the size limit; a link is never
@@ -2103,7 +2112,7 @@ instead of speaking it. The files of a run come after the test case file; the ru
 their count and sizes against the limits of a run before it reads them (at most 100, each at most
 10 MiB, 64 MiB together), and ends the connection otherwise, as for a test case file that is too
 large (see [Files of a tenant](#files-of-a-tenant)). When it starts it removes the folders of runs
-that a runner which was stopped left behind. **Today the role runs on Windows only**, as the
+that a runner which was stopped left behind. The role runs on Windows and on Linux, as the
 process of a run.
 
 Its settings are the file `runner.json` of the configuration folder, and variables
@@ -2160,8 +2169,8 @@ list is `alyvix.packages.folder` of the runtime, the same for the installer and 
 - **The installer is the runtime of the runner** (`runtime_home`), never a program that a
   message names. The runner writes the test case file and `hashes.json` (`{"name==version":
   "sha256"}`) into a new folder of `work_dir`, starts `python -I -m alyvix packages install
-  testcase.alyvix --hashes hashes.json` with its own account, in a job object with the limits of
-  a run, and removes the folder after it.
+  testcase.alyvix --hashes hashes.json` with its own account, as it starts the process of a run,
+  and removes the folder after it.
 - **The package index is the one of the runner.** The installer has the environment of the
   runner, so `pip` takes the index, the proxy and the certificates that the account of the
   runner is set up with (`pip.ini` or `pip.conf`, `PIP_INDEX_URL`, `PIP_EXTRA_INDEX_URL`). No

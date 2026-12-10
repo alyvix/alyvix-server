@@ -82,7 +82,7 @@ impl Request {
 #[derive(Debug)]
 pub struct Executed {
     pub runtime_version: String,
-    #[cfg_attr(all(test, not(windows)), expect(dead_code, reason = "only the tests that start a run read it, and a run starts on Windows first"))]
+    #[cfg_attr(all(test, not(any(windows, target_os = "linux"))), expect(dead_code, reason = "only the tests that start a run read it, and a run starts on Windows and on Linux"))]
     pub platform: Platform,
     pub finished: RunFinished,
     /// The report file in the spool; the code that stores the run deletes it.

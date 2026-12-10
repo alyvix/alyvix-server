@@ -1,9 +1,8 @@
 # SPDX-FileCopyrightText: 2026 Alan Pipitone
 # SPDX-License-Identifier: AGPL-3.0-or-later
 
-# The checks of every push to `main`: lint and tests on Linux and on Windows. On Windows also the
-# tests that need a database and the runtime, because the process of a run starts only there
-# for now.
+# The checks of every push to `main`, on Linux and on Windows: lint, tests, and the tests that
+# need a database and the runtime, which start real runs.
 #
 # The build needs two things next to the folder of this repository:
 #   alyvix-alpha                 the runtime, from the branch `alpha` of the public repository
@@ -87,34 +86,38 @@ jobs:
 
       # From here on: the tests with a database and the runtime.
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        if: runner.os == 'Windows'
         with:
           python-version: "3.12"
       - name: Keep the libraries that Conan built
-        if: runner.os == 'Windows'
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.conan2/p
           key: conan-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('alyvix-alpha/native/conan/**', 'alyvix-alpha/native/crates/alyvix-vision-sys/build.rs') }}
       - name: Install the runtime and its browser in a virtual environment
-        if: runner.os == 'Windows'
-        # The build of the package installs Conan by itself.
+        # The build of the package installs Conan by itself. On Linux the browser needs system
+        # libraries, which its installer adds.
         run: |
           python -m venv "$RUNNER_TEMP/runtime"
-          "$RUNNER_TEMP/runtime/Scripts/python.exe" -m pip install ./alyvix-alpha
-          "$RUNNER_TEMP/runtime/Scripts/alyvix.exe" browsers install
-      - name: Start a database for the tests
+          bin="$RUNNER_TEMP/runtime/${{ runner.os == 'Windows' && 'Scripts' || 'bin' }}"
+          "$bin/python" -m pip install ./alyvix-alpha
+          "$bin/alyvix" browsers install ${{ runner.os == 'Linux' && '--with-deps' || '' }}
+          echo "ALYVIX_TEST_RUNTIME_HOME=$bin" >> "$GITHUB_ENV"
+      # A new cluster of the PostgreSQL of the machine, which listens on the loopback address
+      # only and lives as long as this job: it asks for no password.
+      - name: Start a database for the tests (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
-        # A new cluster of the PostgreSQL of the machine, which listens on the loopback address
-        # only and lives as long as this job: it asks for no password.
         run: |
           & "$env:PGBIN\initdb.exe" --pgdata="$env:RUNNER_TEMP\pg" --username=postgres --auth=trust --encoding=UTF8
           & "$env:PGBIN\pg_ctl.exe" --pgdata="$env:RUNNER_TEMP\pg" --log="$env:RUNNER_TEMP\pg.log" --options="-p 54329 -c listen_addresses=127.0.0.1" --wait start
+      - name: Start a database for the tests (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          pgbin="$(ls -d /usr/lib/postgresql/*/bin | sort -V | tail -n 1)"
+          "$pgbin/initdb" --pgdata="$RUNNER_TEMP/pg" --username=postgres --auth=trust --encoding=UTF8
+          "$pgbin/pg_ctl" --pgdata="$RUNNER_TEMP/pg" --log="$RUNNER_TEMP/pg.log" --options="-p 54329 -c listen_addresses=127.0.0.1 -c unix_socket_directories=$RUNNER_TEMP" --wait start
       - name: Test with the database and the runtime
-        if: runner.os == 'Windows'
         working-directory: alyvix-server
         env:
           ALYVIX_TEST_DATABASE_URL: postgres://postgres@127.0.0.1:54329/postgres
-          ALYVIX_TEST_RUNTIME_HOME: ${{ runner.temp }}/runtime/Scripts
         run: cargo test --locked -- --ignored "alpha::"

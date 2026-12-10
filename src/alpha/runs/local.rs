@@ -11,13 +11,13 @@
 
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read};
-use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use tokio::io::BufReader;
 use uuid::Uuid;
-use windows::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT};
+
+pub use self::system::PYTHON;
 
 use super::process::{Limits, Pipes, Process, Spec};
 use super::run::{Executed, Failure, REPORT_FOLDER, Request, RunFile, TESTCASE_FILE, converse, file_path};
@@ -54,24 +54,86 @@ impl Place {
     }
 }
 
+/// What Windows asks of a run: the name of Python, the variables that a program needs to start,
+/// and how a link is recognised.
+#[cfg(windows)]
+mod system {
+    use std::fs::{Metadata, OpenOptions};
+    use std::io;
+    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+
+    use windows::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT};
+
+    /// The Python executable in the folder of the runtime.
+    pub const PYTHON: &str = "python.exe";
+
+    /// The variables of the system, and the folders of the run in place of the profile of an
+    /// account.
+    pub fn environment(home: &str, temp: &str) -> io::Result<Vec<(String, String)>> {
+        let system_root = std::env::var("SystemRoot").map_err(io::Error::other)?;
+        Ok(vec![
+            ("SystemRoot".to_owned(), system_root.clone()),
+            ("windir".to_owned(), system_root.clone()),
+            ("SystemDrive".to_owned(), system_root.chars().take(2).collect()),
+            ("PATH".to_owned(), format!(r"{system_root}\System32;{system_root}")),
+            ("TEMP".to_owned(), temp.to_owned()),
+            ("TMP".to_owned(), temp.to_owned()),
+            ("USERPROFILE".to_owned(), home.to_owned()),
+            ("APPDATA".to_owned(), format!(r"{home}\AppData\Roaming")),
+            ("LOCALAPPDATA".to_owned(), format!(r"{home}\AppData\Local")),
+        ])
+    }
+
+    /// Opens a link itself and not what it points to.
+    pub fn not_following(options: &mut OpenOptions) -> &mut OpenOptions {
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
+    }
+
+    /// A junction and a link say that they are a folder or a file as well.
+    pub fn is_link(metadata: &Metadata) -> bool {
+        metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0
+    }
+}
+
+/// What Linux asks of a run: the name of Python, the variables that a program needs to start,
+/// and how a link is recognised.
+#[cfg(target_os = "linux")]
+mod system {
+    use std::fs::{Metadata, OpenOptions};
+    use std::io;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    /// The Python executable in the folder of the runtime.
+    pub const PYTHON: &str = "python";
+
+    /// The folders of the run in place of the home of an account, and UTF-8 for the texts of
+    /// Python whatever the machine has.
+    pub fn environment(home: &str, temp: &str) -> io::Result<Vec<(String, String)>> {
+        Ok(vec![
+            ("PATH".to_owned(), "/usr/local/bin:/usr/bin:/bin".to_owned()),
+            ("HOME".to_owned(), home.to_owned()),
+            ("TMPDIR".to_owned(), temp.to_owned()),
+            ("LANG".to_owned(), "C.UTF-8".to_owned()),
+        ])
+    }
+
+    /// The open fails on a link, and does not wait on a pipe that a run left in the place of a
+    /// file.
+    pub fn not_following(options: &mut OpenOptions) -> &mut OpenOptions {
+        options.custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
+    }
+
+    pub fn is_link(metadata: &Metadata) -> bool {
+        metadata.file_type().is_symlink()
+    }
+}
+
 /// The environment of a run: what Python, the browser library and the browser need to start, and
 /// folders of the run in place of the profile of an account. Nothing of the server is in it.
 fn environment(place: &Place, folder: &Path) -> io::Result<Vec<(String, String)>> {
     let text = |path: &Path| path.to_str().map(str::to_owned).ok_or_else(|| io::Error::other("a path of the run is not text"));
-    let system_root = std::env::var("SystemRoot").map_err(io::Error::other)?;
-    let (home, temp) = (text(&folder.join("home"))?, text(&folder.join("tmp"))?);
-    let mut variables = vec![
-        ("SystemRoot".to_owned(), system_root.clone()),
-        ("windir".to_owned(), system_root.clone()),
-        ("SystemDrive".to_owned(), system_root.chars().take(2).collect()),
-        ("PATH".to_owned(), format!(r"{system_root}\System32;{system_root}")),
-        ("TEMP".to_owned(), temp.clone()),
-        ("TMP".to_owned(), temp),
-        ("USERPROFILE".to_owned(), home.clone()),
-        ("APPDATA".to_owned(), format!(r"{home}\AppData\Roaming")),
-        ("LOCALAPPDATA".to_owned(), format!(r"{home}\AppData\Local")),
-        ("PLAYWRIGHT_BROWSERS_PATH".to_owned(), text(&place.browsers)?),
-    ];
+    let mut variables = system::environment(&text(&folder.join("home"))?, &text(&folder.join("tmp"))?)?;
+    variables.push(("PLAYWRIGHT_BROWSERS_PATH".to_owned(), text(&place.browsers)?));
     if let Some(packages) = &place.packages {
         variables.push((PACKAGES_VARIABLE.to_owned(), text(packages)?));
     }
@@ -95,7 +157,7 @@ pub async fn start(place: &Place, folder: &Path, archive: &[u8], files: &[RunFil
         tokio::fs::write(path, &file.content).await?;
     }
     let spec = Spec {
-        program: place.runtime_home.join("python.exe"),
+        program: place.runtime_home.join(PYTHON),
         // Isolated mode: the folder of the run, which the run can write, is not a place where
         // Python looks for modules.
         arguments: ["-I", "-m", "alyvix", "session", "--stdio"].map(str::to_owned).to_vec(),
@@ -115,7 +177,7 @@ pub fn open_report(folder: &Path, max_bytes: u64) -> Result<Option<(File, u64)>,
     let report_dir = folder.join(REPORT_FOLDER);
     // The run could put a link to another folder in the place of its report folder.
     let examined = std::fs::symlink_metadata(&report_dir).map_err(|_| broken("the report folder cannot be examined"))?;
-    if !examined.is_dir() || examined.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 {
+    if !examined.is_dir() || system::is_link(&examined) {
         return Err(broken("the report folder is not a plain folder"));
     }
     let mut entries = std::fs::read_dir(&report_dir).map_err(|_| broken("the report folder cannot be read"))?;
@@ -126,14 +188,10 @@ pub fn open_report(folder: &Path, max_bytes: u64) -> Result<Option<(File, u64)>,
         return Err(broken("the report folder holds more than one file"));
     }
     let path = first.map_err(|_| broken("the report folder cannot be read"))?.path();
-    // The flag opens a link itself and not what it points to; the checks are made on the open file.
-    let file: File = OpenOptions::new()
-        .read(true)
-        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
-        .open(&path)
-        .map_err(|_| broken("the report file cannot be opened"))?;
+    // A link is not followed; the checks are made on the open file.
+    let file: File = system::not_following(OpenOptions::new().read(true)).open(&path).map_err(|_| broken("the report file cannot be opened"))?;
     let metadata = file.metadata().map_err(|_| broken("the report file cannot be examined"))?;
-    if !metadata.is_file() || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 {
+    if !metadata.is_file() || system::is_link(&metadata) {
         return Err(broken("the report is not a plain file"));
     }
     if metadata.len() > max_bytes {
@@ -231,7 +289,7 @@ pub mod tests {
         let root = std::env::temp_dir().join(format!("alyvix-local-test-{}", Uuid::new_v4().simple()));
         let place = Place {
             runtime_home: testing::runtime_home(),
-            browsers: PathBuf::from(std::env::var("LOCALAPPDATA").unwrap()).join("alyvix-alpha").join("browsers"),
+            browsers: testing::browsers(),
             packages: None,
             work_root: root.join("work"),
             limits,
@@ -365,13 +423,30 @@ pub mod tests {
         std::fs::create_dir(&elsewhere).unwrap();
         std::fs::write(elsewhere.join("secret"), b"1").unwrap();
         std::fs::remove_dir_all(&reports).unwrap();
-        // A junction needs no privilege, and the standard library cannot make one.
-        let made = std::process::Command::new("cmd").args(["/C", "mklink", "/J"]).args([&reports, &elsewhere]).output().unwrap();
-        assert!(made.status.success(), "{}", String::from_utf8_lossy(&made.stderr));
+        #[cfg(windows)]
+        {
+            // A junction needs no privilege, and the standard library cannot make one.
+            let made = std::process::Command::new("cmd").args(["/C", "mklink", "/J"]).args([&reports, &elsewhere]).output().unwrap();
+            assert!(made.status.success(), "{}", String::from_utf8_lossy(&made.stderr));
+        }
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&elsewhere, &reports).unwrap();
         assert_eq!(std::fs::read(reports.join("secret")).unwrap(), b"1");
         assert!(matches!(take_report(&run, &target, 10), Err(Failure::Report(_))));
         assert!(!target.exists());
+        #[cfg(windows)]
         std::fs::remove_dir(&reports).unwrap();
+        #[cfg(unix)]
+        std::fs::remove_file(&reports).unwrap();
+
+        // A link to a file, in the place of the report file, is not followed either.
+        #[cfg(unix)]
+        {
+            std::fs::create_dir(&reports).unwrap();
+            std::os::unix::fs::symlink(elsewhere.join("secret"), reports.join("run.alyvix-report")).unwrap();
+            assert!(matches!(take_report(&run, &target, 10), Err(Failure::Report(_))));
+            assert!(!target.exists());
+        }
         std::fs::remove_dir_all(root).unwrap();
     }
 }
