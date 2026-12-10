@@ -199,7 +199,6 @@ mod imp {
 
 #[cfg(unix)]
 mod imp {
-    use std::path::PathBuf;
 
     use anyhow::{Context, Result, bail};
 
