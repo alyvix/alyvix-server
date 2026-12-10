@@ -1,0 +1,642 @@
+// SPDX-FileCopyrightText: 2026 Alan Pipitone
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! A report file, read as untrusted input into the rows that the database stores, and a test
+//! case file, read the same way into a revision.
+//!
+//! Nothing here touches the database. [`read`] unpacks the archive, checks its hashes and decodes
+//! every picture, [`read_testcase`] unpacks and checks: it is blocking work, and the caller runs
+//! it on the blocking pool.
+
+use std::borrow::Cow;
+use std::collections::HashSet;
+
+use alyvix_format::{Archive, Kind, Limits, ReportManifest, TestcaseManifest};
+use alyvix_imgstore::{Codec, Store};
+use chrono::{DateTime, Utc};
+use serde::de::{DeserializeOwned, Error as _};
+use serde::{Deserialize, Deserializer};
+use serde_json::{Map, Value, json};
+use sha2::{Digest, Sha256};
+
+use crate::alpha::entities::enums::{ArtifactKind, BlobCodec, BlobKind, BrowserEngine, Platform, RunExit, SpanKind, SpanStatus, TimingSource, ValueKind};
+
+/// The most lines of `spans.jsonl`, of `values.jsonl` and of `log.jsonl` that a report may have.
+const MAX_LINES: usize = 200_000;
+/// The longest name of a metric, as the table of the metrics allows.
+const METRIC_NAME_MAX: usize = 200;
+/// The longest name of a test case, as the table of the test cases allows.
+pub const TESTCASE_NAME_MAX: usize = 100;
+
+const RUN: &str = "run.json";
+const SPANS: &str = "spans.jsonl";
+const VALUES: &str = "values.jsonl";
+const LOG: &str = "log.jsonl";
+const SCREENSHOTS: &str = "screenshots/run.axs";
+const TESTCASE: &str = "testcase/";
+/// The artifacts that are stored. The videos of the pages after the first one are not: a run
+/// has one artifact of each kind.
+const ARTIFACTS: [(&str, ArtifactKind, &str); 3] = [
+    ("artifacts/video.webm", ArtifactKind::Video, "video/webm"),
+    ("artifacts/network.har", ArtifactKind::NetworkLog, "application/json"),
+    ("artifacts/diagnostic.zip", ArtifactKind::DiagnosticTrace, "application/zip"),
+];
+
+/// Why a report or a test case file is refused. The messages name the file, never the server, so
+/// a user may read them.
+#[derive(Debug, thiserror::Error)]
+pub enum Invalid {
+    #[error("{0}")]
+    Archive(#[from] alyvix_format::Error),
+    #[error("the screenshots of the report cannot be read: {0}")]
+    Screenshots(#[from] alyvix_imgstore::Error),
+    #[error("line {line} of {entry} is not valid: {message}")]
+    Line { entry: &'static str, line: usize, message: String },
+    #[error("the report is not valid: {0}")]
+    Rule(String),
+    #[error("the file is a report, not a test case")]
+    NotATestcase,
+}
+
+fn rule<T>(message: impl Into<String>) -> Result<T, Invalid> {
+    Err(Invalid::Rule(message.into()))
+}
+
+/// A count or a time of a report: never negative, and it fits a column of the database.
+fn natural<'de, D: Deserializer<'de>>(deserializer: D) -> Result<i64, D::Error> {
+    i64::try_from(u64::deserialize(deserializer)?).map_err(D::Error::custom)
+}
+
+fn optional_natural<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<i64>, D::Error> {
+    Option::<u64>::deserialize(deserializer)?.map(|number| i64::try_from(number).map_err(D::Error::custom)).transpose()
+}
+
+/// The number of a span: from 1, and it fits a column of the database.
+fn span_number<'de, D: Deserializer<'de>>(deserializer: D) -> Result<i32, D::Error> {
+    optional_span_number(deserializer)?.ok_or_else(|| D::Error::custom("the number of a span is missing"))
+}
+
+fn optional_span_number<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<i32>, D::Error> {
+    let number = Option::<u32>::deserialize(deserializer)?;
+    number.map(|number| i32::try_from(number).ok().filter(|number| *number >= 1).ok_or_else(|| D::Error::custom("the number of a span starts from 1"))).transpose()
+}
+
+/// Who started the run, as its report says it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReportTrigger {
+    Manual,
+    Schedule,
+    Editor,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Viewport {
+    pub width: i32,
+    pub height: i32,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Browser {
+    pub engine: BrowserEngine,
+    pub version: String,
+    #[expect(dead_code, reason = "it is checked as every field of the report, and no column stores it")]
+    pub headless: bool,
+    pub viewport: Viewport,
+    pub device_scale_factor: f32,
+}
+
+/// `run.json`.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Run {
+    pub testcase_name: String,
+    pub hostname: String,
+    /// The account of the operating system that ran the test case.
+    pub user: Option<String>,
+    pub runtime_version: String,
+    pub platform: Platform,
+    #[cfg_attr(not(test), expect(dead_code, reason = "it is checked as every field of the report, and the row has the trigger that the server knows"))]
+    pub trigger: ReportTrigger,
+    /// The value of a secret is "***".
+    pub arguments: Map<String, Value>,
+    pub started_at: DateTime<Utc>,
+    pub utc_offset_minutes: i16,
+    #[serde(deserialize_with = "natural")]
+    pub duration_us: i64,
+    pub exit: RunExit,
+    pub state: i16,
+    pub error_code: Option<String>,
+    pub error_message: Option<String>,
+    pub browser: Option<Browser>,
+}
+
+/// The item of the definition that a span belongs to.
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Reference {
+    pub graph: Option<String>,
+    pub node: Option<String>,
+    pub group: Option<String>,
+    pub detail: Option<String>,
+}
+
+impl Reference {
+    /// One text for the whole reference, the same across the runs of a definition: the graph,
+    /// then `node/<id>` or `group/<id>`, then `detail/<name>`. Empty for the span of the run.
+    pub fn item_ref(&self) -> String {
+        let parts = [("node", &self.node), ("group", &self.group), ("detail", &self.detail)];
+        let mut item = self.graph.clone().unwrap_or_default();
+        for (word, id) in parts {
+            if let Some(id) = id {
+                item.push_str(&format!("/{word}/{id}"));
+            }
+        }
+        item
+    }
+}
+
+/// A loop key: a number or a text.
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+pub enum LoopKey {
+    Number(i64),
+    Text(String),
+}
+
+impl LoopKey {
+    pub fn into_text(self) -> String {
+        match self {
+            Self::Number(number) => number.to_string(),
+            Self::Text(text) => text,
+        }
+    }
+}
+
+/// The frames of `screenshots/run.axs` taken for a span, by their number in the store.
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Screenshots {
+    pub on_success: Option<usize>,
+    pub on_failure: Option<usize>,
+    pub annotation: Option<usize>,
+}
+
+/// One line of `spans.jsonl`.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Span {
+    #[serde(deserialize_with = "span_number")]
+    pub span_id: i32,
+    #[serde(deserialize_with = "optional_span_number")]
+    pub parent_span_id: Option<i32>,
+    pub kind: SpanKind,
+    #[serde(rename = "ref")]
+    pub reference: Reference,
+    pub name: String,
+    pub iteration: Vec<LoopKey>,
+    #[serde(default, deserialize_with = "optional_natural")]
+    pub start_offset_us: Option<i64>,
+    #[serde(default, deserialize_with = "optional_natural")]
+    pub wall_us: Option<i64>,
+    #[serde(default, deserialize_with = "optional_natural")]
+    pub duration_us: Option<i64>,
+    pub timing_source: Option<TimingSource>,
+    pub status: SpanStatus,
+    pub warning_ms: Option<f64>,
+    pub critical_ms: Option<f64>,
+    pub timeout_ms: Option<f64>,
+    pub error_code: Option<String>,
+    pub error_message: Option<String>,
+    /// The attributes that are not numbers. The numbers are in `metrics`.
+    #[serde(default)]
+    pub attributes: Map<String, Value>,
+    #[serde(default)]
+    pub screenshots: Screenshots,
+    /// The attributes that are numbers, by name.
+    #[serde(skip)]
+    pub metrics: Vec<(String, f64)>,
+}
+
+/// One line of `values.jsonl`, or a line of the console of the browser from `log.jsonl`.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ValueLine {
+    #[serde(deserialize_with = "natural")]
+    pub offset_us: i64,
+    #[serde(deserialize_with = "optional_span_number")]
+    pub span_id: Option<i32>,
+    pub kind: ValueKind,
+    pub name: String,
+    #[serde(rename = "type")]
+    pub data_type: String,
+    pub value: Value,
+    #[serde(default)]
+    pub truncated: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum LogSource {
+    Runtime,
+    BrowserConsole,
+    User,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LogLine {
+    #[serde(deserialize_with = "natural")]
+    offset_us: i64,
+    source: LogSource,
+    /// `debug`, `info`, `warning` or `error`.
+    level: String,
+    message: String,
+    #[serde(default, deserialize_with = "optional_span_number")]
+    span_id: Option<i32>,
+}
+
+/// One frame of the screenshot store, as a row of the table of the pictures.
+#[derive(Debug)]
+pub struct Frame {
+    pub kind: BlobKind,
+    /// The frame of this report that a delta frame is the difference from.
+    pub base: Option<usize>,
+    pub width: i32,
+    pub height: i32,
+    pub codec: BlobCodec,
+    pub pixels_sha256: [u8; 32],
+    /// What makes the picture the same as another one of the tenant: the hash of the payload of
+    /// a key frame; for a delta frame the hash of the hash of its base and of its payload, as
+    /// the same difference from another base is another picture.
+    pub sha256: [u8; 32],
+    pub data: Vec<u8>,
+}
+
+#[derive(Debug)]
+pub struct Artifact {
+    pub kind: ArtifactKind,
+    pub content_type: &'static str,
+    pub sha256: [u8; 32],
+    pub data: Vec<u8>,
+}
+
+/// The test case inside a report.
+#[derive(Debug)]
+pub struct Definition {
+    /// The archive file of the test case, written again from the entries of the report.
+    pub archive: Vec<u8>,
+    /// `testcase.json` and `layout.json`, for a viewer that does not unpack the archive.
+    pub graph: Value,
+    pub required_capabilities: Vec<String>,
+    /// The text of `requirements.txt`, a byte that is not UTF-8 replaced as the runtime does;
+    /// `None` when the test case has none.
+    pub requirements: Option<String>,
+}
+
+/// A report that is whole and follows the rules.
+#[derive(Debug)]
+pub struct Report {
+    pub manifest: ReportManifest,
+    pub run: Run,
+    pub spans: Vec<Span>,
+    pub values: Vec<ValueLine>,
+    pub definition: Definition,
+    pub frames: Vec<Frame>,
+    pub artifacts: Vec<Artifact>,
+}
+
+/// A JSON text with every escaped zero character (`\u0000`) replaced by U+FFFD. PostgreSQL stores
+/// no zero character in a text: a run whose report has one, for example in a line of the console
+/// of a page, would get no row at all.
+fn without_zero_characters(json: &[u8]) -> Cow<'_, [u8]> {
+    const ZERO: &[u8] = br"\u0000";
+    if !json.windows(ZERO.len()).any(|window| window == ZERO) {
+        return Cow::Borrowed(json);
+    }
+    let mut clean = Vec::with_capacity(json.len());
+    let mut rest = json;
+    while let Some(at) = rest.iter().position(|byte| *byte == b'\\') {
+        // A backslash escapes what follows it: the second one of `\\u0000` starts no zero.
+        let (escape, written) = if rest[at..].starts_with(ZERO) { (ZERO.len(), &br"\ufffd"[..]) } else { (2.min(rest.len() - at), &rest[at..]) };
+        clean.extend_from_slice(&rest[..at]);
+        clean.extend_from_slice(&written[..escape]);
+        rest = &rest[at + escape..];
+    }
+    clean.extend_from_slice(rest);
+    Cow::Owned(clean)
+}
+
+fn json_entry<T: DeserializeOwned>(archive: &Archive, entry: &'static str) -> Result<T, Invalid> {
+    let bytes = archive.get(entry).ok_or_else(|| Invalid::Rule(format!("{entry} is missing")))?;
+    serde_json::from_slice(&without_zero_characters(bytes)).map_err(|error| Invalid::Line { entry, line: error.line(), message: error.to_string() })
+}
+
+/// The lines of an entry that may be missing.
+fn lines<T: DeserializeOwned>(archive: &Archive, entry: &'static str) -> Result<Vec<T>, Invalid> {
+    let Some(bytes) = archive.get(entry) else {
+        return Ok(Vec::new());
+    };
+    let bytes = without_zero_characters(bytes);
+    let text = std::str::from_utf8(&bytes).map_err(|_| Invalid::Rule(format!("{entry} is not UTF-8 text")))?;
+    let mut read = Vec::new();
+    for (index, line) in text.lines().enumerate().filter(|(_, line)| !line.trim().is_empty()) {
+        if read.len() >= MAX_LINES {
+            return rule(format!("{entry} has more than {MAX_LINES} lines"));
+        }
+        read.push(serde_json::from_str(line).map_err(|error: serde_json::Error| Invalid::Line { entry, line: index + 1, message: error.to_string() })?);
+    }
+    Ok(read)
+}
+
+/// The test case of the report as an archive of its own. The report was verified, so the hashes
+/// of its manifest are the ones of these entries.
+fn definition(report: &Archive) -> Result<Definition, Invalid> {
+    let mut testcase = Archive::new(Kind::Testcase);
+    let entries: Vec<&str> = report.paths().filter_map(|path| path.strip_prefix(TESTCASE)).collect();
+    for path in entries {
+        let data = report.get(&format!("{TESTCASE}{path}")).unwrap_or_default();
+        testcase.insert(path, data.to_vec())?;
+    }
+    stored(&testcase)
+}
+
+/// What a revision stores of a test case archive whose hashes were verified.
+fn stored(testcase: &Archive) -> Result<Definition, Invalid> {
+    let manifest = testcase.testcase_manifest()?;
+    let entry = |name: &str| testcase.get(name).map(|json| serde_json::from_slice::<Value>(&without_zero_characters(json))).transpose().map_err(|_| Invalid::Rule(format!("{name} of the test case is not JSON")));
+    let graph = json!({"testcase": entry("testcase.json")?, "layout": entry("layout.json")?});
+    let required_capabilities = serde_json::to_value(&manifest.required_capabilities).and_then(serde_json::from_value).map_err(|error| Invalid::Rule(error.to_string()))?;
+    let requirements = testcase.get("requirements.txt").map(|text| String::from_utf8_lossy(text).replace('\0', "\u{fffd}"));
+    Ok(Definition { archive: testcase.to_bytes()?, graph, required_capabilities, requirements })
+}
+
+/// The frames of the store. Every picture is decoded once, so a frame that cannot be shown is
+/// never stored.
+fn frames(bytes: &[u8]) -> Result<Vec<Frame>, Invalid> {
+    let store = Store::open(bytes)?;
+    for picture in store.pictures() {
+        picture?;
+    }
+    let mut frames: Vec<Frame> = Vec::with_capacity(store.frames().len());
+    for (index, info) in store.frames().iter().enumerate() {
+        let data = store.payload(index)?.to_vec();
+        let base = info.base.and_then(|base| usize::try_from(base).ok());
+        let mut hash = Sha256::new();
+        if let Some(base) = base {
+            // The store was checked: the base of a frame comes before it.
+            let base = frames.get(base).ok_or_else(|| Invalid::Rule("a frame comes before its base".to_owned()))?;
+            hash.update(base.sha256);
+        }
+        hash.update(&data);
+        let side = |pixels: u32| i32::try_from(pixels).map_err(|_| Invalid::Rule("a picture is too large".to_owned()));
+        frames.push(Frame {
+            kind: if base.is_some() { BlobKind::DeltaFrame } else { BlobKind::KeyFrame },
+            base,
+            width: side(info.width)?,
+            height: side(info.height)?,
+            codec: match info.codec {
+                Codec::WebpLossless => BlobCodec::WebpLossless,
+                Codec::Png => BlobCodec::Png,
+                Codec::WebpLossy => BlobCodec::WebpLossy,
+            },
+            pixels_sha256: info.pixels_sha256,
+            sha256: hash.finalize().into(),
+            data,
+        });
+    }
+    Ok(frames)
+}
+
+/// The rules that the types cannot say, and the split of the attributes of a span.
+fn check(run: &Run, spans: &mut [Span], values: &[ValueLine], frames: usize) -> Result<(), Invalid> {
+    if !(1..=TESTCASE_NAME_MAX).contains(&run.testcase_name.chars().count()) {
+        return rule("the name of the test case has no character or more than 100");
+    }
+    if !(-840..=840).contains(&run.utc_offset_minutes) || !(0..=3).contains(&run.state) {
+        return rule("the offset from UTC or the state of the run is out of range");
+    }
+    if run.browser.as_ref().is_some_and(|browser| browser.viewport.width < 1 || browser.viewport.height < 1 || browser.device_scale_factor.partial_cmp(&0.0) != Some(std::cmp::Ordering::Greater)) {
+        return rule("the viewport or the scale factor of the browser is out of range");
+    }
+    if spans.is_empty() {
+        return rule("the report has no span");
+    }
+    let mut known = HashSet::with_capacity(spans.len());
+    for span in spans.iter_mut() {
+        let number = span.span_id;
+        // The parent of a span was made before it; only the span of the run has none.
+        match span.parent_span_id {
+            None if span.kind == SpanKind::Run => {}
+            Some(parent) if span.kind != SpanKind::Run && known.contains(&parent) => {}
+            _ => return rule(format!("the span {number} has no parent among the spans before it")),
+        }
+        if !known.insert(number) {
+            return rule(format!("the span {number} is in the report twice"));
+        }
+        let timed = span.start_offset_us.is_some() && span.wall_us.is_some() && span.duration_us.is_some() && span.timing_source.is_some();
+        if span.status != SpanStatus::NotExecuted && !timed {
+            return rule(format!("the span {number} was executed and has no times"));
+        }
+        let shots = [span.screenshots.on_success, span.screenshots.on_failure, span.screenshots.annotation];
+        if shots.into_iter().flatten().any(|frame| frame >= frames) {
+            return rule(format!("the span {number} names a screenshot that the report does not have"));
+        }
+        for (name, value) in std::mem::take(&mut span.attributes) {
+            match value.as_f64() {
+                Some(number) if (1..=METRIC_NAME_MAX).contains(&name.chars().count()) && number.is_finite() => span.metrics.push((name, number)),
+                Some(_) => return rule(format!("the span {number} has a metric with a name that is empty or too long")),
+                None if value.is_object() || value.is_array() => return rule(format!("the attribute \"{name}\" of the span {number} is not a text, a number or a truth value")),
+                None => drop(span.attributes.insert(name, value)),
+            }
+        }
+    }
+    if values.iter().any(|value| value.span_id.is_some_and(|span| !known.contains(&span))) {
+        return rule("a value belongs to a span that the report does not have");
+    }
+    Ok(())
+}
+
+/// Reads a report file. The bytes are not trusted.
+pub fn read(bytes: &[u8], limits: &Limits) -> Result<Report, Invalid> {
+    let mut archive = Archive::read(bytes, limits)?;
+    if archive.kind() != Kind::Report {
+        return rule("the file is a test case, not a report");
+    }
+    archive.verify()?;
+    let manifest = archive.report_manifest()?;
+    let run: Run = json_entry(&archive, RUN)?;
+    let mut spans: Vec<Span> = lines(&archive, SPANS)?;
+    let mut values: Vec<ValueLine> = lines(&archive, VALUES)?;
+    // Of the log only the console of the browser is stored, next to the values.
+    let console = lines::<LogLine>(&archive, LOG)?.into_iter().filter(|line| line.source == LogSource::BrowserConsole);
+    values.extend(console.map(|line| ValueLine {
+        offset_us: line.offset_us,
+        span_id: line.span_id,
+        kind: ValueKind::Console,
+        name: line.level,
+        data_type: "string".to_owned(),
+        value: Value::String(line.message),
+        truncated: false,
+    }));
+    if values.len() > MAX_LINES {
+        return rule(format!("the report has more than {MAX_LINES} values and console lines"));
+    }
+    let frames = archive.get(SCREENSHOTS).map(frames).transpose()?.unwrap_or_default();
+    check(&run, &mut spans, &values, frames.len())?;
+    let definition = definition(&archive)?;
+    let mut artifacts = Vec::new();
+    for (path, kind, content_type) in ARTIFACTS {
+        if let Some(data) = archive.remove(path) {
+            artifacts.push(Artifact { kind, content_type, sha256: Sha256::digest(&data).into(), data });
+        }
+    }
+    Ok(Report { manifest, run, spans, values, definition, frames, artifacts })
+}
+
+/// Reads a test case file. The bytes are not trusted. The archive of the answer is the file
+/// written again from its entries.
+pub fn read_testcase(bytes: &[u8], limits: &Limits) -> Result<(TestcaseManifest, Definition), Invalid> {
+    let archive = Archive::read(bytes, limits)?;
+    if archive.kind() != Kind::Testcase {
+        return Err(Invalid::NotATestcase);
+    }
+    archive.verify()?;
+    Ok((archive.testcase_manifest()?, stored(&archive)?))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use uuid::Uuid;
+
+    use super::*;
+
+    /// The report of the fixtures of the runtime repository, which is checked out next to this one.
+    fn fixture() -> Vec<u8> {
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../alyvix-alpha/alyvix/spec/fixtures/archives/portal_login_timeout.report.alyvix");
+        std::fs::read(&path).unwrap_or_else(|error| panic!("{}: {error}", path.display()))
+    }
+
+    /// The fixture with one entry replaced, sealed again so that only the new content is wrong.
+    fn with_entry(path: &str, data: &str) -> Vec<u8> {
+        let mut archive = Archive::read(&fixture(), &Limits::default()).unwrap();
+        archive.insert(path, data.as_bytes().to_vec()).unwrap();
+        archive.seal().unwrap();
+        archive.to_bytes().unwrap()
+    }
+
+    fn refused(bytes: &[u8]) -> String {
+        read(bytes, &Limits::default()).expect_err("the report is refused").to_string()
+    }
+
+    #[test]
+    fn the_report_of_the_fixtures_becomes_rows() {
+        let report = read(&fixture(), &Limits::default()).unwrap();
+        assert_eq!(report.manifest.run_id, Uuid::parse_str("019ae5c9-11d0-7a44-8c3e-5b6c7d8e9f10").unwrap());
+        let run = &report.run;
+        assert_eq!((run.testcase_name.as_str(), run.platform, run.trigger, run.exit, run.state), ("portal_login", Platform::Linux, ReportTrigger::Manual, RunExit::Failed, 3));
+        assert_eq!((run.duration_us, run.utc_offset_minutes, run.arguments.get("password")), (10_412_000, 60, Some(&json!("***"))));
+        let browser = run.browser.as_ref().unwrap();
+        assert_eq!((browser.engine, browser.viewport.width, browser.viewport.height), (BrowserEngine::Chromium, 1280, 800));
+
+        assert_eq!(report.spans.len(), 7);
+        let timed_out = &report.spans[3];
+        assert_eq!((timed_out.span_id, timed_out.parent_span_id, timed_out.kind, timed_out.status), (4, Some(3), SpanKind::Node, SpanStatus::TimedOut));
+        assert_eq!((timed_out.reference.item_ref().as_str(), timed_out.duration_us, timed_out.timeout_ms), ("main/node/n2", Some(10_000_000), Some(10_000.0)));
+        // A text stays an attribute; the frame of the failure is the first of the store.
+        assert_eq!((timed_out.attributes.get("url"), timed_out.screenshots.on_failure), (Some(&json!("https://example.com/login")), Some(0)));
+        let not_executed = &report.spans[4];
+        assert_eq!((not_executed.status, not_executed.duration_us, not_executed.timing_source), (SpanStatus::NotExecuted, None, None));
+        assert_eq!((report.spans[0].reference.item_ref().as_str(), report.spans[2].reference.item_ref().as_str()), ("", "main/group/g1"));
+
+        assert_eq!(report.values.len(), 1);
+        assert_eq!((report.values[0].kind, report.values[0].name.as_str(), report.values[0].data_type.as_str()), (ValueKind::Variable, "order_total", "float"));
+
+        // The frames of the store, and the first one is a key frame that names no base.
+        assert!(!report.frames.is_empty());
+        let first = &report.frames[0];
+        assert_eq!((first.kind, first.base, first.sha256), (BlobKind::KeyFrame, None, <[u8; 32]>::from(Sha256::digest(&first.data))));
+
+        // The test case inside the report is a test case file again, with the hashes of the report.
+        let testcase = Archive::read(&report.definition.archive, &Limits::default()).unwrap();
+        testcase.verify().unwrap();
+        let manifest = testcase.testcase_manifest().unwrap();
+        assert_eq!((manifest.testcase_id, manifest.logic_sha256, manifest.content_sha256), (report.manifest.testcase_id, report.manifest.logic_sha256, report.manifest.content_sha256));
+        assert!(report.definition.graph["testcase"].is_object() && report.definition.required_capabilities.contains(&"browser".to_owned()));
+    }
+
+    #[test]
+    fn numbers_among_the_attributes_become_metrics_and_console_lines_become_values() {
+        let span = r#"{"span_id":1,"parent_span_id":null,"kind":"run","ref":{},"name":"n","iteration":[2,"b"],"start_offset_us":0,"wall_us":5,"duration_us":5,"timing_source":"browser","status":"ok","attributes":{"ttfb":12.5,"url":"https://example.com","cached":true}}"#;
+        let log = "{\"offset_us\":3,\"source\":\"browser_console\",\"level\":\"error\",\"message\":\"boom\",\"span_id\":1}\n{\"offset_us\":4,\"source\":\"runtime\",\"level\":\"info\",\"message\":\"kept out\"}\n";
+        let mut archive = Archive::read(&with_entry("spans.jsonl", span), &Limits::default()).unwrap();
+        archive.insert("log.jsonl", log.as_bytes().to_vec()).unwrap();
+        archive.remove("values.jsonl");
+        archive.remove("screenshots/run.axs");
+        let mut report = read(&archive.to_bytes().unwrap(), &Limits::default()).unwrap();
+
+        let span = report.spans.remove(0);
+        assert_eq!(span.metrics, [("ttfb".to_owned(), 12.5)]);
+        assert_eq!((span.attributes.len(), span.attributes.get("cached")), (2, Some(&json!(true))));
+        assert_eq!(span.iteration.into_iter().map(LoopKey::into_text).collect::<Vec<String>>(), ["2", "b"]);
+        assert_eq!(report.values.len(), 1);
+        let line = &report.values[0];
+        assert_eq!((line.kind, line.name.as_str(), &line.value, line.span_id, line.offset_us), (ValueKind::Console, "error", &json!("boom"), Some(1), 3));
+        assert!(report.frames.is_empty() && report.artifacts.is_empty());
+    }
+
+    #[test]
+    fn a_zero_character_in_a_text_becomes_one_that_the_database_stores() {
+        let log = r#"{"offset_us":3,"source":"browser_console","level":"error","message":"a\u0000b \\u0000 \\\u0000"}"#;
+        let report = read(&with_entry("log.jsonl", log), &Limits::default()).unwrap();
+        assert_eq!(report.values.last().unwrap().value, json!("a\u{fffd}b \\u0000 \\\u{fffd}"));
+        // A text without one is not copied, and a backslash at the end is not read past.
+        assert!(matches!(without_zero_characters(br#"{"a":"\\"}"#), Cow::Borrowed(_)));
+        assert_eq!(without_zero_characters(br"\u0000\").as_ref(), br"\ufffd\");
+    }
+
+    #[test]
+    fn a_report_that_breaks_a_rule_is_refused_with_a_message_about_the_file() {
+        let span = |rest: &str| format!(r#"{{"span_id":1,"parent_span_id":null,"kind":"run","ref":{{}},"name":"n","iteration":[],"start_offset_us":0,"wall_us":5,"duration_us":5,"timing_source":"wall","status":"ok"{rest}}}"#);
+        let child = |number: i32, parent: i32| format!(r#"{{"span_id":{number},"parent_span_id":{parent},"kind":"node","ref":{{}},"name":"n","iteration":[],"status":"not_executed"}}"#);
+        let cases = [
+            (with_entry("spans.jsonl", ""), "no span"),
+            (with_entry("spans.jsonl", &format!("{}\n{}", span(""), child(2, 3))), "span 2 has no parent"),
+            (with_entry("spans.jsonl", &format!("{}\n{}\n{}", span(""), child(2, 1), child(2, 1))), "span 2 is in the report twice"),
+            (with_entry("spans.jsonl", &span("").replace(r#""duration_us":5,"#, "")), "was executed and has no times"),
+            (with_entry("spans.jsonl", &span(r#","screenshots":{"on_failure":99}"#)), "names a screenshot"),
+            (with_entry("spans.jsonl", &span(r#","attributes":{"deep":{"a":1}}"#)), "attribute \"deep\""),
+            (with_entry("spans.jsonl", &span("").replace(r#""wall_us":5"#, r#""wall_us":-5"#)), "line 1 of spans.jsonl"),
+            (with_entry("spans.jsonl", &span(r#","surprise":1"#)), "unknown field"),
+            (with_entry("values.jsonl", r#"{"offset_us":1,"span_id":42,"kind":"variable","name":"x","type":"string","value":"y"}"#), "a value belongs to a span"),
+            (with_entry("run.json", "{}"), "run.json"),
+            (with_entry("screenshots/run.axs", "not a store"), "screenshots"),
+        ];
+        for (bytes, expected) in cases {
+            let message = refused(&bytes);
+            assert!(message.contains(expected), "{expected}: {message}");
+        }
+        // The file itself: cut, a test case, or changed after its hashes were written.
+        assert!(matches!(read(&fixture()[..200], &Limits::default()), Err(Invalid::Archive(_))));
+        let report = read(&fixture(), &Limits::default()).unwrap();
+        assert!(refused(&report.definition.archive).contains("a test case, not a report"));
+        let mut changed = Archive::read(&fixture(), &Limits::default()).unwrap();
+        changed.insert("testcase/testcase.json", b"{}".to_vec()).unwrap();
+        assert!(matches!(read(&changed.to_bytes().unwrap(), &Limits::default()), Err(Invalid::Archive(_))));
+    }
+
+    #[test]
+    fn a_test_case_file_is_read_as_the_test_case_inside_a_report() {
+        let report = read(&fixture(), &Limits::default()).unwrap();
+        let (manifest, definition) = read_testcase(&report.definition.archive, &Limits::default()).unwrap();
+        assert_eq!((manifest.testcase_id, manifest.content_sha256), (report.manifest.testcase_id, report.manifest.content_sha256));
+        let small = Limits { max_archive_bytes: 100, ..Limits::default() };
+        assert!(matches!(read_testcase(&report.definition.archive, &small), Err(Invalid::Archive(_))));
+        assert_eq!((definition.archive, definition.graph, definition.required_capabilities), (report.definition.archive, report.definition.graph, report.definition.required_capabilities));
+        assert!(matches!(read_testcase(&fixture(), &Limits::default()), Err(Invalid::NotATestcase)));
+    }
+}

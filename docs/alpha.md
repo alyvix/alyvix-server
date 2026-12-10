@@ -1,0 +1,2206 @@
+# The new test cases (`alpha`)
+
+Back to the [README](../README.md).
+
+The new test cases are graphs that run headless: they need no desktop and no agent. Their code is
+in `src/alpha`, next to the code of Alyvix 4, which is not changed.
+
+## The switch
+
+Everything of the new test cases is behind one key of `config.json`:
+
+```json
+{
+  "alpha": {
+    "enabled": true,
+    "runtime_home": "C:\\AlyvixRuntime\\Scripts"
+  }
+}
+```
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `alpha.enabled` | `false` | Turns the new test cases on. While it is `false` the server works exactly as before: no route under `/alpha/v1`, no route of the internal endpoint, no detection at start, no schema `alpha` in the database. |
+| `alpha.runtime_home` | empty | Folder of the Python executable of the runtime of the new test cases. It is an environment of its own, apart from `system.python_home` of Alyvix 4. Empty: no test case runs on this machine. |
+| `alpha.runner.listen` | empty | Address and port where the orchestrator listens for runners, for example `0.0.0.0:7444`. Empty: no runner can connect. See [Runners](#runners). |
+
+As every key, they can be set with a variable: `ALYVIX_ALPHA__ENABLED=true`,
+`ALYVIX_ALPHA__RUNTIME_HOME=/opt/alyvix-runtime/bin`.
+
+## Where the code is
+
+`src/alpha` mirrors the folders of the crate, so the reading rule of the README holds there too.
+
+| Folder or file | Holds |
+| --- | --- |
+| `src/alpha/api/` | The routes of `/alpha/v1` (`server.rs`, `runners.rs`, `packages.rs`, `testcases.rs`, `schedules.rs`, `parameters.rs` with the secrets, `files.rs`, `runs.rs` with the upload of a report, `measures.rs`, `tokens.rs`), their errors (`error.rs`) and their OpenAPI document (`AlphaApi`) |
+| `src/alpha/packages.rs` | `requirements.txt` read with the rule of the runtime (`pinned`), and checked against the allow list of a tenant (`check`, `Refused`) |
+| `src/alpha/tenant_secrets.rs` | The secrets of a tenant in the secrets store of the orchestrator: names, values for a run, set and delete |
+| `src/alpha/schemas.rs` | The JSON bodies of those routes |
+| `src/alpha/capabilities.rs` | What the machine can do: `Host`, `Capabilities`, `Detected` |
+| `src/alpha/db.rs` | Making and upgrading the schema `alpha` (`migrate`, `schema_is_current`) |
+| `src/alpha/entities/` | SeaORM entities of the static tables, and the enum types (`enums.rs`) |
+| `src/alpha/repositories/` | The partitioned tables of the runs (`partitions.rs`: `ensure_month`, `months`, `drop_month`) |
+| `src/alpha/retention.rs` | What the cleaner deletes of the new test cases (`pass`): expired months and runs, pictures that no run shows, leases that ended. See [Retention](#retention) |
+| `migration/src/alpha/` | The migrations of the schema `alpha`, a list apart from the ones of the public schema |
+| `src/alpha/session/` | The session protocol spoken with the process of a run: `framing.rs`, `client.rs` (`Session`), `messages.rs` |
+| `src/alpha/runs/` | Executing a run: `run.rs` (`Request`, `Failure`, `converse`), `process.rs` (`Process`, the job object), `local.rs` (`execute`), `pool.rs` (`RunnerPool`), `wire.rs`, `endpoint.rs` (`Endpoint`) and `remote.rs` for runners |
+| `src/alpha/scheduler.rs` | When a run starts: the schedules that are due, the queue, the seats of the license, "run now" (`Scheduler`, `parallel_runs`) |
+| `src/alpha/ingest/` | Storing a run: `mod.rs` takes every run that leaves the scheduler (`run`), `report.rs` reads a report file or a test case file as untrusted input (`read`, `read_testcase`, `Report`, `Invalid`), `store.rs` writes its rows in one transaction (`store`, `store_failed`) |
+| `src/alpha/publication.rs` | What a stored run sends to the channels of its tenant: `StoredRun`, the lines of version 2 of the line protocol (`line_protocol_v2`), the trace (`record_trace`), the gauge (`record_measures`) and the export to an OpenTelemetry channel (`export`). `src/services/publication.rs: schedule_run` starts it after the commit |
+| `src/alpha/runner.rs` | The role `runner` of the executable, with the installation of the Python packages of a run |
+| `src/alpha/repositories/runners.rs` | The registry of the runners: enrolment token, fingerprint of the certificate, renewal, changes, revocation; the runners that a tenant may use (`of_tenant`) |
+| `src/alpha/repositories/schedules.rs` | The schedules that are due and their next time; the revision and the archive of a run; the schedules of a tenant as the API reads and changes them |
+| `src/alpha/repositories/runs.rs` | The rows of the partitioned tables of a run: written as JSON, read as typed rows for the API, and the measures of a test case (`trend`, `summary`); every read takes the tenant |
+| `src/alpha/repositories/packages.rs`, `parameters.rs` | The allow list of the Python packages of a tenant, and its parameters that are not secret |
+| `src/alpha/repositories/files.rs` | The files of the file parameters of a tenant, with their limits (`FILE_MAX_BYTES`, `COUNT_MAX`, `TOTAL_MAX_BYTES`): the list without the content, store, delete, and the content for a run (`for_run`) |
+| `src/alpha/repositories/tokens.rs` | The personal access tokens: making one, the tokens of a user or of everybody, revocation, and what the token of a request allows (`verify`) |
+| `src/alpha/repositories/testcases.rs` | The test cases of a tenant, their revisions, the head and the editing leases; every function takes the tenant (`owned` finds a deleted test case too) |
+
+## Capabilities
+
+One executable serves hosts with desktops, hosts without them and containers. When the orchestrator
+starts with the switch on, it looks once at the machine and keeps the answer.
+
+```mermaid
+flowchart TB
+    subgraph orch ["Alyvix Orchestrator (orchestrator::run)"]
+        probe["Host::probe"]
+        detected["Detected: runtime_version, capabilities"]
+        report["standard error: Detected::report"]
+        jobs["Desktop jobs: spawn_watcher, DesktopKeeper"]
+        endpoint["endpoint.rs: GET /web/v1/alpha/capabilities"]
+    end
+    subgraph web ["Alyvix Web Server"]
+        route["alpha/api/server.rs: GET /alpha/v1/server"]
+        client["OrchestratorClient::alpha_capabilities"]
+    end
+    files["Files and environment of the machine"]
+    caller["A caller with a token of any role"]
+    files -- "container marks, xrdp, dist-info of the runtime" --> probe
+    probe -- "Host::capabilities" --> detected
+    detected -- "four lines, once at start" --> report
+    probe -- "in_container: the jobs do not start" --> jobs
+    detected -- "kept in Orchestrator.alpha" --> endpoint
+    caller -- "HTTPS, bearer token" --> route
+    route -- "asks" --> client
+    client -- "loopback HTTPS, caller checked by the system" --> endpoint
+    route -- "ServerInfo: version, runtime_version, capabilities, capacity, scheduler" --> caller
+```
+
+_The capabilities are found by the orchestrator, which has the rights to look, and are read by the
+web server through the internal endpoint, as every other thing the web server cannot do itself._
+
+| Capability | It is there when | Otherwise the reason says |
+| --- | --- | --- |
+| `desktop_sessions` | The process is not in a container, and the system keeps desktops: Windows, or Linux with `xrdp` in `/usr/sbin` or `/usr/local/sbin` | "A container keeps no desktops." or "xrdp is not installed." |
+| `local_runs` | The process is not in a container, `alpha.runtime_home` is set, and the runtime is installed there | "In a container every run goes to a runner.", "alpha.runtime_home is not set." or "The Alyvix runtime is not installed in the folder of alpha.runtime_home." |
+
+- **Nothing is started to find them.** The orchestrator is LocalSystem or root and never starts a
+  program from a path that a configuration value chooses. The version of the runtime is read from
+  the file `alyvix_alpha-<version>.dist-info/METADATA` of its `site-packages`
+  (`src/integrations/core_version.rs`, the code that reads the version of Alyvix 4).
+- **A container** is known by a file that the engine leaves (`/.dockerenv`, `/run/.containerenv`,
+  `/run/systemd/container`) or by a variable (`KUBERNETES_SERVICE_HOST`, `container`). An image
+  for an engine that leaves no mark sets `container` itself.
+- **In a container the desktop jobs do not start**: the watcher of the desktops, the keeper and
+  its logon tasks. Nothing else of Alyvix 4 changes, and on a host they start as before, whether
+  `xrdp` was found or not.
+- **The report** is written once at every start on standard error, whatever `server.log_level`
+  is, so the journal of systemd and the log of a container have it:
+
+  ```text
+  Capabilities of this machine:
+    desktop sessions: yes
+    local runs: no (alpha.runtime_home is not set.)
+    runtime: not installed
+  ```
+
+## `GET /alpha/v1/server`
+
+Any role. It goes through the same middleware as `/v6`: a request without a valid token gets 401.
+
+```json
+{
+  "version": "2.9.1",
+  "runtime_version": "0.4.0",
+  "capabilities": {
+    "desktop_sessions": { "available": true },
+    "local_runs": { "available": false, "reason": "alpha.runtime_home is not set." }
+  },
+  "capacity": {
+    "local_slots": 0,
+    "runners": [
+      { "name": "rome-1", "tenant_id": 3, "location": "rome", "slots": 2, "free": 1, "busy": 1 },
+      { "name": "shared-1", "tenant_id": null, "location": "default", "slots": 4, "free": 4, "busy": 0 }
+    ]
+  },
+  "scheduler": { "seats": 3, "waiting": 2, "in_progress": 3, "longest_wait_seconds": 41 }
+}
+```
+
+With the switch on, the route is in `/v6/openapi.json` and in the Swagger page too.
+
+`capacity` is what the `RunnerPool` of the orchestrator holds at this moment
+(`RunnerPool::capacity`, read through `GET /web/v1/alpha/capacity` of the internal endpoint). It
+takes no slot.
+
+- **`local_slots` is 0 today.** A run on the machine of the server must first have the identity of
+  its tenant, which is not built yet, so the pool of the orchestrator has no local slots yet.
+- **`runners`** are the runners with at least one open connection, by name. `free` counts the
+  connections that wait for a run, `busy` the ones with a run. A runner may have fewer connections
+  than `slots` while it starts or after a connection ended. `tenant_id` is `null` for a runner of
+  the shared pool. Without `alpha.runner.listen` the list is empty.
+
+`scheduler` is `Scheduler::status` of the orchestrator, read through
+`GET /web/v1/alpha/scheduler` of the internal endpoint.
+
+- **`seats`**: the headless runs that the license lets go at the same time, as counted at the last
+  pass of the scheduler (see [The scheduler](#the-scheduler)). When it is lower than the slots of
+  `capacity`, the license is the limit.
+- **`waiting`** and **`longest_wait_seconds`**: the runs that wait for a seat or for a free slot,
+  and how long the oldest of them has waited. **`in_progress`**: the runs that have a slot now.
+
+## Errors of `/alpha/v1`
+
+Every answer of `/alpha/v1` with a status of 400 or more has one body (`ErrorBody`,
+`src/alpha/api/error.rs`):
+
+```json
+{
+  "code": "name_taken",
+  "message": "The tenant has another test case with this name.",
+  "request_id": "3f0c9a1e5b7d4c2a9e8f6b1d0c3a5e7f"
+}
+```
+
+- **`code`** is stable: a client acts on it, never on the message.
+- **`message`** is for the user. It never holds a path, a query, a library name or an error of the
+  system: those go to the log of the web server, with the request id.
+- **`details`** is there for a request that is not valid (`invalid_request`): the `detail` list of
+  the other versions, which says where. A test case refused for its packages has them too: see
+  [The package allow list](#the-package-allow-list).
+- **`request_id`** is also in the header `x-request-id`. Support finds the log of the request with it.
+
+A route answers with an `ApiError`. Some answers are made before the route: by the
+authentication (401), by an extractor (422 for a body, a query or a path that is not valid, 413
+for a body that is too large) or by the router (404, 405). They have the bodies of the other
+versions, so the middleware `structured_errors` gives them this body, chosen by their status. It
+runs inside the middleware of the request context, which gives every request its id, and only for
+the paths under `/alpha/v1`: the other versions answer as before.
+
+```mermaid
+flowchart LR
+    caller["Caller"]
+    context["api/middleware.rs: request_context"]
+    structured["alpha/api/error.rs: structured"]
+    auth["api/middleware.rs: authenticate"]
+    route["A route of /alpha/v1"]
+    caller -- "request" --> context
+    context -- "request with its RequestId" --> structured
+    structured -- "request" --> auth
+    auth -- "401 with the body of the other versions" --> structured
+    auth -- "request with its Principal" --> route
+    route -- "ApiError in the extensions of the answer, or 422 of an extractor" --> structured
+    structured -- "ErrorBody: code, message, details, request_id" --> context
+    context -- "answer with the header x-request-id" --> caller
+```
+
+_Where an error of `/alpha/v1` gets its body. The route does not know the request id: it puts the
+`ApiError` among the extensions of its answer, and `structured` writes the body with the id that
+`request_context` gave the request. A 500 writes what went wrong to the log with the same id._
+
+| Code | Status | When |
+| --- | --- | --- |
+| `bad_request` | 400 | The request cannot be read |
+| `unauthorized` | 401 | The token is missing, not valid or expired, or its role or its tenants do not allow the request |
+| `user_required` | 403 | See [Personal access tokens](#personal-access-tokens) |
+| `not_found` | 404 | No such address, or nothing of the tenant there: a test case, a run, a picture or an artifact of another tenant is not found |
+| `method_not_allowed` | 405 | The address does not take the method |
+| `name_taken`, `testcase_exists`, `lease_held`, `runner_revoked`, `testcase_unavailable`, `run_exists` | 409 | See the routes |
+| `head_changed` | 412 | See [Saving a new head](#saving-a-new-head) |
+| `too_large` | 413 | The body is over the limit of the route |
+| `range_not_satisfiable` | 416 | See [Runs in the API](#runs-in-the-api) |
+| `invalid_request`, `archive_invalid`, `report_invalid`, `testcase_mismatch`, `tenant_unknown`, `testcase_unknown`, `timeperiod_unknown`, `role_not_allowed` | 422 | The request breaks a rule |
+| `package_not_allowed`, `requirements_invalid` | 422 | See [The package allow list](#the-package-allow-list) |
+| `too_many_secrets` | 422 | See [Parameters and secrets of a tenant](#parameters-and-secrets-of-a-tenant) |
+| `too_many_files`, `files_too_large` | 422 | See [Files of a tenant](#files-of-a-tenant) |
+| `if_match_missing` | 428 | See [Saving a new head](#saving-a-new-head) |
+| `internal_error` | 500 | Anything else; the details are in the log |
+| `queue_full` | 503 | See [Schedules in the API](#schedules-in-the-api) |
+
+## Test cases in the API
+
+The test cases of a tenant, their revisions and their editing leases
+(`src/alpha/api/testcases.rs`). `{tenant_name}` is the name of the tenant, as in `/v6`. A viewer
+reads; an editor (or an administrator) writes. A test case of another tenant, or a deleted one,
+is 404 for every route: every query of `repositories/testcases.rs` takes the tenant, and the tables
+without a tenant of their own (revisions, leases) are read through a test case of the tenant.
+
+| Route | Who | Does |
+| --- | --- | --- |
+| `GET /alpha/v1/{tenant_name}/testcases` | viewer | The test cases by name, in pages (`limit` 1 to 500, default 100; `offset`); `next_offset` is `null` on the last page |
+| `POST /alpha/v1/{tenant_name}/testcases?name=...` | editor | Creates a test case from its file (the body, `application/vnd.alyvix.testcase+zip`), with the file as first revision and head. 201 with the test case. The id is the `testcase_id` of the file |
+| `GET /alpha/v1/{tenant_name}/testcases/{testcase_id}` | viewer | The test case, its head revision and its lease (`null` when nobody edits it) |
+| `PATCH /alpha/v1/{tenant_name}/testcases/{testcase_id}` | editor | Renames it: `{"name": "..."}`. 409 `name_taken` when the tenant has another test case with the name |
+| `DELETE /alpha/v1/{tenant_name}/testcases/{testcase_id}` | editor | Deletes it softly (204): its revisions and runs stay, its name is free again |
+| `GET .../testcases/{testcase_id}/revisions` | viewer | The revisions, the newest first, in pages as above |
+| `GET .../revisions/{revision_id}` | viewer | What a revision is: hashes, required capabilities, size, origin, parent |
+| `GET .../revisions/{revision_id}/archive` | viewer | The test case file of the revision |
+| `GET .../revisions/{revision_id}/graph` | viewer | `{"testcase": ..., "layout": ...}`, so a viewer does not unpack the file |
+| `PUT .../testcases/{testcase_id}/head` | editor | Saves a file as the new head, with `If-Match` (see below) |
+| `PUT .../testcases/{testcase_id}/lease` | editor | Takes or renews the editing lease for two minutes: `{"holder": "...", "client_id": "..."}` |
+| `DELETE .../testcases/{testcase_id}/lease?client_id=...` | editor | Ends the lease of that editor (204); a lease of another editor stays |
+
+**A file that a user sends is untrusted.** It is read on the blocking pool with
+`ingest/report.rs: read_testcase`, which shares its code with the reader of the test case inside
+a report: at most 64 MiB (the body limit of the two routes that take a file, 413 above it), at
+most 4096 entries, 128 MiB for one unpacked entry and 256 MiB for all of them. It must be a test
+case, not a report, and its hashes must be the ones of its manifest (`Archive::verify`). The file
+stored is the one sent, written again from its entries. A file that breaks a rule is 422
+`archive_invalid`, with the message of the reader, which names the file and never the server.
+
+- **Names.** 1 to 100 characters, no `/`, `\` or control character (the name of the file without
+  `.alyvix`). Unique among the test cases of the tenant that are not deleted.
+- **The id is the `testcase_id` of the file, and it is unique on the server**, among all tenants
+  and deleted test cases too (the key of `alpha.testcases`). A second `POST` of the same file is 409
+  `testcase_exists`: the file is saved with `PUT .../head`, or as a copy, which gets a new id.
+- **`created_by` of a revision stays empty**: the token says roles and tenants, not who the user is.
+
+### Saving a new head
+
+A save sends the file with the content hash of the revision it was based on: `If-Match` holds the
+`content_sha256` of that revision (64 lowercase hexadecimal digits, quoted as an entity tag or
+not). The test case row is locked for the save, so two saves are made one after the other.
+
+```mermaid
+sequenceDiagram
+    participant S as Studio
+    participant W as Web server (api/testcases.rs: save_head)
+    participant B as Blocking pool (report.rs: read_testcase)
+    participant D as Database (repositories/testcases.rs: save_head)
+    S->>W: PUT .../testcases/{testcase_id}/head, If-Match: content hash, body: file
+    W->>W: based_on: no hash in If-Match is 428 if_match_missing
+    W->>B: the file
+    B-->>W: manifest and revision, or 422 archive_invalid
+    W->>W: another testcase_id in the file than in the address is 422 testcase_mismatch
+    W->>D: packages::of_tenant: the allow list of the tenant
+    D-->>W: rows, or a package outside them is 422 package_not_allowed
+    W->>D: lock the test case of the tenant (SELECT ... FOR UPDATE)
+    alt the head has another content hash than If-Match
+        D-->>W: Changed
+        W-->>S: 412 head_changed
+    else the same content as a revision of the test case
+        D->>D: head_revision_id = that revision
+        D-->>W: Head(revision)
+        W-->>S: 200 RevisionInfo
+    else a new content
+        D->>D: insert the revision (parent: the head, origin: editor), head_revision_id = it
+        D-->>W: Head(revision)
+        W-->>S: 200 RevisionInfo
+    end
+```
+
+_A save. A 412 tells Studio that somebody else saved in the meantime: it reads the new head and
+offers to open it, to save on top of it (a new `PUT` with the new hash) or to save a copy._
+
+**The editing lease** is advice; the check of `If-Match` is the guarantee. One row of
+`alpha.edit_leases` per test case. The editor that holds the lease renews it with the same
+`client_id`; another editor gets 409 `lease_held`, whose message says who edits it and until
+when, and takes it only after it has ended. `GET .../testcases/{testcase_id}` shows a lease that
+has not ended.
+
+**Deleting a tenant.** The tables `testcases`, `schedules`, `runners`, `blobs` and `runs` keep
+their tenant (`ON DELETE RESTRICT`). The route of every version that deletes a tenant
+(`DELETE /v6/super-admin/tenants/{tenant_id}`) asks first (`alpha::db::keeps_tenant`) and answers
+409 with a message when the tenant has such rows, before the orchestrator deletes the folder of
+the tenant. Without the schema `alpha` it answers as before. Only what configures a tenant goes
+with it: its allow list of packages and its parameters (`ON DELETE CASCADE`), and its secrets,
+which the orchestrator removes with the other secrets of a tenant that no longer exists.
+
+## Schedules in the API
+
+When the test cases of a tenant run, and where they may (`src/alpha/api/schedules.rs`). Every
+route is for editors (and administrators), the reads too. A schedule of another tenant is 404:
+every query of `repositories/schedules.rs` for the API takes the tenant.
+
+| Route | Does |
+| --- | --- |
+| `GET /alpha/v1/{tenant_name}/schedules` | The schedules, the oldest first, in pages (`limit`, `offset`, `next_offset` as for the test cases). The schedules of a deleted test case are listed too, so they can be deleted |
+| `POST /alpha/v1/{tenant_name}/schedules` | Creates a schedule (201). It never ran, so it is due at once |
+| `PUT /alpha/v1/{tenant_name}/schedules/{schedule_id}` | Sets every field of a schedule; a field left out takes its default |
+| `DELETE /alpha/v1/{tenant_name}/schedules/{schedule_id}` | Deletes it (204); its runs stay, without it |
+| `POST .../schedules/{schedule_id}/run-now` | One run of what the schedule runs, now (202) |
+| `GET /alpha/v1/{tenant_name}/locations` | `{"locations": [...]}`: the labels that a schedule of the tenant can ask for |
+
+The body of `POST` and `PUT`:
+
+```json
+{
+  "testcase_id": "0b6c2f0e-6a43-4c0e-9d0f-4f5b8f3a2c11",
+  "revision_id": null,
+  "interval_minutes": 5,
+  "timeperiod_id": 3,
+  "location": "rome",
+  "enabled": true,
+  "parameters": { "city": "Rome" }
+}
+```
+
+- **`testcase_id`** is a test case of the tenant that is not deleted; **`revision_id`** one of its
+  revisions, or `null` for the head as it is when the schedule is due. Otherwise 422
+  `testcase_unknown`.
+- **`timeperiod_id`** is a timeperiod of the tenant: one whose `tenant_id` is the tenant, as the
+  routes `/v6/{tenant_name}/timeperiods` show them. A timeperiod of another tenant, or one without
+  a tenant, is 422 `timeperiod_unknown`. `null`: always.
+- **`interval_minutes`** is at least 1. When a `PUT` changes it and the schedule ran before, the
+  next time is counted again from the last run, so a shorter interval takes effect at once.
+- **`location`**: 1 to 64 letters, digits, `.`, `_` or `-`; `local` asks for the slots of the
+  server. `null`: any place.
+- **`parameters`**: the values that are not secret, by name (1 to 100 characters, no control
+  character), at most 64 KiB as JSON. They go over the parameters of the tenant with the same
+  name. The runtime checks them against the parameters of the test case when the run starts.
+  Secrets are not here: see [Parameters and secrets of a tenant](#parameters-and-secrets-of-a-tenant).
+
+**The answer of a save** is `{"schedule": {...}, "warnings": [...]}`. A warning never stops the
+save; each has a stable `code` and a `message`:
+
+| Code | When |
+| --- | --- |
+| `location_unset` | The schedule has no location, and the places of the tenant have more than one label: its runs may go to any of them, and their durations are then not comparable |
+| `no_runner_available` | No place of the tenant has the location of the schedule, or the tenant has no place at all |
+| `capability_missing` | No place that the schedule allows has every capability that the revision requires; the message names what is missing on the place that lacks least |
+
+The last two are the decisions of `RunnerPool::take` made in advance: the run itself would be
+stored as failed with the same code.
+
+**The places of a tenant** are the runners of the registry that are not revoked, of the tenant or
+of the shared pool, connected or not, with the capabilities they said at their last connection
+(`repositories/runners.rs: of_tenant`); and `local` when the server has local slots, as the
+orchestrator says (`OrchestratorClient::alpha_capacity`). `GET .../locations` lists their labels.
+A runner that is offline counts, so a schedule for it is saved without a warning. The capabilities
+of the local slots are not known to the web server, so they are not checked.
+
+**"Run now"** sends the test case, the revision, the location and the parameters of the schedule
+to the scheduler, with the trigger `manual`. The run is not tied to the schedule: a run of the
+schedule that waits or goes on does not stop it, and its row has no schedule. 409
+`testcase_unavailable` when the test case was deleted or has no revision; 503 `queue_full` when
+1000 runs wait already.
+
+```mermaid
+sequenceDiagram
+    participant E as Editor
+    participant W as Web server (api/schedules.rs)
+    participant D as Database (repositories/schedules.rs, runners.rs)
+    participant O as Orchestrator (endpoint.rs)
+    participant S as Scheduler (scheduler.rs)
+    E->>W: POST /{tenant_name}/schedules, ScheduleBody
+    W->>O: GET /web/v1/alpha/capacity
+    O-->>W: Capacity (local_slots)
+    W->>D: definition: test case and revision of the tenant
+    D-->>W: required capabilities, or 422 testcase_unknown
+    W->>D: timeperiod_of: timeperiod of the tenant
+    D-->>W: yes, or 422 timeperiod_unknown
+    W->>D: of_tenant: locations and capabilities of the runners
+    W->>W: warnings: location_unset, no_runner_available, capability_missing
+    W->>D: create (or update), filtered by tenant
+    W-->>E: 201 ScheduleSaved: schedule and warnings
+    E->>W: POST /{tenant_name}/schedules/{schedule_id}/run-now
+    W->>D: find: the schedule of the tenant, or 404
+    W->>O: POST /web/v1/alpha/run-now, RunNow (tenant, test case, revision, location, arguments)
+    O->>S: Scheduler::run_now
+    S->>D: definition: test case of the tenant, not deleted
+    S-->>O: Asked: queued, not_found or queue_full
+    O-->>W: Asked
+    W-->>E: 202, 409 testcase_unavailable or 503 queue_full
+```
+
+_A save and a "run now". The web server checks everything against the tenant of the address
+before it writes; the scheduler, which lives in the orchestrator, is reached through the internal
+endpoint, as `GET /alpha/v1/server` reads its status._
+
+When the orchestrator cannot be reached, the save, "run now" and `GET .../locations` answer 500
+and nothing is written.
+
+Three tests need the database (`cargo test -- --ignored alpha::api::schedules` with
+`ALYVIX_TEST_DATABASE_URL`): the checks of a save and of every route from another tenant, the
+places of a tenant and the warnings they give, and "run now" into a scheduler built in the test.
+The internal route and its client are only compiled: the orchestrator is not started by a test.
+
+## Parameters and secrets of a tenant
+
+The values that the runs of a tenant get, beside the ones of a schedule
+(`src/alpha/api/parameters.rs`).
+
+| Route | Who | Does |
+| --- | --- | --- |
+| `GET /alpha/v1/{tenant_name}/parameters` | viewer | `{"parameters": {...}}`: the values of the tenant that are not secret |
+| `PUT /alpha/v1/{tenant_name}/parameters` | editor | Replaces them all (204), with the limits of the parameters of a schedule: names of 1 to 100 characters, at most 64 KiB as JSON |
+| `GET /alpha/v1/{tenant_name}/secrets` | editor | `{"names": [...]}`: the names of the secrets, never a value |
+| `PUT /alpha/v1/{tenant_name}/secrets/{name}` | editor | Sets a secret (204): `{"value": "..."}`, 1 to 8192 bytes. 422 `too_many_secrets` when the tenant has 100 already |
+| `DELETE /alpha/v1/{tenant_name}/secrets/{name}` | editor | Deletes it (204), or 404 |
+
+- **The parameters** are one row of `alpha.tenant_parameters` for each tenant, a JSON object.
+- **The secrets are in the secrets store**, which only the orchestrator opens: the web server sends
+  them through the internal endpoint (`/web/v1/alpha/tenants/{id}/secrets`), as it does for the
+  other secrets of a tenant. They are one sealed entry for each tenant (`SecretKey::TenantSecrets`,
+  the file `tenants/{id}/secrets.enc`), a JSON object of the values by name. A change reads the
+  entry, changes it and writes it back while it holds a lock, so two changes do not undo each other.
+- **A value is written only.** No answer gives it back. Its body is read by hand, not by the JSON
+  extractor, whose error would quote it: a body that is not valid gets a fixed message. In memory
+  it is a `SecretString`, which `Debug` and the log never print.
+
+**What a run gets.** The scheduler reads the parameters that the revision declares (the
+`parameters` of its `testcase.json`) when it puts a run in the queue:
+
+- **arguments**: the parameters of the tenant, with the ones of the schedule or of "run now" over
+  them, and only the names that the revision declares as values. A parameter of type `file` is
+  never sent as an argument: it gets a file of the tenant (see [Files of a tenant](#files-of-a-tenant)).
+- **secrets**: the secrets of the tenant that the revision declares as `secret`. Their values are
+  read from the store only when the run has its slot, and go only into the `run` command of the
+  session.
+- **A declared parameter without a value is refused by the runtime**, not by the server: the run
+  fails with `arguments_invalid`, whose message names the parameter. A secret that the tenant does
+  not have is such a parameter, unless the test case gives it a default.
+
+```mermaid
+sequenceDiagram
+    participant E as Editor
+    participant W as Web server (api/parameters.rs)
+    participant D as Database (repositories/parameters.rs)
+    participant O as Orchestrator (endpoint.rs)
+    participant T as Secrets store (tenant_secrets.rs)
+    participant S as Scheduler (scheduler.rs)
+    participant R as Process of the run
+    E->>W: PUT /{tenant_name}/parameters, ParametersBody
+    W->>D: replace: the row of the tenant in alpha.tenant_parameters
+    W-->>E: 204
+    E->>W: PUT /{tenant_name}/secrets/{name}, the value
+    W->>O: PUT /web/v1/alpha/tenants/{id}/secrets, TenantSecret
+    O->>T: put: the sealed entry of the tenant, under a lock
+    O-->>W: SecretChanged
+    W-->>E: 204, or 422 too_many_secrets
+    S->>D: definition: declared parameters and requirements.txt of the revision
+    S->>D: parameters::of_tenant
+    S->>S: admit: values of the tenant under the ones of the run, declared names only
+    S->>T: values, when the run has its slot
+    S->>R: run command: arguments and the declared secrets
+```
+
+_A parameter and a secret, from the editor to a run. The web server never holds a value longer
+than the request, and nothing but a run reads a value out of the store._
+
+`src/alpha/tenant_secrets.rs` has two tests with a store in a temporary folder: the secrets of one
+tenant are not seen or deleted from another, the file holds no value, 100 changes at the same time
+are all kept, and the limit. A test of the scheduler (database) checks what a run gets.
+
+## Files of a tenant
+
+A test case that needs a file of the machine declares a parameter of type `file`. The runtime
+copies the file into the working folder of the session before the first node, and a node gets
+the path of the copy. On the server the files are kept for each tenant, and a run gets them with
+its test case (`src/alpha/api/files.rs`, `src/alpha/repositories/files.rs`). They are managed by
+editors only, as the secrets:
+
+| Route | Does |
+| --- | --- |
+| `GET /alpha/v1/{tenant_name}/files` | `{"files": [{"name", "file_name", "size_bytes", "sha256", "updated_at"}]}`, by name. Never the content |
+| `PUT /alpha/v1/{tenant_name}/files/{name}?file_name=...` | Stores the body as the file `name` (204), in the place of a file with that name |
+| `DELETE /alpha/v1/{tenant_name}/files/{name}` | Deletes it (204), or 404 |
+
+- **No route gives the content back.** The list says the size and the SHA-256 (64 lowercase
+  hexadecimal digits) of each file, so a client can tell whether the file it has is the one
+  stored. Only a run reads the content.
+- **`name`** has the rule of the name of a parameter: 1 to 100 characters, no control character.
+- **`file_name`** is the name of the file on the machine of the run, Windows or Linux, and the
+  name that the copy of the runtime keeps: 1 to 255 bytes, no control character and none of
+  `/ \ < > : " | ? *`, not `.` or `..`, no `.` or space at the end, and not a name that Windows
+  keeps for a device (`CON`, `PRN`, `AUX`, `NUL`, `COM1` to `COM9`, `LPT1` to `LPT9`, also with
+  an extension). Otherwise 422 `invalid_request`.
+- **Limits** (`repositories/files.rs`): a file has 1 byte to 10 MiB (an empty body is 422
+  `invalid_request`, a larger one 413 `too_large`); a tenant has at most 100 files (422
+  `too_many_files`) and 64 MiB of them together (422 `files_too_large`). A file that takes the
+  place of another one counts only once. Two uploads of a tenant at the same time take turns:
+  each holds a lock on the row of the tenant while it counts.
+- **The files are rows of `alpha.tenant_files`**, content included (`bytea`), and go with their
+  tenant. They are test data, not secrets: a password belongs in a secret.
+
+**Which file a run gets.** For each parameter of type `file` that the revision declares, the
+scheduler takes the file of the tenant whose name is the text that the schedule (its
+`parameters`) or "run now" gives for the parameter; without a value, the file with the name of
+the parameter. The parameters of the tenant do not choose a file. The names are resolved when
+the run enters the queue (`Scheduler::admit`, `Wanted::files`); the content is read only when
+the run has its slot, and only for a revision that declares a file parameter. A file that the
+tenant does not have is not given, and neither is a value that is not a text: the runtime refuses
+the run and names the parameter, as for a missing secret. Two parameters may name the same file,
+so a run is refused with `files_too_large` when its files are more than 100 or take more than
+64 MiB.
+
+**Where the files are on the machine of the run.** Each file is written to
+`files/<index>/<file_name>` in the folder of the run, before the runtime starts: the index is
+the place of the file in the list of the run, so two files with the same file name do not meet.
+The `run` command of the session names each file by that path, relative to the folder of the
+run, where the runtime starts. On a runner the files travel with `start`: their file names and
+sizes in the message (`wire.rs: FileHeader`), their bytes after the test case file. The runner
+checks the limits of a run before it reads them, and never takes a path from a message. The
+files go away with the folder of the run.
+
+```mermaid
+sequenceDiagram
+    participant E as Editor
+    participant W as Web server (api/files.rs)
+    participant D as Database (repositories/files.rs)
+    participant S as Scheduler (scheduler.rs)
+    participant R as Runner (runner.rs)
+    participant C as Runtime of the run (alyvix session --stdio)
+    E->>W: PUT /{tenant_name}/files/{name}?file_name=..., the bytes of the file
+    W->>W: FileName checked, SHA-256 made on the blocking pool
+    W->>D: put: lock on the tenant, limits counted, row of alpha.tenant_files written
+    W-->>E: 204, or 413 too_large, or 422 too_many_files or files_too_large
+    S->>S: admit: each file parameter with the name of its file (Wanted::files)
+    S->>D: for_run: the content, when the run has its slot
+    S->>R: start (FileHeader: file name and size of each file), then the test case file, then the bytes of each file
+    R->>R: limits of a run checked, files written to files/index/file_name in the folder of the run
+    S->>C: run command, relayed by the runner: files, each one by its path in the folder of the run
+    C->>C: copies each file into the working folder of the session
+```
+
+_A file from its upload to the runtime of a run. On the machine of the server `local.rs: start`
+writes the files in the same place. The web server never sends a file back, and nothing but a
+run reads its content from the database._
+
+Tests: the file name and the limits of a runner (plain); store, replace, delete, another tenant,
+a deleted tenant, the count and the bytes of a tenant with uploads at the same time (database,
+`alpha::api::files`); the routes over HTTP with 413 and 422 (`alpha::api::over_http`); the file
+that a run gets by the name of the schedule, by the name of the parameter, and none for a file of
+another tenant (database, `alpha::scheduler`); a file that reaches the test case on the machine of
+the server and on a runner (runtime, `alpha::runs::local`, `alpha::runner`).
+
+## The package allow list
+
+The code nodes of a test case may use Python packages, named in its `requirements.txt`. A tenant
+may use only the packages of its allow list, each with one exact version, which an administrator
+sets (`src/alpha/api/packages.rs`):
+
+| Route | Does |
+| --- | --- |
+| `GET /alpha/v1/super-admin/tenants/{tenant_id}/packages` | `{"packages": [{"name", "version", "sha256"}]}`, by name; 404 for a tenant that does not exist |
+| `PUT /alpha/v1/super-admin/tenants/{tenant_id}/packages` | Replaces the whole list in one transaction and answers it |
+
+- **A package** is a name of the package index, one exact version and the SHA-256 of its file (64
+  lowercase hexadecimal digits). At most 500, each name once.
+- **Names are compared as the package index compares them** (PEP 503): lower case, and every run
+  of `-`, `_` and `.` as one `-`. They are stored that way: `Ruamel_Yaml` is `ruamel-yaml`. A
+  version is compared as text.
+- **`requirements.txt` is read with the rule of the runtime** (`packages.rs: pinned`): one
+  `name==version` on a line, an empty line or a comment asks for nothing, and a package named
+  twice is a line that cannot be used.
+- **At save time** (`POST .../testcases`, `PUT .../head`) a file that asks for a package outside
+  the list, or for another version, is 422 `package_not_allowed`, with
+  `"details": [{"package": "numpy==2.1.0"}]`. A file with a line that cannot be used is 422
+  `requirements_invalid`, with `"details": [{"line": 2}]`. The text of the file is kept with the
+  revision (`testcase_revisions.requirements`).
+- **At run time** the scheduler checks the revision again, with the list as it is then, before
+  the run looks for a place. A refused run is stored as failed with the same code and a duration
+  of 0, as a run that no place can take; "run now" still answers 202.
+
+```mermaid
+flowchart LR
+    admin["Administrator"]
+    route["api/packages.rs: replace_packages"]
+    table["alpha.tenant_packages"]
+    save["api/testcases.rs: create, save"]
+    admit["scheduler.rs: admit"]
+    check{"packages.rs: check"}
+    stored["Revision stored with its requirements"]
+    unprocessable["422 package_not_allowed or requirements_invalid"]
+    queue["Queue of the scheduler"]
+    failed["Ended with End::Refused: a failed run"]
+    admin -- "PUT the whole list" --> route
+    route -- "delete and insert, one transaction" --> table
+    table -- "rows of the tenant" --> check
+    save -- "requirements.txt of the file" --> check
+    admit -- "requirements of the revision" --> check
+    check -- "save, allowed" --> stored
+    check -- "save, refused" --> unprocessable
+    check -- "run, allowed" --> queue
+    check -- "run, refused" --> failed
+```
+
+_One check for a save and for a run. A list that changes after a save does not touch the stored
+revisions: their runs fail until the list has their packages again._
+
+- **A run that is allowed takes its packages with it**: each one with the SHA-256 of the allow
+  list as it was when the run was put in the queue (`scheduler.rs: Wanted::packages`). The
+  runner installs them, checked by those hashes, before it starts the run (see
+  [Python packages on a runner](#python-packages-on-a-runner)).
+- **Only runners prepare the packages today.** A run on the machine of the server gets none, so
+  the runtime refuses a test case with packages there (`packages_missing`).
+- **Every package that the code imports is in the list,** also the ones that the listed packages
+  depend on: the runner installs the listed packages only, so the allow list and
+  `requirements.txt` name the dependencies too.
+- **One SHA-256 for a package.** A package with compiled code has another file for each system
+  and version of Python, so with one hash it can be allowed for one kind of runner only: on a
+  runner of another kind its file has another hash, and the run fails with
+  `packages_hash_mismatch`. A package of pure Python has one file for all.
+- **A revision stored before this check** has no `requirements` and counts as asking for nothing.
+
+Tests: the reader of `requirements.txt` and the check (plain); the list of a tenant, a save with
+and without the package, and from another tenant (database, `alpha::api::packages`,
+`alpha::api::testcases`); the packages that a run takes with their hashes (database,
+`alpha::scheduler`).
+
+## Runs in the API
+
+The runs of a tenant and what each one holds (`src/alpha/api/runs.rs`). A viewer reads them. A run,
+a picture or an artifact of another tenant is 404: every statement of the reads in
+`repositories/runs.rs` takes the tenant, also the ones that are given the start of a run found
+before, and a picture must be of the tenant itself (`blobs.tenant_id`), not only linked from a run
+of it.
+
+| Route | Does |
+| --- | --- |
+| `GET /alpha/v1/{tenant_name}/runs` | The runs, the newest first, in pages (`limit`, `offset`, `next_offset` as for the test cases). Filters: `testcase_id`, `from` (included), `to` (not included), `exit` (`ok`, `warning`, `critical`, `failed`) |
+| `GET .../runs/{run_id}` | The run, its artifacts (kind, media type, size, SHA-256) and one page of its spans, with the same `limit` and `offset` |
+| `GET .../runs/{run_id}/values` | Its values (variables, outputs, texts, lines of the console), in the order of the run, in pages |
+| `GET .../runs/{run_id}/screenshots/{span_id}/{role}` | A screenshot of a span (`success`, `failure` or `annotation`) as one image file: WebP, or PNG with `?format=png` |
+| `GET .../runs/{run_id}/artifacts/{kind}` | An artifact (`video`, `network_log` or `diagnostic_trace`), whole or one range of its bytes |
+| `POST /alpha/v1/{tenant_name}/runs` | Editors only: stores the report file of a run made outside the server, see [Uploading a report](#uploading-a-report) |
+
+- **The times of `from` and `to`** are written as in RFC 3339, with `Z` or an offset whose `+` is
+  sent as `%2B`. With them PostgreSQL reads only the partitions of their months: the statement has
+  a placeholder for each filter that is given, and the values are bound, so the months are known
+  when it is planned. **Without them** the list covers every month; it is ordered by the start,
+  the key of the partitions, so PostgreSQL reads the newest partitions first and stops when the
+  page is full. A large `offset` still costs the rows it skips.
+- **A run is found by its id alone.** The key of `runs` holds the start too, so this one lookup
+  looks into every partition; everything after it is read with the start of the run, in one
+  partition of each table.
+- **The span tree is given flat, in pages.** A run may have 200 000 spans, so the tree is not
+  built on the server. The spans come by number, each with `parent_span_id`, and the reader of a
+  report checked that a parent always comes before its children: a client that reads the pages in
+  order attaches every span to a parent it has already. Each span has its metrics
+  (`{"ttfb": 12.5}`) and the roles of its screenshots, which are the addresses of the screenshot
+  route.
+- **A screenshot is rebuilt on the server**, so a browser never needs the codec of the screenshot
+  store. A picture is a row of `blobs`: a key frame, or a delta frame on top of its base, with at
+  most 16 delta frames above a key frame. The chain is read with a recursive query that follows
+  `base_blob_id` among the pictures of the tenant only, and `alyvix_imgstore::rebuild_chain`
+  rebuilds it on the blocking pool. The rows are not trusted: a chain that reaches no key frame of
+  the tenant, a size, a codec or a pixel hash that does not agree is 500, and the reason goes to
+  the log. A picture with a side over 16 383 pixels, which WebP cannot hold, comes as PNG.
+- **The tag of a picture** (`ETag`) is its identity in the tenant, `blobs.sha256`. It is weak,
+  because another version of the encoder may write the same pixels as other bytes. The answer
+  says `Cache-Control: private, no-cache`: the browser keeps the file and asks again with
+  `If-None-Match`, and the server answers 304 without rebuilding.
+- **An artifact is streamed** from its pieces (`run_artifact_chunks`, at most 4 MiB each): one
+  piece is read at a time, and only the part of it that the range needs (`substring`). `Range:
+  bytes=first-last`, `bytes=first-` or `bytes=-count` gives 206 with `Content-Range`; a range that
+  starts after the end is 416 `range_not_satisfiable` with `Content-Range: bytes */<size>`. Several
+  ranges, another unit or a header that cannot be read are ignored, as RFC 9110 allows, and the
+  whole artifact is sent. Every answer says `Accept-Ranges: bytes`, so a video can be played from
+  any point. When the pieces do not add up to the size of the artifact the answer is 500 before any
+  byte is sent; a piece that is gone while the artifact is sent cuts the answer, and the log says
+  why.
+
+```mermaid
+sequenceDiagram
+    participant B as Browser
+    participant W as Web server (api/runs.rs: read_screenshot)
+    participant D as PostgreSQL (repositories/runs.rs)
+    participant P as Blocking pool (alyvix_imgstore)
+    B->>W: GET .../runs/{run_id}/screenshots/{span_id}/{role}, If-None-Match
+    W->>D: screenshot: runs, run_span_screenshots and blobs, all of the tenant
+    D-->>W: blob id and sha256, or nothing: 404 not_found
+    alt If-None-Match holds the tag W/"sha256"
+        W-->>B: 304 with ETag
+    else
+        W->>D: chain: WITH RECURSIVE over base_blob_id, pictures of the tenant, at most 16 deltas
+        D-->>W: frames, the key frame first
+        W->>P: rebuild_chain(frames), then Picture::to_file(WebP or PNG)
+        P-->>W: image file, or an error: 500 internal_error
+        W-->>B: 200 image/webp or image/png, ETag, Cache-Control: private, no-cache
+    end
+```
+
+_A screenshot. Only the first query runs when the browser has the picture already; the frames are
+read and rebuilt only for a picture that the browser does not have._
+
+```mermaid
+sequenceDiagram
+    participant B as Browser
+    participant W as Web server (api/runs.rs: read_artifact)
+    participant D as PostgreSQL (repositories/runs.rs)
+    B->>W: GET .../runs/{run_id}/artifacts/video, Range: bytes=first-last
+    W->>D: artifact: the row of the tenant, the number and the size of each piece
+    D-->>W: StoredArtifact, or nothing: 404 not_found
+    W->>W: wanted: the range, or 416 range_not_satisfiable, then pieces: which parts of which pieces
+    W-->>B: 206 headers: Content-Range, Content-Length, Accept-Ranges: bytes
+    loop each piece that the range touches
+        W->>D: artifact_bytes: substring of the piece, artifact of the tenant
+        D-->>W: at most 4 MiB
+        W-->>B: the bytes, as part of the body
+    end
+```
+
+_An artifact. The headers leave before any byte; the body is a stream that reads one piece at a
+time, so a video is never whole in memory._
+
+Four tests need the database (`cargo test -- --ignored alpha::api::runs alpha::repositories::runs`
+with `ALYVIX_TEST_DATABASE_URL`): the filters, pages, spans and values of runs stored from the
+report of the fixtures, and every read from another tenant; the plan of a list with a time range,
+which names the partition of its month and not the one of another month; a screenshot that is a
+key frame, its tag and 304, a delta frame made with `StoreWriter`, a base or a link to a picture of
+another tenant and a frame with a wrong pixel hash; and a video of two pieces, whole, across the
+two pieces, at its end and outside it. The same routes are asked over HTTP by the test of
+[The routes over HTTP](#the-routes-over-http).
+
+## Measures in the API
+
+A measure is an item of the definition: a graph, a group, a node or a detail, named by the
+`item_ref` of its spans (`main/node/n2`). The item is the same in every run, also after the user
+renames it; `name` is what the user reads. The routes read the spans of the runs of one test case
+(`src/alpha/api/measures.rs`, `repositories/runs.rs: trend, summary`). A viewer reads them.
+
+| Route | Does |
+| --- | --- |
+| `GET /alpha/v1/{tenant_name}/testcases/{testcase_id}/measures?item=...` | The trend of one measure: a point for each of its spans in the runs of the range, the oldest run first, in pages (`limit`, `offset`, `next_offset`). A point has the run id, the start of the run, the number of the span, `iteration`, the name, the status, the duration and the three thresholds |
+| `GET .../testcases/{testcase_id}/measures/summary` | For each item of the test case in the range, by item, in pages: the name in the newest run, the number of points, the points of each status (`ok`, `warning`, `critical`, `failed`, `timed_out`, `not_executed`), and the minimum, maximum, average, p50, p90, p95 and p99 of the duration in microseconds |
+
+- **The range** is `from` (included) and `to` (not included), written as in RFC 3339, as for the
+  list of runs; it is the start of the run that counts. **Without `to` it ends now, and without
+  `from` it starts 24 hours before `to`**, so a query never reads every month by accident. The
+  answer says the range it read (`from`, `to`).
+- **Where the rows come from.** The spans are joined to the runs of the test case and of the
+  tenant, with the range on both tables: PostgreSQL reads only the partitions of the months of the
+  range. A trend finds its spans through the index on (`item_ref`, `started_at`) of `run_spans`,
+  and its runs through the one on (`testcase_id`, `started_at`) of `runs`.
+- **A span inside a loop** runs several times in one run. Each time is a point of the trend, with
+  its own `iteration` (the keys of the loops around it, the outermost first), and each time counts
+  in the summary.
+- **The durations of the summary** are only of the spans that were executed; a span that was not
+  executed counts among the points and in `not_executed`. The percentiles are computed by
+  PostgreSQL with `percentile_cont`, which interpolates between the two nearest durations. An item
+  whose spans were never executed in the range has `null` for every duration. The span of the run
+  itself (its item is empty) is not a measure: its numbers are the ones of the list of runs.
+- **A deleted test case** still shows its measures. A test case of another tenant, or one that
+  does not exist, is 404 `not_found`.
+
+Two tests need the database (`cargo test -- --ignored alpha::api::measures`): four runs stored
+from the report of the fixtures, one of them in October, one with a span in a loop and one with
+another name; the points, the pages and the bounds of the range; the counts and the percentiles of
+the summary, checked against numbers computed by hand; a deleted test case; and every read from
+another tenant.
+
+## Uploading a report
+
+A run made outside the server, for example in a build pipeline, is sent as its report file
+(`POST /alpha/v1/{tenant_name}/runs`, `src/alpha/api/runs.rs: upload_run`). The body is the
+file itself (`application/vnd.alyvix.report+zip`), as for the creation of a test case. An
+editor, an administrator or an `uploader` of the tenant may upload. The role `uploader` allows
+nothing else: it is the role of the token of a pipeline (see
+[Personal access tokens](#personal-access-tokens)).
+
+| Answer | When |
+| --- | --- |
+| 201 `{"run_id": "..."}` | The run is stored. Its address is `.../runs/{run_id}` |
+| 200 `{"run_id": "..."}` | The tenant has this run already: nothing changed, so a pipeline may send the same report again |
+| 409 `run_exists` | A run with the id of the report is stored already, but not in this tenant |
+| 413 `too_large` | The body is over 64 MiB (`REPORT_MAX_BYTES`, the limit of the report of a run of the server) |
+| 422 `report_invalid` | The file is not a report that can be read, or its start cannot be true. The message is the one of the reader or of `store`: it names the file, never the server |
+| 422 `testcase_unknown` | The tenant has no test case with the id of the report |
+
+- **The file is untrusted.** It is read with `ingest/report.rs: read` on the blocking pool, with
+  the same rules as the report of a run of the server, then stored with `ingest/store.rs: store`
+  in one transaction.
+- **An upload never makes a test case.** The test case of the report must be of the tenant,
+  deleted or not (`repositories/testcases.rs: owned`), as `store` asks too. A test case of another
+  tenant and one that does not exist give the same answer, so the answer says nothing of other
+  tenants.
+- **What the server knows wins.** The row has the trigger `upload`, no schedule, no runner and no
+  location; `server_id` is the id of this server, which the web server reads once when it starts
+  (the registry on Windows, `<config dir>/server_id` on Linux). When it could not be read, the
+  log says so and an upload answers 500.
+- **The start is believed only inside the retention.** A report may name any start, and a month of
+  partitions is made for the start it names. So the start must be at most the retention of the
+  runs before now (the longer of `successful_retention_period` and `failed_retention_period` of
+  the settings, in hours, as the cleaner reads them) and at most 10 minutes after now, for the
+  clock of the machine that made the run (`ingest/mod.rs: upload_believed`).
+- **The revision.** When the test case has a revision with the logic hash of the report, the run
+  points to the newest one; otherwise the test case inside the report becomes a new revision with
+  the origin `run`.
+- **A run id is unique on the server.** `store` looks for the id among the runs of every tenant.
+  When the run is of the tenant the answer is 200; when it is not, 409 `run_exists`, and nothing
+  of that run is shown. The answer tells only that the id is taken, an id that the caller sent.
+- **An uploaded run is not published** to the NATS and OpenTelemetry channels of the tenant (see
+  [Publication of a stored run](#publication-of-a-stored-run)): the web server stores it, and it
+  holds none of the credentials of the channels, which only the orchestrator reads. It would need
+  a notice to the orchestrator after the commit.
+
+```mermaid
+sequenceDiagram
+    participant P as Pipeline (token of an uploader or of an editor)
+    participant W as Web server (api/runs.rs: upload_run)
+    participant B as Blocking pool (report.rs: read)
+    participant D as PostgreSQL (repositories, ingest/store.rs)
+    P->>W: POST /{tenant_name}/runs, body: report file (over 64 MiB is 413 too_large)
+    W->>B: the bytes of the file
+    B-->>W: Report, or Invalid: 422 report_invalid
+    W->>D: testcases::owned: the test case of the report, of the tenant
+    D-->>W: yes, or no: 422 testcase_unknown
+    W->>D: upload_believed: the retention periods of the settings row
+    D-->>W: from now minus the longer period to now plus 10 minutes
+    W->>D: store(Origin: tenant, trigger upload, server_id), the range
+    alt the start is outside the range
+        D-->>W: Refused: 422 report_invalid
+    else a run with this id is stored already
+        D-->>W: Duplicate
+        W->>D: runs::find: the run among the runs of the tenant
+        W-->>P: 200 RunUploaded when it is there, else 409 run_exists
+    else a new run
+        D->>D: ensure_month, the revision of the logic hash or a new one with origin run, every row in one transaction
+        D-->>W: run id
+        W-->>P: 201 RunUploaded
+    end
+```
+
+_An upload. The report is read and checked before anything is written; the partitions of a month
+are made only for a start inside the range, and the rows of the run are written in one
+transaction or not at all._
+
+One test needs the database (`cargo test -- --ignored alpha::api::runs::tests::an_uploaded`): a
+report of a test case that no tenant has, then of one of another tenant; a good report (trigger
+`upload`, a new revision with origin `run`) and the same again (200); a second run that shares
+the revision; starts before the retention and after now, and a longer retention that lets the old
+one in; a cut file, no file and a test case file; and the id of a run of another tenant (409). The
+body limit (413) and the reading of the server id were not tried: no test starts the web server.
+
+## A second issuer of signed tokens
+
+Studio signs its user in at an identity provider that speaks OpenID Connect, with the
+authorisation code flow in the browser of the system, and sends the token of the provider to the
+server. `alpha.identity_provider` of `config.json` names that provider. It is a second issuer next
+to the key file of NetEye (`docs/api.md`, "JWT"), which stays as it is (`src/auth/issuer.rs`).
+
+```json
+"alpha": {
+  "enabled": true,
+  "identity_provider": {
+    "issuer": "https://login.example.com/realms/alyvix",
+    "jwks_url": "https://login.example.com/realms/alyvix/protocol/openid-connect/certs",
+    "audience": "alyvix-studio",
+    "mapping": {
+      "role": {
+        "admin": [["$.groups[?(@ == 'alyvix-admins')]"]],
+        "editor": [["$.groups[?(@ == 'alyvix-editors')]"]],
+        "viewer": [["$.groups[?(@ == 'alyvix-viewers')]"]]
+      },
+      "tenants": "$.alyvix_tenants"
+    }
+  }
+}
+```
+
+- **`issuer`** is the `iss` of the tokens, letter for letter. **`audience`** is the `aud` they must
+  name: the client of Alyvix at the provider. **`jwks_url`** is where the public keys are read
+  (`jwks_uri` of the discovery document of the provider). It must start with `https://`; plain
+  HTTP is taken only for a provider on the machine of the server.
+- **`mapping`** says where the roles and the tenants are in the claims of these tokens, with the
+  rules of `mapping.json`. It is apart from `mapping.json`, because the tokens of a provider do
+  not have the claims of the tokens of NetEye.
+- **Only `/alpha/v1` takes these tokens**, and only with the switch on, as for a personal access
+  token.
+- **What is checked:** the signature, made with a private key (RSA or elliptic curve; a token
+  signed with a shared secret is refused), `iss`, `aud` and `exp`, which are all required. The
+  clocks may differ by 60 seconds.
+- **The keys of the provider change over time.** They are kept in memory and read again when they
+  are an hour old, so a key that the provider removed stops being trusted, and when a token names
+  a key (`kid`) that is not among them, which is how a new key arrives. The provider is asked at
+  most once a minute, so tokens with invented key names do not make the server ask it at every
+  request. When the provider does not answer, the keys it gave before are still used. A key of a
+  kind that the server does not know is left out and does not hide the others. The answer of the
+  provider is read up to 1 MiB, within 10 seconds, and a redirect is not followed.
+- **When `identity_provider` cannot be used** (an address that is not HTTPS, a JSONPath that is
+  not valid, no issuer or no audience), the log says so at the start of the web server and the
+  tokens of the provider are 401.
+
+```mermaid
+sequenceDiagram
+    participant A as api/middleware.rs: authenticate
+    participant I as auth/issuer.rs: Issuer
+    participant K as Keys in memory
+    participant P as Identity provider (jwks_url)
+    A->>I: verify(token), after the key file refused it
+    I->>I: the header: a signature with a private key, and the name of the key (kid)
+    I->>K: the key kid, when the keys are less than an hour old
+    alt the key is not there, or the keys are old
+        I->>P: GET jwks_url, at most once a minute
+        P-->>I: the key set, or no answer: the keys of before are kept
+        I->>K: the keys of the answer
+    end
+    K-->>I: the key, or nothing: the token is refused
+    I->>I: signature, iss, aud, exp
+    I-->>A: the claims, read with the mapping of the provider, or nothing: 401 unauthorized
+```
+
+_A token of the identity provider. The provider is asked only when a key is missing or the keys
+are old; most requests are checked with the keys in memory._
+
+A plain test (`auth::issuer`) starts a provider on the loopback address: a good token, another
+issuer, another audience, an expired token, a shared secret, the key of somebody else, a new key
+of the provider with and without the pause, and a provider that stops answering. No real identity
+provider was tried, and no request went through the authentication.
+
+## Personal access tokens
+
+A personal access token is for a place with no identity provider and for automation, for example
+a build pipeline that uploads its runs. It is sent like a signed token, `Authorization: Bearer
+axp_...`. The prefix `axp_` tells the authentication which check to use
+(`src/api/middleware.rs: authenticate`, `src/alpha/repositories/tokens.rs: verify`).
+
+- **The token** is `axp_` and 64 hexadecimal digits: 256 random bits of the operating system. It
+  is shown once, in the answer that makes it. The table `alpha.access_tokens` keeps its SHA-256
+  only: the token is random, so a slow password hash would add nothing.
+- **What it allows:** one role (`admin`, `editor`, `viewer` or `uploader`) for one tenant, or for
+  every tenant (`tenant_id` is `null`). A token with the role `admin` is always for every tenant.
+  The roles mean what they mean for a signed token (`docs/api.md`, "Who can do what"). An
+  `uploader` may only send reports (`POST /alpha/v1/{tenant_name}/runs`): it reads nothing.
+- **Only `/alpha/v1` takes it**, and only with the switch on. The other versions of the API keep
+  their one way in, the signed token: there a personal access token is 401 like any text that is
+  not a signed token.
+- **It ends** at its expiry (1 to 366 days after it was made, 90 when the body does not say) or
+  when it is revoked. A tenant that is deleted takes its tokens with it.
+- **`last_used_at`** is written at most once a minute, so a token in use is not a write at each
+  request.
+- **Only a user who signed in manages tokens.** A request that comes with a personal access token
+  cannot list, make or revoke tokens (403 `user_required`), so a token that leaked cannot make
+  another one that outlives it. The user is named by the claim `user` of the signed token (the
+  one of NetEye), or `preferred_username`, or `sub`; a signed token with none of them is refused
+  in the same way.
+
+| Route | Who | Does |
+| --- | --- | --- |
+| `GET /alpha/v1/super-admin/tokens` | administrator | The tokens of everybody, the newest first, in pages; revoked and expired ones too |
+| `POST /alpha/v1/super-admin/tokens` | administrator | Makes a token: `name`, `role`, `tenant_id` (required; `null` is every tenant), `expires_in_days`. 201 with the token |
+| `DELETE /alpha/v1/super-admin/tokens/{token_id}` | administrator | Revokes a token. 204, also when it was revoked before |
+| `GET /alpha/v1/{tenant_name}/tokens` | viewer | The tokens that the user made for the tenant |
+| `POST /alpha/v1/{tenant_name}/tokens` | viewer | Makes a token of the user for the tenant: `name`, `role`, `expires_in_days`. An editor or an administrator may ask for `editor`, `viewer` or `uploader`; a viewer for `viewer` only; nobody for `admin` (422 `role_not_allowed`) |
+| `DELETE /alpha/v1/{tenant_name}/tokens/{token_id}` | viewer | Revokes a token that the user made for the tenant. A token of somebody else is 404 |
+
+```mermaid
+sequenceDiagram
+    participant C as Client (Authorization: Bearer ...)
+    participant A as api/middleware.rs: authenticate
+    participant T as repositories/tokens.rs: verify
+    participant D as PostgreSQL (alpha.access_tokens, tenants)
+    participant R as Route (extractors of api/extract.rs)
+    C->>A: request
+    alt the token starts with axp_, the path is under /alpha/v1 and the switch is on
+        A->>T: the token, now
+        T->>D: the row with the SHA-256 of the token, not revoked, not expired
+        D-->>T: role, tenant id, last_used_at, or nothing
+        T->>D: the name of the tenant, and last_used_at = now when it is older than a minute
+        T-->>A: TokenGrant (role, tenant), or nothing: 401 unauthorized
+        A->>R: Principal::Token
+    else a token of the key file
+        A->>A: JwtVerifier::verify: signature and expiry
+        A->>R: Principal::Claims (read through mapping.json)
+    else any other token, with an identity provider in config.json and a path under /alpha/v1
+        A->>A: Issuer::verify: the keys of the provider, iss, aud, exp
+        A->>R: Principal::Claims (read through the mapping of the provider), or 401 unauthorized
+    end
+    R->>R: authorize_tenant, authorize_admin: the role and the tenant of the principal
+    R-->>C: the answer, or 401 unauthorized
+```
+
+_The ways in. After the authentication a route does not know which one was used: it asks the
+principal for its roles and its tenants. Only the token routes ask for a user who signed in.
+Without an identity provider, any other token gets the answer of the key file, as in the other
+versions of the API._
+
+One test needs the database (`cargo test -- --ignored alpha::api::tokens`): a token of every role,
+what is not a token, the expiry, the revocation, the tokens of a user in a tenant and the ones of
+another user, and the tokens of a deleted tenant. Plain tests check what each role of a token
+allows (`src/auth/mod.rs`) and which paths take a personal access token
+(`src/api/middleware.rs`). The authentication itself was not tried with a request: no test starts
+the web server.
+
+## Database: the schema `alpha`
+
+The new test cases use the database of Alyvix 4 and a schema of their own. Tenants and
+timeperiods are the tables of the public schema, so there is one place for tenants. Everything
+else is in `alpha`, and `DROP SCHEMA alpha CASCADE` takes all of it away.
+
+```mermaid
+erDiagram
+    tenants ||--o{ testcases : "tenant_id (restrict)"
+    testcases ||--o{ testcase_revisions : "testcase_id (cascade)"
+    testcase_revisions |o--o| testcases : "head_revision_id"
+    testcases ||--o{ schedules : "testcase_id (cascade)"
+    timeperiods |o--o{ schedules : "timeperiod_id (set null)"
+    testcases ||--o| edit_leases : "testcase_id (cascade)"
+    tenants |o--o{ access_tokens : "tenant_id, null for every tenant"
+    tenants ||--o{ tenant_packages : "tenant_id (cascade)"
+    tenants ||--o| tenant_parameters : "tenant_id (cascade)"
+    tenants ||--o{ tenant_files : "tenant_id (cascade)"
+    tenants |o--o{ runners : "tenant_id, null for the shared pool"
+    tenants ||--o{ blobs : "tenant_id (restrict)"
+    blobs |o--o{ blobs : "base_blob_id (restrict)"
+    testcases ||--o{ runs : "testcase_id"
+    testcase_revisions ||--o{ runs : "revision_id"
+    schedules |o--o{ runs : "schedule_id (set null)"
+    runners |o--o{ runs : "runner_id (set null)"
+    runs ||--o{ run_spans : "run_id, started_at (cascade)"
+    run_spans ||--o{ run_span_metrics : "run_id, span_id, started_at (cascade)"
+    run_spans ||--o{ run_span_screenshots : "run_id, span_id, started_at (cascade)"
+    blobs ||--o{ run_span_screenshots : "blob_id (restrict)"
+    runs ||--o{ run_values : "run_id, started_at (cascade)"
+    runs ||--o{ run_artifacts : "run_id, started_at (cascade)"
+    run_artifacts ||--o{ run_artifact_chunks : "artifact_id, started_at (cascade)"
+```
+
+_The tables of the schema `alpha` and what each one points to; `tenants` and `timeperiods` are the
+tables of the public schema. The table `sync_state` (one row for a peer server and a tenant) is
+left out: nothing uses it yet. The columns are in `migration/src/alpha/m0001_schema.sql`, and
+`m0002_parameters_and_requirements.sql` adds `tenant_parameters` and the column `requirements` of
+`testcase_revisions`, and `m0003_tenant_files.sql` adds `tenant_files`._
+
+- **Made only with the switch on.** The orchestrator makes the schema and applies its migrations
+  at its start (`alpha::db::migrate`), after the ones of the public schema. The web server waits
+  until none is pending (`alpha::db::schema_is_current`).
+- **A list of migrations of its own.** The migrations run in a transaction whose search path
+  starts with `alpha`, so the table that remembers them is `alpha.seaql_migrations` and the one of
+  the public schema never sees them. They have no way back: dropping the schema is the way back,
+  and the next start makes it again.
+- **The search path of every connection** is `"$user",public,alpha` (`db::SEARCH_PATH`). The
+  ORM writes the name of an enum type without its schema, so the schema must be on the path; it
+  is the last one, and PostgreSQL skips it while it does not exist. The names of the tables are
+  always written with their schema.
+- **Enum types.** A state is a PostgreSQL enum type with a Rust enum of the same values
+  (`src/alpha/entities/enums.rs`), in snake case, as the report of a run writes them. A test
+  compares every one with the database.
+- **Hashes** are `bytea` columns of 32 bytes; the table refuses another length.
+- **A deleted test case** keeps its row (`deleted_at`), so its old runs keep their definition, and
+  its name is free again: the name is unique among the test cases of a tenant that are not
+  deleted.
+
+### The seven tables of the runs
+
+`runs`, `run_spans`, `run_span_metrics`, `run_values`, `run_span_screenshots`, `run_artifacts` and
+`run_artifact_chunks` are partitioned by month on `started_at`, in UTC. Every row holds the
+`started_at` of its run, so the rows of a run are in the partitions of one month.
+
+- **A partition has the name** `<table>_y<year>m<month>`, for example `alpha.run_spans_y2026m12`.
+  The migrations make none. The code that stores a run asks for the month first
+  (`partitions::ensure_month`, which does nothing when the partitions are there); a run whose
+  month has no partition is refused by PostgreSQL.
+- **Deleting one run** deletes its rows in the other six tables: the foreign keys cascade.
+- **Dropping a month** (`partitions::drop_month`) drops seven tables in one transaction, with
+  no row left behind and no `VACUUM FULL`. PostgreSQL does not drop a partition that rows of
+  another table may point to, so each one is detached first, the tables that point to others
+  before the ones they point to. A detach locks the whole table, so the seven tables are locked
+  first, in the order in which a run is written, and the drop waits at most 5 seconds for them.
+- **Pictures** are rows of `blobs`, stored once for each tenant. A month that is dropped leaves
+  them; the sweep of the [retention](#retention) deletes the pictures that no run shows any more.
+- **A metric has a name, not an enum value**: the runtime names them, and some names hold a name
+  that the user chose (`mark.<name>`, `transfer_bytes.<resource type>`).
+
+### Tests that need a database
+
+The tests of `src/alpha/db.rs` make a database of their own on a PostgreSQL server, apply both
+lists of migrations to it, and drop it at the end. They are not run by a plain `cargo test`:
+
+```sh
+ALYVIX_TEST_DATABASE_URL=postgres://postgres:<password>@127.0.0.1:5432/postgres cargo test -- --ignored alpha::
+```
+
+The user of the address must be allowed to create databases. Use a server for tests only: never
+the address of a server that holds data.
+
+### The routes over HTTP
+
+One of these tests (`cargo test -- --ignored alpha::api::over_http`) starts the whole router of
+the web server on a port of the loopback address, with a database of its own, a key file made for
+the test and a small identity provider on another port. It asks the routes as a client does:
+
+- Every route of a tenant answers 401 to a request with no token, to an editor of another tenant
+  and to a personal access token that may only upload. The list of the routes in the test is
+  compared with the count of the tenant operations of the OpenAPI document, so a new route that is
+  not added to the test makes it fail.
+- A viewer gets 401 on every route that changes something.
+- The errors 401, 404, 405, 416 and 422 have the body of `/alpha/v1`, and the other versions keep
+  their own.
+- A report uploaded with a personal access token is read back: the run, the list with a time
+  range, a measure, a screenshot with its tag (304 the second time), an artifact whole, with
+  `Range`, and with `HEAD`.
+- A personal access token and a token of the identity provider are refused outside `/alpha/v1`,
+  and a revoked token is refused at the next request.
+- A second test writes and reads the parameters of a tenant (a viewer reads, does not write, and
+  does not see the names of the secrets), sends secret bodies that are not valid and checks that
+  no answer quotes the value, stores, lists and deletes a file of the tenant (413 for a file over
+  10 MiB, 422 for a file name that is a path or a device of Windows, an empty file or no file
+  name, and no answer with the content), sets the allow list of a tenant as an administrator, and
+  creates test cases that it refuses (`package_not_allowed`, `requirements_invalid`, with their
+  `details`) and allows.
+
+The orchestrator is not started: a route that needs it answers 500 with the code `internal_error`
+and nothing of the inside of the server. What a request to a real orchestrator answers is not
+covered by this test.
+
+## The session with the process of a run
+
+A run is a process of the runtime, `python -m alyvix session --stdio`, and the server is its host.
+They speak the session protocol of the runtime: JSON-RPC 2.0 messages, each after a
+`Content-Length` header. The protocol goes over a reader and a writer, whatever they are: the pipe
+of a child on this machine, or the connection of a runner.
+
+```mermaid
+sequenceDiagram
+    participant S as Server (client.rs: Session)
+    participant R as Runtime (alyvix session --stdio)
+    S->>R: initialize (protocol version, host name)
+    R-->>S: runtime version, platform, capabilities
+    S->>R: load (path of the test case file in the folder of the run)
+    R-->>S: the documents of the test case
+    S->>R: run (RunOptions: arguments, secrets, files, report folder)
+    R-->>S: run_id
+    loop while the run goes on
+        R-)S: events: span.started, span.finished, value.changed, log
+    end
+    R-)S: run.finished (RunFinished: exit, state, report_path)
+    S->>R: shutdown
+    R-->>S: null, then the process ends
+```
+
+_One run, as `Session::call` and `Session::next_event` see it. The secrets of the run travel only
+in the `run` command, never on the command line or in the environment._
+
+- **The process of a run is not trusted**: it executes the code of a user and drives a browser on
+  pages nobody controls. `framing.rs` checks the limits of the protocol before it takes memory (a
+  header line of 256 bytes, a body of 64 MiB), and `messages.rs` reads what the runtime sends into
+  types: a value that is not of the protocol is an error, not a guess.
+- **A session has no time limit of its own.** The code that owns the run bounds the whole run and
+  kills the process when the time is over.
+
+The tests with the real runtime are not run by a plain `cargo test`. They need the folder of the
+Python executable of an environment where the runtime and its browser are installed:
+
+```sh
+ALYVIX_TEST_RUNTIME_HOME=/opt/alyvix-runtime/bin cargo test -- --ignored alpha::session alpha::runs
+```
+
+## A run on the machine of the server
+
+`src/alpha/runs/` holds what executes a run. **The server starts no run on its own machine yet**:
+such a run must first have the identity of its tenant. Until then `local.rs: execute` is used by
+its tests only, so no test case of a tenant can run with the account of the server, and every run
+of the scheduler goes to a runner. A runner uses the same folder, process and report code (see
+[Runners](#runners)).
+
+```mermaid
+flowchart TB
+    request["Request: archive, arguments, secrets, files, time limit"]
+    subgraph local ["local.rs: execute"]
+        folder["new folder run-&lt;id&gt;: testcase.alyvix, files, report, tmp, home"]
+        converse["converse: Session over the pipes"]
+        take["open_report: one plain file, size limit"]
+        remove["remove_folder"]
+    end
+    subgraph process ["process.rs: Process"]
+        spawn["spawn: suspended, job object, clean environment"]
+        stop["end: wait, then kill the job"]
+    end
+    runtime["python -I -m alyvix session --stdio, and its browser"]
+    spool["spool: &lt;run_id&gt;.alyvix-report"]
+
+    request -->|"bytes of the test case file and of the files of the run"| folder
+    folder -->|"Spec: program, folder, environment, Limits"| spawn
+    spawn -->|"starts inside the job"| runtime
+    spawn -->|"Pipes: stdin, stdout"| converse
+    converse -->|"initialize, load, run, shutdown"| runtime
+    runtime -->|"report file in the report folder"| take
+    converse -->|"RunFinished, or a Failure"| stop
+    stop -->|"every process of the run is dead"| take
+    take -->|"copy"| spool
+    take -->|"always, also after a failure"| remove
+```
+
+_One local run in `local::execute`. The result is `Executed` (runtime version, platform,
+`RunFinished`, path of the report in the spool) or a `Failure` with a stable code._
+
+- **The job object** (`process.rs`, Windows) holds the runtime and everything it starts: the
+  browser, its helpers. It has a limit of processes and of memory, and it kills all of them when
+  its handle is closed, so a server that dies leaves no run behind. The process starts suspended
+  and is put in the job before it executes anything.
+- **Only three handles are inherited**: the pipes of standard input, output and error. Standard
+  error is the technical log of the runtime; the server keeps its last 64 KiB for its own log.
+- **The environment is written from nothing**: the system folder, a `PATH` with the system folders
+  only, and `TEMP`, `USERPROFILE`, `APPDATA` and `LOCALAPPDATA` inside the folder of the run, plus
+  the folder of the browsers and, on a runner, the folder of the Python packages
+  (`ALYVIX_PACKAGES_DIR`). No variable of the server reaches the run. Python starts in isolated
+  mode (`-I`), so the folder of the run is not a place where it looks for modules.
+- **The time limit covers the whole run**, from the start of the process. After it, or after any
+  error of the session, the job is killed at once (`run_time_limit`, `runtime_lost`). After a
+  normal end the runtime has ten seconds to leave.
+- **The report is untrusted input.** It is taken only when every process of the run is dead: the
+  report folder must be a plain folder with one plain file under the size limit; a link is never
+  followed. The file is copied to the spool for the code that stores runs.
+- **The folder of the run is always removed**, with the profile and the temporary files of the
+  browser.
+
+| `Failure` | Code | When |
+| --- | --- | --- |
+| `Start` | `run_start_failed` | The folder or the process could not be made |
+| `TimeLimit` | `run_time_limit` | The run did not end in time and was killed |
+| `Refused` | the code of the runtime, for example `archive_invalid` | The runtime answered a command with an error |
+| `Session` | `runtime_lost` | The runtime ended or sent something that is not of the protocol |
+| `RunnerLost` | `runner_lost` | The connection with the runner ended during the run |
+| `Refused` | `packages_unavailable` | The runner could not install the Python packages of the run: its package index cannot be reached, does not have them as built packages, or the installer could not start |
+| `Refused` | `packages_hash_mismatch` | A package file from the package index of the runner does not have the SHA-256 of the allow list |
+| `Refused` | `packages_time_limit` | The installation of the packages did not end within the time of the run, or in 30 minutes |
+| `Refused` | `files_too_large` | The files of the file parameters of the run are more than 100 or take more than 64 MiB: two parameters named the same file (see [Files of a tenant](#files-of-a-tenant)) |
+| `Report` | `report_invalid` | The report is not one plain file of a sane size |
+
+### Where a run goes
+
+`pool.rs` decides the place of a run: the local slots of the host, or one connected runner. A
+runner opens one connection for each run it can execute at the same time, so an idle connection
+is a free slot of that runner, and the pool gives the connection away with the slot. A runner
+with no connection is no place. Today the pool of the orchestrator has no local slots.
+
+```mermaid
+flowchart TB
+    need["Need: tenant, capabilities, location"]
+    tenant{"Places with slots that serve the tenant, at the location if one is asked"}
+    able{"Places with every capability"}
+    free{"Places with a free slot"}
+    none["NoPlace: no_runner_available"]
+    missing["NoPlace: capability_missing"]
+    wait["Ok(None): the run waits"]
+    slot["Slot: most free slots, then local, then runner name"]
+
+    need -->|"RunnerPool::take"| tenant
+    tenant -->|"none"| none
+    tenant -->|"some"| able
+    able -->|"none"| missing
+    able -->|"some"| free
+    free -->|"none"| wait
+    free -->|"some"| slot
+```
+
+_`RunnerPool::take`. A `Slot` gives its place back when it is dropped. The location of the slot is
+stored with the run. `endpoint.rs: execute_on` executes a run on the connection of a slot._
+
+- The local slots serve every tenant and have the location `local`. A runner serves its tenant, or
+  all tenants when it is of the shared pool.
+- A run that names a location never goes elsewhere: when the places of that location are busy it
+  waits.
+- The seats of the license are not counted here: the scheduler does it.
+
+## The scheduler
+
+`src/alpha/scheduler.rs` decides when a run starts. It lives in the orchestrator and works in
+passes: one at every tick, one as soon as a run ends, and one when "run now" is asked.
+
+`orchestrator::run` starts it whenever `alpha.enabled` is true, together with the job that stores
+the runs (see [From the scheduler to the database](#from-the-scheduler-to-the-database)). A tick
+is 5 seconds. A run is killed after `alpha.run_time_limit_minutes` (default 30). Without
+`alpha.runner.listen` no place exists, so a schedule that is due gets a failed run with the code
+`no_runner_available`. The schedules are written by the routes of
+[Schedules in the API](#schedules-in-the-api), and "run now" comes from the web server through
+`POST /web/v1/alpha/run-now` of the internal endpoint.
+
+```mermaid
+flowchart TB
+    due["repositories/schedules.rs: due (enabled, next_run_at reached)"]
+    going{"The schedule has a run that waits or goes on"}
+    period{"integrations/timeperiods.rs: evaluate_now"}
+    definition{"repositories/schedules.rs: definition (test case of the tenant, not deleted, with a revision)"}
+    skipped["Skipped: the schedule moves one interval on (advance)"]
+    queue["Queue: the runs that wait (Wanted)"]
+    now["Scheduler::run_now (trigger: manual)"]
+    admit{"Scheduler::admit: packages.rs: check, with the allow list of the tenant"}
+    seat{"Runs in progress < parallel_runs"}
+    take{"RunnerPool::take, tenant with fewest runs first"}
+    waits["The run stays in the queue"]
+    run["endpoint.rs: execute_on, on the connection of the slot"]
+    ended["Ended: sent to the code that stores runs"]
+
+    due -->|"each schedule"| going
+    going -->|"yes: logged"| skipped
+    going -->|"no"| period
+    period -->|"outside, or it cannot be read"| skipped
+    period -->|"inside, or the schedule has none"| definition
+    definition -->|"none: logged"| skipped
+    definition -->|"found: then advance"| admit
+    now -->|"definition found"| admit
+    admit -->|"allowed: arguments and secret names set"| queue
+    admit -->|"package_not_allowed: never started"| ended
+    queue -->|"every pass"| seat
+    seat -->|"no"| waits
+    seat -->|"yes"| take
+    take -->|"Ok(None): the places are busy"| waits
+    take -->|"NoPlace: never started"| ended
+    take -->|"Slot"| run
+    run -->|"Executed or Failure"| ended
+```
+
+_One pass of `Scheduler::pass`: the schedules that are due go into the queue, then the queue
+gives away the seats and the slots that are free._
+
+- **A schedule** runs its test case every `interval_minutes`. `revision_id` empty means the head
+  revision, as it is when the schedule is due. A schedule that never ran is due at once. Its next
+  time is counted from the pass that took it, so a server that was down does not run what it
+  missed.
+- **One run for each schedule.** A schedule that is due while its run before waits or goes on is
+  skipped, and the log says so. "Run now" is never skipped for that.
+- **The timeperiod** is evaluated with the function of Alyvix 4, on the local clock of the server.
+  Outside it nothing is queued. A schedule whose timeperiod was deleted runs always.
+- **The license** is read through one function, `parallel_runs`:
+  `min(slots, sessions_number - desktop sessions that hold a seat)`. The slots are the local ones
+  plus the ones of the connected runners; the desktop sessions that hold a seat are the first
+  `sessions_number` by id, also when idle. An invalid license gives zero. When the result is
+  lower than the slots the log says so, once for each change.
+- **The tenants take turns.** The next run to start is of the tenant with fewest runs in
+  progress, then the one that waited longest. A run that waited more than a minute is written in
+  the log.
+- **A run that no place can ever take** (`no_runner_available`, `capability_missing`) leaves the
+  queue at once and is sent on as failed. It is checked only when a seat is free, because asking
+  the pool takes a connection.
+- **The log says it once, not for every run** (`scheduler.rs: WithoutPlace`). Each of these runs
+  has its row, with the code and a message that names the location and what is missing. The log
+  gets one message when a test case, with the location that its runs ask for, begins to have no
+  place, one when the reason changes, and one when a run of it gets a place again. The message
+  is an error of the `log` table and a line on the standard error, which the journal of systemd
+  or the log of a container keeps; when `log_level` is `off` the line is written all the same.
+  As a Windows service the orchestrator has no standard error that anybody reads, so there the
+  message goes to the Event Log too (source `AlyvixOrchestrator`). When the database does not
+  answer, the row goes to the fallback log file, as every row. The scheduler keeps this state
+  in memory: after a restart of the server the first run without a place says it again.
+- **"Run now"** (`Scheduler::run_now`) needs a test case of the tenant that asks, and takes an
+  optional revision and location. At most 1000 runs wait at the same time. The route
+  `POST .../schedules/{schedule_id}/run-now` asks it with what its schedule runs.
+- **Before a run enters the queue** (`Scheduler::admit`) it gets its arguments, the names of its
+  secrets and the names of its files, and its packages are checked against the allow list of the
+  tenant: see [Parameters and secrets of a tenant](#parameters-and-secrets-of-a-tenant),
+  [Files of a tenant](#files-of-a-tenant) and [The package allow list](#the-package-allow-list). A
+  refused run (`package_not_allowed`, `requirements_invalid`) is sent on as failed at once.
+- The archive of the revision, the values of the secrets and the content of the files are read
+  only when the run has its slot.
+
+Four tests need the database (`cargo test -- --ignored alpha::scheduler` with
+`ALYVIX_TEST_DATABASE_URL`). They play the runner by hand on the connections of the pool: a due
+schedule, the timeperiod, a schedule whose run goes on, two seats for three runs of two tenants, a
+location that no place has, "run now" for the test case of another tenant, a desktop session
+that holds a seat, the arguments and the secrets that a run gets (and not the ones of another
+tenant), a run refused for a package that only the list of another tenant has, and the file that
+a run gets by the name in the schedule or by the name of the parameter (and not a file of another
+tenant).
+
+## Reading a report
+
+A run ends with a report file (`.report.alyvix`, a ZIP archive). It comes from a runner or, later,
+from an upload, so **it is untrusted input**. `src/alpha/ingest/report.rs: read` turns its bytes
+into typed rows, or refuses the whole file. It does not touch the database: the next section
+writes the rows. `read` unpacks, hashes and decodes pictures, so it is called on the blocking
+pool.
+
+The archive and the screenshot store are read with two crates of the Alyvix runtime,
+`alyvix-format` and `alyvix-imgstore` (see "Building" in `README.md`).
+
+```mermaid
+flowchart TB
+    bytes["Report file: bytes that are not trusted"]
+    archive["alyvix_format: Archive::read (ZIP rules, size limits, known entry names)"]
+    verify["Archive::verify (the hashes of the manifest are the ones of the test case inside)"]
+    lines["run.json, spans.jsonl, values.jsonl, log.jsonl: typed with serde, unknown fields refused"]
+    store["alyvix_imgstore: Store::open, every picture decoded once"]
+    check["check: span tree, times, screenshot numbers, attributes"]
+    definition["definition: the test case inside, written again as an archive of its own"]
+    report["Report: manifest, run, spans with metrics, values, definition, frames, artifacts"]
+    invalid["Invalid: a message about the file"]
+
+    bytes -->|"read"| archive
+    archive -->|"entries"| verify
+    verify -->|"entries"| lines
+    lines -->|"screenshots/run.axs"| store
+    store -->|"frames"| check
+    check -->|"testcase/ entries"| definition
+    definition -->|"all parts"| report
+    archive -->|"refused"| invalid
+    verify -->|"refused"| invalid
+    lines -->|"refused"| invalid
+    store -->|"refused"| invalid
+    check -->|"refused"| invalid
+```
+
+_`report.rs: read`, from the bytes of a file to a `Report`. Any step can refuse the file; nothing
+of a refused file is kept._
+
+- **Numbers never go negative and always fit their column**: a time or a count is read as an
+  unsigned number and must fit `bigint`; a span number starts from 1 and must fit `integer`.
+- **The span tree**: only the span of the run has no parent; every other span names a span that
+  comes before it; no number is used twice. A span that was executed has its four times.
+- **Attributes of a span**: a number becomes a metric (`Span::metrics`, for the table
+  `run_span_metrics`), a text, a truth value or a null stays an attribute. Objects and lists are
+  refused.
+- **`item_ref`** (`Reference::item_ref`) is one text for the reference of a span: the graph, then
+  `node/<id>` or `group/<id>`, then `detail/<name>`, for example `main/node/n2`. It is empty for
+  the span of the run.
+- **The log**: only the lines of the console of the browser are kept, as values of the kind
+  `console` whose name is the level of the line.
+- **Pictures**: every frame of `screenshots/run.axs` is decoded once, so a frame that cannot be
+  shown is never stored. The identity of a frame (`Frame::sha256`) is the hash of its payload; for
+  a delta frame the hash of its base comes first, because the same difference from another base is
+  another picture.
+- **Artifacts**: the first video, the network log and the diagnostic trace. The videos of the
+  pages that opened later are not stored: the table has one artifact of each kind for a run.
+- **Limits**: the ones of `alyvix_format::Limits` that the caller gives, and 200 000 lines for
+  each of the three line files.
+
+The tests read the report of the fixtures of the runtime repository
+(`alyvix/spec/fixtures/archives/portal_login_timeout.report.alyvix`) and change one entry at a
+time to break one rule at a time.
+
+## Storing a run
+
+`src/alpha/ingest/store.rs: store` writes a `Report` to the database: every row of the run in one
+transaction, or none. The job of the next section calls it for each run that the scheduler sends
+on.
+
+```mermaid
+sequenceDiagram
+    participant C as Caller (the code that takes the runs of the scheduler)
+    participant S as ingest/store.rs: store
+    participant D as PostgreSQL (schema alpha)
+    C->>S: Origin (tenant, trigger, schedule, server, runner, location), Assigned or none, Report, believed start
+    S-->>C: Refused, when the start cannot be true or the run is not the one that was started
+    S->>D: repositories/partitions.rs: ensure_month (the seven partitions of the month of the run)
+    S->>D: BEGIN
+    S->>D: testcases: the test case of the report, of the tenant of the run
+    S->>D: testcase_revisions: the revision that was given, or the newest with the same logic_sha256, or a new one (origin: run)
+    S->>D: runs: is the run id stored already
+    S->>D: runs: the row of the run
+    S->>D: blobs: each frame, ON CONFLICT (tenant_id, sha256) DO NOTHING, then its id
+    S->>D: run_spans, run_span_metrics, run_values, run_span_screenshots
+    S->>D: run_artifacts and run_artifact_chunks (pieces of 4 MiB)
+    S->>D: COMMIT
+    S-->>C: the id of the run
+```
+
+_`store`, from a report that was read to the committed rows. A refusal or an error after `BEGIN`
+rolls everything back._
+
+- **What the server knows wins over what the report says.** The tenant, the trigger, the schedule,
+  the runner and the location of the row come from `Origin`, never from the report. The report
+  gives the host name, the account of the run, the times and the results.
+- **A report cannot write into another tenant**: its test case must be a test case of the tenant
+  of the run.
+- **A run that this server started** (`Assigned`) must come back with the run id that the session
+  named, the test case that was asked, and exactly the revision that was given (the same
+  `content_sha256`). Anything else is refused.
+- **Another run** (an upload, later) points to the newest revision of the test case with the
+  same `logic_sha256`; when there is none, the test case inside the report is stored as a new
+  revision with the origin `run`.
+- **The start of the run is believed only inside a range that the caller gives.** The partitions
+  of a month are made for what the report says, so a start outside the range is refused before
+  any partition is made.
+- **A run is stored once.** The key of `runs` holds the start too, so the run is first looked
+  for by its id alone; the second time the answer is `Duplicate` and nothing changes.
+- **Pictures are stored once for each tenant** (`blobs`, unique on `tenant_id` and `sha256`). A
+  delta frame points to the row of its base.
+- **The rows travel as JSON.** `repositories/runs.rs: insert` gives PostgreSQL one bound
+  parameter for each statement, a JSON list, and `jsonb_populate_recordset` turns it into rows
+  with the types of the columns of the table, 2000 rows at a time. Only the pieces of an artifact
+  are bound as bytes.
+- **A run without a report** (`store_failed`: it could not start, its runner was lost, its report
+  was refused) gets a row with the exit `failed`, a stable code and a message for the user.
+
+Two tests need the database (`cargo test -- --ignored alpha::ingest::store` with
+`ALYVIX_TEST_DATABASE_URL`): the report of the fixtures stored, stored twice, stored as another
+run with the same pictures and revision, with a metric and an artifact of two pieces; and the
+refusals (another tenant, another run, another revision, a start outside the range), after which
+no row is left.
+
+## From the scheduler to the database
+
+`src/alpha/ingest/mod.rs: run` is a job of the orchestrator. It takes the runs that leave the
+scheduler (`Ended`) one at a time, so one report at a time is in memory, and gives each of them
+its row.
+
+```mermaid
+flowchart TB
+    ended["scheduler.rs: Ended (the run, its place, its start, its end)"]
+    period{"The run is of a schedule, and now is outside its timeperiod"}
+    nothing["Nothing is stored"]
+    kind{"End"}
+    file{"Executed: is there a report file in the spool"}
+    read["report.rs: read, on the blocking pool"]
+    store["store.rs: store (Assigned: test case, revision, run id of the session)"]
+    failed["store.rs: store_failed (stable code, message for the user)"]
+    delete["The report file is deleted from the spool"]
+    answers{"Does the database answer (ping)"}
+    wait["Wait 30 seconds and ask the database again"]
+    kept["Logged; the report file stays in the spool"]
+
+    ended -->|"schedule row, runner id by name"| period
+    period -->|"yes"| nothing
+    period -->|"no"| kind
+    kind -->|"NoPlace, Refused or Failure: its code"| failed
+    kind -->|"Executed"| file
+    file -->|"no: the code of the runtime, or report_invalid"| failed
+    file -->|"yes: the bytes"| read
+    read -->|"Report"| store
+    read -->|"Invalid: report_invalid"| failed
+    store -->|"Refused: report_invalid"| failed
+    store -->|"stored, or Duplicate"| delete
+    failed -->|"row written"| delete
+    nothing -->|"done"| delete
+    store -->|"database error"| answers
+    failed -->|"database error"| answers
+    answers -->|"yes, first error: the run is tried again"| period
+    answers -->|"yes, second error: the run is given up"| kept
+    answers -->|"no"| wait
+    wait -->|"it answers: the run is tried again"| period
+    wait -->|"the server stops"| kept
+```
+
+_`ingest/mod.rs: take`, from a run that left the scheduler to its row. A report file stays in the
+spool only when the database gives an error twice while it answers, or when the server stops
+during an outage of the database._
+
+- **The timeperiod is looked at a second time**, when the run ends: a scheduled run that ends
+  outside the timeperiod of its schedule is not stored, a failed one too. "Run now" has no
+  timeperiod. A schedule that was deleted while its run went on leaves a run without a schedule.
+- **`Origin`** comes from the scheduler: tenant, trigger, schedule, the location of the place (or
+  the one that was asked, for a run that never had a place) and the runner, looked for by its name
+  in the registry. `server_id` and the host name of a failed run are the ones of the server.
+- **A run of the scheduler is believed** when its report starts between the moment the run got
+  its place and now, with 10 minutes more on both sides for a runner whose clock is not the one of
+  the server.
+- **A report that is refused** (`Invalid` of the reader, `Refused` of `store`, or a file that
+  cannot be read) becomes a failed run with the code `report_invalid` and the reason as message.
+  The file is deleted.
+- **A run that ended without a report file** becomes a failed run with the code and the message
+  that the runtime gave, or `report_invalid`.
+- **An outage of the database loses no run.** After an error the job asks the database whether
+  it answers (`ping`). While it does not, the run waits and the database is asked again every 30
+  seconds; the runs that end in the meantime wait behind it, and the scheduler starts nothing
+  new, because it cannot read the schedules. When the database answers, the run is tried again.
+  The duration of a failed run is taken when the run reaches the job, not after the wait.
+- **A run is given up** when the database answers and gives an error for it twice: an error of
+  this kind would stop every run behind it. It is logged with the path of the report file, which
+  stays in the spool; so does the report of a run that waits when the server stops. Nothing takes
+  these files again: an editor can upload one (`POST /alpha/v1/{tenant_name}/runs`), and the run
+  is then stored with the trigger `upload`.
+- **When the server stops**, the run that is being stored is stored whole. The runs that were in
+  progress are not stored: their runners see the closed connection and kill them.
+
+Two tests need the database (`cargo test -- --ignored alpha::ingest::tests` with
+`ALYVIX_TEST_DATABASE_URL`): eight runs leave a scheduler that is played by hand, and the test
+looks at the seven rows, at the run that must have none, and at the empty spool; and a run of a
+tenant that does not exist is given up with its file kept. A plain test gives a run to a database
+address where nothing listens: the run waits until the stop of the server, and its file is kept.
+A database that answers again after an outage was not tried.
+
+## Publication of a stored run
+
+After a run got its row, the orchestrator sends it to the channels of the tenant of the run: the
+OpenTelemetry channels get a trace and a gauge for each measure, the NATS channels get version 2
+of the line protocol. The channels are the ones of Alyvix 4 (`/super-admin/otel`,
+`/super-admin/nats-influxdb`), with their credentials from the secrets store. The code is in
+`src/alpha/publication.rs` (what is sent), `src/services/publication.rs: schedule_run` (when) and
+`src/integrations/` (how: `nats.rs: publish_v2`, `otel.rs: meter_provider`, `flush_metrics`).
+
+```mermaid
+sequenceDiagram
+    participant I as ingest/mod.rs: take
+    participant P as MeasuresPublisher (services/publication.rs)
+    participant D as PostgreSQL
+    participant O as OpenTelemetry collector of a channel
+    participant N as NATS server of a channel
+    I->>D: store or store_failed, one transaction
+    D-->>I: the id of the run that got its row
+    I->>P: schedule_run(tenant, run id), a task of its own
+    Note over I: the job goes on with the next run at once
+    P->>D: the channels of the tenant, their credentials from the secrets store
+    P->>D: StoredRun::read: the run, its spans and metrics, the names of the test case and of the tenant
+    par each OpenTelemetry channel
+        P->>O: the spans of the trace, sent by the batch processor of the channel to /v1/traces
+        P->>O: the points of alyvix.measure.duration to /v1/metrics, at most 12 seconds
+    and each NATS channel
+        P->>N: line protocol version 2 on the subject of the channel with .v2, at most 20 seconds
+    end
+    Note over P: a channel that fails is logged once for the run, the whole publication ends within 60 seconds
+```
+
+_From a stored run to the channels of its tenant. The job that stores the runs only starts the
+task; the reading of the database and every channel have their own time limit._
+
+- **Which runs.** Every run that the orchestrator stores: scheduled runs and "run now", with or
+  without a report. A run that could not start (no place, a package that is not allowed, a lost
+  runner) has a row and no span: its trace is one span, marked as an error, with its
+  `error_code`; it has no gauge point and no line, because it has no measure. A run that ended
+  outside the timeperiod of its schedule has no row and is not published, and a report that was
+  stored already is not published again. An uploaded run is not published (see
+  [Uploading a report](#uploading-a-report)).
+- **A task of its own for each run**, as the measures of Alyvix 4: the job that stores the runs
+  never waits for a channel, so a collector that does not answer delays no run. The task ends
+  within 60 seconds, so the tasks under way are at most the runs stored in the last minute. When
+  the server stops, it waits for them at most 15 seconds after the last run is stored.
+- **What a measure is.** A span with an item (`item_ref`): an event graph, a function call, a
+  group, a node or a detail. The span of the run is not a measure, as in the measures of the API.
+- **The name of the test case** is the one it has when the run is published, a few moments after
+  the run.
+
+### OpenTelemetry: the trace
+
+One trace for each run. The root span is the run, named after the test case, from its start to
+its end. Under it there is a span for each span of the run that was executed, with its real start
+(the start of the run and `start_offset_us`), its end (the start and `wall_us`) and its real
+parent. A span that was not executed has no times and is not in the trace. The root span has the
+status error when the exit of the run is `failed`; a span has it when its status is `failed` or
+`timed_out`, with `error_message` as the description of the status. `warning` and `critical` are
+the attribute `status`.
+
+| Attribute | Span | Value |
+| --- | --- | --- |
+| `testcase` | root | The name of the test case |
+| `testcase_id` | root | The id of the test case, the same after a rename |
+| `tenant` | root | The name of the tenant |
+| `location` | root | The location of the run, when it has one |
+| `run_id` | root | The id of the run |
+| `run_path` | root | The run in the API, `/alpha/v1/{tenant_name}/runs/{run_id}`, without the address of the server: no setting holds it |
+| `server_id`, `host` | root | The server that stored the run, and the machine that ran it |
+| `trigger`, `exit`, `state` | root | `schedule` or `manual`; `ok`, `warning`, `critical` or `failed`; the Nagios state |
+| `error_code` | root, measure | When there is one |
+| `kind`, `item_ref`, `status` | measure | The kind of span, its item and its status |
+| `iteration` | measure | The keys of the loops around it, the outermost first, joined with `/`; only inside a loop |
+| `duration_us`, `wall_us`, `timing_source` | measure | The measure and the time on the wall |
+| `warning_ms`, `critical_ms`, `timeout_ms` | measure | The limits that the measure has |
+| `metric.<name>` | measure | Each metric of the span, for example `metric.ttfb` |
+
+The resource of each signal is the one of the traces of Alyvix 4: `service.name`,
+`service.version`, `host.name`, `deployment.environment` and `tenant_secret` of the channel.
+
+### OpenTelemetry: the gauge
+
+Traces and gauges go to the same collector. The endpoint of a channel is the address of the
+collector: the traces go to `<endpoint>/v1/traces`, as for Alyvix 4, and the gauges to
+`<endpoint>/v1/metrics`, OTLP over HTTP with protobuf.
+
+| Metric | Unit | Value | Attributes |
+| --- | --- | --- | --- |
+| `alyvix.measure.duration` (gauge) | `ms` | `duration_us` / 1000 | `measure` (the name of the span), `item_ref`, `iteration` (only inside a loop), `testcase`, `testcase_id`, `tenant`, `location` (when the run has one), `status` |
+
+There is one point for each measure that was executed; a measure that was not executed has no
+duration and no point. The points of a run are sent at once, with delta temporality, so a value
+is sent once. The time of a point is the moment it is sent, not the time of the measure: a
+dashboard that needs the time of the measure reads the trace or the line protocol.
+
+### NATS: line protocol version 2
+
+One line for each measure of the run, on the subject of the channel followed by `.v2` (for a
+channel with the subject `alyvix`, the subject `alyvix.v2`), whatever `nats_influxdb_version` the
+channel has. A consumer of version 1 subscribes to the subject of the channel and never gets
+these lines; the measurement `alyvix_measure` keeps them apart too, because a line of version 1 is
+named after its test case.
+
+| Part | Key | Value |
+| --- | --- | --- |
+| Measurement | | `alyvix_measure` |
+| Tag | `host` | The machine that ran the run |
+| Tag | `item_ref` | The item of the measure, the same in every run |
+| Tag | `iteration` | The loop keys joined with `/`; left out outside a loop |
+| Tag | `kind` | `graph`, `function_call`, `group`, `node` or `detail` |
+| Tag | `location` | The location of the run; left out when it has none |
+| Tag | `measure` | The name of the measure in this run |
+| Tag | `server_id` | The server that stored the run |
+| Tag | `status` | `ok`, `warning`, `critical`, `failed`, `timed_out` or `not_executed` |
+| Tag | `testcase`, `testcase_id` | The name and the id of the test case |
+| Field | `duration_us`, `wall_us` | Integers; left out for a measure that was not executed |
+| Field | `warning_ms`, `critical_ms`, `timeout_ms` | Floats, the limits that the measure has |
+| Field | `metric.<name>` | Floats, the metrics of the span |
+| Field | `run_id` | A string, the id of the run. Every line has it, so a line of a measure that was not executed still has a field |
+| Timestamp | | The start of the measure in nanoseconds; for a measure that was not executed, the start of the run |
+
+The tags are written in the order of their keys. A tag without a value is left out, because the
+line protocol has no empty tag. In tag values and field keys, commas, equal signs, spaces and
+backslashes are escaped with a backslash, and a line break becomes an escaped space. The only
+field that is a string is `run_id`, an id with no character to escape. A measure with the status
+`not_executed` has its line with the status tag and without a duration, so its series shows the
+run instead of a gap. An example, a node that timed out:
+
+```text
+alyvix_measure,host=monitor01,item_ref=main/node/n2,kind=node,location=rome,measure=open_login,server_id=server-1,status=timed_out,testcase=portal_login,testcase_id=019ae5c9-0000-7000-8000-000000000001 duration_us=10000000i,wall_us=10001000i,warning_ms=2000,critical_ms=4000,timeout_ms=10000,metric.ttfb=12.5,run_id="019ae5c9-11d0-7a44-8c3e-5b6c7d8e9f10" 1796286000312000000
+```
+
+### What is never sent
+
+The arguments of the run (a secret is `***` there, other values are clear), the values of the run
+(variables, outputs, texts read, console lines), the attributes of a span that are text (an
+address, the text of a locator), the screenshots and the artifacts. What is sent is made of the
+names, the numbers and the words of the server listed above; `error_message`, which the runtime
+writes with the secrets masked, is the description of an error status.
+
+### When a channel fails
+
+- **OpenTelemetry, traces**: the batch processor of the channel sends them on its own thread. A
+  request that fails is logged once for each batch (`Unable to send ... spans on OTEL channel`),
+  and its spans are lost.
+- **OpenTelemetry, gauges**: the request has a timeout of 10 seconds, and the wait for it 12. A
+  failure is logged once for the run (`Unable to send the run ... on OTEL channel`).
+- **NATS**: the connection and the flush have 10 seconds each, the whole sending 20. A failure is
+  logged once for the run, and the connection is closed: the next run opens a new one.
+- **Every case**: the other channels and the next runs go on, and nothing is sent again. The run
+  stays in the database whatever happens to its publication.
+
+### A renamed test case
+
+The name of the test case is the tag `testcase` and the attribute `testcase`, so after a rename
+the new points form a new series, as with any tag that changes. `testcase_id` is sent as well: a
+dashboard that groups by `testcase_id` follows the test case through a rename. In the same way
+`item_ref` follows a measure whose name changed.
+
+### Tests
+
+Plain tests (`cargo test alpha::publication`) build a run by hand and check the exact lines of
+version 2 (tags, fields, escaping, a measure that was not executed, the timestamps, a run without
+a location), the trace with an in-memory exporter (parents, times, error status, attributes,
+nothing of the arguments or of the text attributes), the trace of a run without a report, the
+points of the gauge, and the path of the run for a tenant name with a space and a slash.
+`cargo test integrations::nats` checks the subject of version 2, and that version 1 gives the
+lines of before.
+
+One test needs the database (`cargo test -- --ignored alpha::ingest::tests::a_stored_run` with
+`ALYVIX_TEST_DATABASE_URL`): the tenant has two OpenTelemetry channels, one towards a small
+collector on a port of the loopback address, the other towards a port that takes the connection
+and never answers. The run of the report of the fixtures and a run without a place are stored
+without waiting for the collectors, and the collector that answers gets the trace of both runs and
+the gauge of the first. No NATS server was tried: the lines and the subject are tested as plain
+functions, and the sending over NATS is the code of version 1.
+
+## Retention
+
+The runs of the new test cases, their pictures and the editing leases are deleted by
+`src/alpha/retention.rs: pass`, a step of the cleaner of Alyvix 4 (`src/services/cleaner.rs`,
+see `docs/data.md`), only with the switch on. It is a step of the cleaner and not a job of its
+own, so it runs when the cleaner runs (when the orchestrator starts, every 20 minutes, and right
+after a change of a retention period), with the same two settings of the settings row, and the
+lock of the cleaner keeps two passes apart. It runs before the measures of Alyvix 4 are cleaned;
+it logs each of its failures and gives none back, so neither part stops the other.
+
+| Step | What is deleted | When |
+| --- | --- | --- |
+| Months | The seven partitions of a month, with every row in them (`partitions::drop_month`) | The month ended at least `DROP_MARGIN` (1 hour) before the oldest start that an upload may name: now minus the longer of the two periods |
+| Runs | A run, and through the foreign keys its spans, metrics, values, screenshot links, artifacts and their chunks | A successful run that started more than `successful_retention_period` hours ago; a failed run that started more than `failed_retention_period` hours ago |
+| Pictures | A row of `blobs` | No screenshot of a run shows it, it is not the base of another picture, and it was stored more than `BLOB_MARGIN` (1 hour) ago |
+| Leases | A row of `edit_leases` | The lease has ended: nothing reads it any more |
+
+- **Successful and failed.** The cleaner of Alyvix 4 tells them apart by `test_case_exit`
+  (`true` or not). Here a run is successful when its exit is `ok`, `warning` or `critical`, and
+  failed when it is `failed`: the same line that the publication draws, where only a `failed` run
+  has the error status. A run that never started, lost its runner or had its report refused is
+  stored with the exit `failed`, so it is a failed run.
+- **The start counts, not the end.** A run expires by `started_at`, the column of the partitions
+  and of the check of an upload, so a month, a run and an upload are measured on the same clock.
+  A run is at most `alpha.run_time_limit_minutes` long.
+- **Every tenant, the global settings.** As in Alyvix 4, the two periods are the ones of the
+  settings row and hold for every tenant.
+- **No run in progress.** The rows of a run are written when the run has ended, in one
+  transaction, so nothing that the retention reads is a run in progress.
+- **Batches.** Runs are deleted 500 by statement and pictures 1000 by statement, each batch in a
+  transaction of its own that waits at most 5 seconds for a lock and runs at most 2 minutes. A
+  large backlog is so many small transactions, and the batches go on until one is not full.
+- **No `VACUUM FULL`.** A dropped month gives its space back at once; the space of deleted rows is
+  used again after the autovacuum of PostgreSQL. (After a change of a retention period the cleaner
+  of Alyvix 4 still ends with `VACUUM (FULL, ANALYZE)` of the whole database, and that includes
+  the tables of `alpha`.)
+- **A retention of zero or less.** The cleaner of Alyvix 4 deletes every row up to now with zero,
+  and also rows of the future with a negative value. Here a negative value counts as zero, as for
+  the check of an upload: every run that started before now is deleted, and every month but the
+  one of now is dropped (and the month before it, in the first hour of a month). A retention so
+  long that it reaches before 1970 deletes nothing and drops nothing.
+
+**Months and uploads.** The month to keep (`first_kept_month`) is computed from the range of the
+starts that an upload may name (`ingest::within_retention`, the function of `upload_believed`):
+every month before it ended at least an hour before the oldest start that an upload may name. So
+every run in it is expired, an upload can no longer name it, and an upload that was let in a
+moment before is still stored into a month that stays. The month of now is never dropped. Two
+cases are left, and both lose only runs that are expired anyway: when a retention period is made
+shorter while a report is being stored, its month may go, and the store fails or its run goes
+with the month; and a run of the scheduler that waited for the database longer than the retention
+makes its month again (`ensure_month`), and the next pass deletes it. A drop locks the seven
+tables in the order in which a run is written, so a run being stored waits instead of meeting
+the drop in a deadlock.
+
+**Pictures and the ingest.** The ingest writes the new pictures of a run and the links to them in
+one transaction, so the sweep never sees a new picture without its links. A picture that the
+tenant had already is the case left: the sweep could delete it between the moment the ingest finds
+it and the moment it links it. So the ingest takes a shared lock on it (`FOR KEY SHARE`), the
+sweep passes over the pictures that are locked (`FOR UPDATE SKIP LOCKED`), and when the sweep
+deleted the picture just before the lock, the ingest stores it again. `BLOB_MARGIN` keeps every
+picture of the last hour, for a writer that would store a picture and its link in two
+transactions. The foreign keys to `blobs` refuse to delete a picture that is still linked, so a
+batch that would break a link fails whole and the next pass tries again. A delta frame is newer
+than its base, so the sweep goes from the newest picture to the oldest, and it makes another
+round after a round that deleted something: the base of a deleted frame is found in the same
+round or in the next one.
+
+**What is never deleted.** The month of now; a run inside its retention; a picture that a kept
+run shows, or the base of one, also through a chain of delta frames; a picture of the last hour
+or one that the ingest holds; test cases, revisions and schedules. The personal access tokens
+stay: the list of the tokens shows the expired and the revoked ones too. The runners stay with
+their enrolment token: the row is the runner, the list of the runners shows the revoked ones, and
+a used or expired token is already refused by `enrol`. The files, the parameters and the allow
+list of a tenant are not touched.
+
+```mermaid
+sequenceDiagram
+    participant C as services/cleaner.rs: Cleaner::clean
+    participant P as alpha/retention.rs: pass
+    participant M as repositories/partitions.rs
+    participant D as PostgreSQL
+    C->>P: pass(db, now), with the switch on and the lock of the cleaner
+    P->>D: the settings row
+    D-->>P: successful_retention_period and failed_retention_period, or no answer: the pass ends
+    P->>M: months, then drop_month for each month before first_kept_month
+    M->>D: LOCK TABLE of the seven tables, DETACH and DROP of each partition
+    loop until a batch is not full
+        P->>D: EXPIRED_RUNS: up to 500 expired runs, the foreign keys take their rows
+    end
+    loop until a round deletes nothing
+        P->>D: UNUSED_BLOBS: up to 1000 pictures, newest first, locked ones skipped
+    end
+    P->>D: delete the edit_leases that ended
+    P-->>C: nothing: a step that fails is logged once and the next step goes on
+    C->>D: the log rows and the measures of Alyvix 4, as before
+```
+
+_One pass of the retention. Each step stands alone: when one fails it is logged, and the pass
+asks the database whether it answers; when it does not, the pass ends and the next pass of the
+cleaner tries again. When something was deleted, one line of the log says how much._
+
+### Tests
+
+Plain tests (`cargo test alpha::retention`) check the month to keep against the range of an
+upload (the end of a month exactly at the oldest start of an upload, one hour less, the month of
+now, the first hour of a month, a negative and a very long retention) and the instant before which
+a run is expired. `cargo test alpha::repositories::partitions` reads the month from the name of a
+partition.
+
+Four tests need the database (`cargo test -- --ignored alpha::retention` with
+`ALYVIX_TEST_DATABASE_URL`):
+
+- Successful runs (one of them `critical`) and failed runs on each side of their retention, in two
+  tenants and two months: only the expired ones go, with their rows in the six other tables and
+  the pictures that only they showed; the month that is partly expired stays. A retention longer
+  than every run changes nothing, and a second pass changes nothing more.
+- Four months: the two that are wholly expired are dropped, the one whose end is the oldest start
+  of an upload stays for the hour of the margin and goes after it, and with a retention of zero
+  every run goes and only the month of now stays.
+- Pictures: one that nothing shows goes, of another tenant too; a chain of a key frame and two
+  delta frames that a run shows stays whole, and the same chain that nothing shows goes whole; a
+  picture of the last half hour stays; a picture locked as the ingest locks it stays until the
+  lock ends. A second pass changes nothing.
+- An ended lease goes and a living one stays.
+
+Not tried: the ingest that stores a picture again because the sweep deleted it between its two
+statements, and a drop of a month at the same moment as a run being stored; both depend on the
+timing of two connections.
+
+## Runners
+
+A runner is this executable in a third role, `alyvix-server --runner`: a place outside the server
+that executes runs and nothing else. It holds the runtime, the certificate of the internal
+authority of the server, and its own key and client certificate. It holds no database address, no
+secrets store and no token of the API. A runner always dials out: it has no listening port.
+
+```mermaid
+sequenceDiagram
+    participant A as Administrator
+    participant O as Orchestrator (endpoint.rs: Endpoint)
+    participant R as Runner (runner.rs)
+    participant C as Runtime (alyvix session --stdio)
+    A->>O: POST /alpha/v1/super-admin/runners, through the web server (repositories/runners.rs: create)
+    O-->>A: one-time enrolment token, shown once
+    A->>R: token file, ca.crt, runner.json
+    R->>O: TLS 1.3 without a certificate: enrol (token, certificate request)
+    O-->>R: enrolled (client certificate, 30 days)
+    loop one connection for each slot
+        R->>O: TLS 1.3 with the client certificate: hello (versions, capabilities)
+        O-->>R: welcome (name, slots, heartbeat)
+        loop while idle
+            O->>R: ping
+            R-->>O: pong (with a certificate request when the certificate is near its end)
+        end
+        O->>R: start (time limit, Python packages with their hashes, file names and sizes), then the test case file and the files
+        R->>R: installs the packages when the run has some
+        R->>C: new folder with the files, starts the runtime in it
+        R-->>O: started
+        O->>C: the session of the run, relayed by the runner (initialize, load, run, shutdown)
+        C-->>O: answers and events, relayed by the runner
+        R-->>O: runner.ended (timed out or not, size of the report)
+        O->>R: send_report
+        R-->>O: the report file, then the connection is closed
+    end
+```
+
+_From the token to the report of a run. The messages around the session are in `runs/wire.rs`;
+the session itself is the one of the section above, so `run.rs: converse` serves a local run and a
+run on a runner._
+
+The messages have a version (`wire.rs: PROTOCOL_VERSION`), which `enrol` and `hello` say. The
+orchestrator refuses a runner of another version (`protocol_version`), so a runner and its server
+are upgraded together. Version 2 added the files of a run after the test case file: a runner of
+version 1 would have read them as bytes of the session.
+
+### The registry in the API
+
+Administrators only (`src/alpha/api/runners.rs`). An unknown runner is 404; the errors have the
+body of [Errors of `/alpha/v1`](#errors-of-alphav1) (`name_taken`, `runner_revoked`,
+`tenant_unknown`).
+
+| Route | Does |
+| --- | --- |
+| `GET /alpha/v1/super-admin/runners` | Every runner, revoked ones too, by name: id, name, `tenant_id` (`null`: the shared pool), location, slots, `enrolled`, `certificate_expires_at`, the versions and capabilities it said at its last connection, `last_seen_at`, `revoked_at`, and `open_connections` now (`null` when the orchestrator could not be asked). Never a token or a hash. |
+| `POST /alpha/v1/super-admin/runners` | Creates a runner: `name`, `tenant_id`, `location` (default `default`), `slots`. The answer (201) holds the one-time enrolment token, shown once. |
+| `PUT /alpha/v1/super-admin/runners/{runner_id}` | Sets `tenant_id`, `location` and `slots`, all three, then closes the open connections of the runner. 409 for a revoked runner. |
+| `POST /alpha/v1/super-admin/runners/{runner_id}/enrolment-token` | A new one-time token, for a runner that lost its state folder. The token before it stops working; the certificate in use keeps working until the runner enrols with the new token. 409 for a revoked runner. |
+| `DELETE /alpha/v1/super-admin/runners/{runner_id}` | Revokes the runner, then closes its open connections. Sent again, it closes them again. |
+
+What a body must hold is checked when it is read (`src/alpha/schemas.rs`), and a body that breaks
+a rule gets 422 (`invalid_request`) with the `details` that say where:
+
+- **`name`** and **`location`**: 1 to 64 letters, digits, `.`, `_` or `-`. They are written in
+  logs, in the start-up report and in the tags of the telemetry. A name is unique (409 when it is
+  taken). The location `local` belongs to the slots of the server and is refused.
+- **`slots`**: 1 to 64.
+- **`tenant_id`** is always required, so that no runner is put in the shared pool by mistake:
+  `null` is the shared pool, a number must be the id of a tenant.
+- Unknown fields are refused.
+
+**Closing the connections.** The registry is changed first. Then the web server asks the
+orchestrator, through the internal endpoint, to close the connections of the runner
+(`POST /web/v1/alpha/runners/{id}/disconnect`, `Endpoint::disconnect`). A revoked runner is then
+refused at its next connection; a changed runner connects again, and the pool takes the new
+tenant, location and slots. **A run in progress on the runner ends too**, as `runner_lost`.
+
+```mermaid
+sequenceDiagram
+    participant A as Administrator
+    participant W as Web server (api/runners.rs: revoke_runner)
+    participant D as Database (alpha.runners)
+    participant O as Orchestrator (orchestrator/endpoint.rs: disconnect_runner)
+    participant E as Runner endpoint (runs/endpoint.rs: Endpoint)
+    participant R as Runner
+    A->>W: DELETE /alpha/v1/super-admin/runners/{runner_id}
+    W->>D: repositories/runners.rs: revoke (revoked_at = now)
+    W->>O: OrchestratorClient::disconnect_runner, loopback HTTPS
+    O->>E: Endpoint::disconnect(runner_id)
+    E-xR: the token of the runner is cancelled: every connection closes, a run in progress ends as runner_lost
+    O-->>W: success
+    W-->>A: RunnerChanged (connections_closed: true)
+    R->>E: dials again with its certificate
+    E->>D: repositories/runners.rs: with_certificate finds no runner that is not revoked
+    E-xR: closed, nothing is read
+```
+
+_Revoking a runner, from the route to the closed connection. A change (`PUT`) takes the same way
+with `repositories/runners.rs: change`; the runner is then found again at its next connection and
+gets the new values in `welcome`._
+
+When the orchestrator cannot be reached, the change in the registry still holds: the answer is 200
+with `connections_closed: false` and a `warning` that says to send the request again or to restart
+the orchestrator. The details are in the log of the web server.
+
+The message is not the only guard. The endpoint reads the registry again when a connection
+becomes a slot, and at every heartbeat of an idle connection (`Endpoint::registered`): a revoked
+runner, or one whose tenant, location or slots changed, loses its idle connections within one
+heartbeat even when the message was lost. Only a run that was in progress at that moment goes on
+to its end, and its connection closes after it.
+
+### What the endpoint lets in
+
+The runner endpoint is the only listener of the new test cases that other machines reach. It is
+off while `alpha.runner.listen` is empty.
+
+```mermaid
+flowchart TB
+    caller["A caller dials alpha.runner.listen"]
+    handshake{"TLS 1.3 handshake"}
+    certificate{"Client certificate?"}
+    registry{"Fingerprint in alpha.runners, not revoked"}
+    enrol["One message is read: enrol with a one-time token"]
+    hello{"hello: same protocol version, a free slot of the runner"}
+    closed["Closed, nothing is read"]
+    refused["refused (code and message), closed"]
+    signed["enrolled: the certificate, closed"]
+    idle["A free slot of the RunnerPool, with a heartbeat"]
+
+    caller --> handshake
+    handshake -->|"a certificate of another authority, or an older TLS"| closed
+    handshake -->|"passed"| certificate
+    certificate -->|"none"| enrol
+    certificate -->|"of the internal authority"| registry
+    enrol -->|"token unknown, used, expired, or of a revoked runner"| refused
+    enrol -->|"token good: it is used up, then the request is signed"| signed
+    registry -->|"unknown or revoked"| closed
+    registry -->|"known"| hello
+    hello -->|"no"| refused
+    hello -->|"yes"| idle
+```
+
+_`Endpoint::serve` and `Endpoint::caller`. Everything before `idle` must happen in ten seconds, and
+at most 64 callers can be in that part at the same time._
+
+- **A runner is known by the fingerprint of its certificate**, which the registry keeps. The name
+  in the certificate (`alyvix-runner-<id>`) is for people. The tenant of a runner is a column of
+  the registry, not a part of the certificate.
+- **Only the public key of a certificate request is used**, after the check that the runner holds
+  the private half. The name, the life time and the allowed use of the certificate are decided by
+  the orchestrator (`pki.rs: InternalCa::sign_runner`). The certificate is a client certificate:
+  a runner cannot stand in for the orchestrator.
+- **The runner knows the orchestrator** by the certificate of the internal authority and the fixed
+  name `alyvix-orchestrator`, whatever address it dials.
+- **A token works once.** It is stored as a hash, lasts one hour, and is used up before the
+  certificate is made.
+- **Renewal.** When its certificate has less than ten days left, the runner asks a new one with
+  the answer to a heartbeat. The registry keeps the new fingerprint next to the old one, and the
+  old certificate works until the runner connects with the new one: an answer that got lost does
+  not lock the runner out.
+- **Revoking** a runner (`repositories/runners.rs: revoke`, then `Endpoint::disconnect`) closes its
+  connections at once, also during a run, and its certificate is refused from then on (see
+  [The registry in the API](#the-registry-in-the-api)).
+- **A runner cannot give itself work.** It may keep as many connections as its slots in the
+  registry. What it sends while it has no run ends the connection. During a run only the session
+  of that run is read: a result for another run id is refused (`report_invalid`), and a report
+  larger than the limit is not asked for.
+- **Two timers.** The runner kills a run at its time limit and says so (`run_time_limit`). The
+  orchestrator has a second timer, thirty seconds later, for a runner that does not answer
+  (`runner_lost`): no bytes travel while a run waits, so a runner whose machine is gone is noticed
+  only then.
+- **A runner that goes away during a run** gives a run that failed with `runner_lost`. The run is
+  not repeated.
+
+### On the machine of the runner
+
+`runner.rs` uses the same code as a local run for the folder, the process and the report
+(`local.rs: start`, `open_report`, `remove_folder`), and copies the bytes of the session both ways
+instead of speaking it. The files of a run come after the test case file; the runner checks
+their count and sizes against the limits of a run before it reads them (at most 100, each at most
+10 MiB, 64 MiB together), and ends the connection otherwise, as for a test case file that is too
+large (see [Files of a tenant](#files-of-a-tenant)). When it starts it removes the folders of runs
+that a runner which was stopped left behind. **Today the role runs on Windows only**, as the
+process of a run.
+
+Its settings are the file `runner.json` of the configuration folder, and variables
+`ALYVIX_RUNNER_<KEY>` over it (for example `ALYVIX_RUNNER_ORCHESTRATOR`):
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `orchestrator` | required | The runner endpoint of the server, `host:port` |
+| `authority_file` | required | The certificate of the internal authority of the server (`certs/internal/ca.crt` of the server), copied to the runner |
+| `token_file` | none | The file with the one-time enrolment token. It is read only while the runner has no certificate |
+| `state_dir` | required | Where the runner keeps its key and certificate (`identity.json`), and the Python packages of the test cases (`packages`). Only the account of the runner may read it |
+| `runtime_home` | required | Folder of the Python executable of the runtime |
+| `browsers` | required | Folder of the browsers of the runtime |
+| `work_dir` | required | Where the folder of each run is made. Nothing else is kept there |
+| `max_processes` | 200 | Processes of one run at the same time |
+| `max_memory_mb` | 2048 | Memory of all the processes of one run |
+| `max_report_mb` | 64 | A larger report is not sent |
+
+If the state folder is lost, the runner is enrolled again with a new token.
+
+### Python packages on a runner
+
+A run installs nothing: the runner installs the Python packages of a test case before the run,
+with the runtime, and checks every file against the SHA-256 of the allow list of the tenant.
+
+```mermaid
+sequenceDiagram
+    participant O as Orchestrator (scheduler.rs, runs/remote.rs)
+    participant R as Runner (runner.rs: Runner)
+    participant I as Installer (python -I -m alyvix packages install)
+    participant X as Package index of the runner
+    participant C as Runtime of the run (alyvix session --stdio)
+    O->>O: Scheduler::admit, the packages of the revision with the SHA-256 of the allow list
+    O->>R: start (time limit, packages with name, version, sha256), then the test case file
+    R->>R: packages_ready, one installation for each list, other runs with that list wait for it
+    R->>I: Process::spawn in a job, testcase.alyvix and hashes.json in a folder of the runner, ALYVIX_PACKAGES_DIR set to the folder of the list with its hashes in state_dir/packages
+    I->>X: pip install in hash-checking mode, without dependencies, built packages only
+    X-->>I: the package files, each one checked against its SHA-256
+    I-->>R: exit code, 0 installed, 1 not installed, 3 another hash, 4 time limit
+    alt the folder of the list is there
+        R->>C: new folder of the run, ALYVIX_PACKAGES_DIR in its environment
+        R-->>O: started, then the session of the run as in the diagram above
+    else the installation failed
+        R-->>O: failed with packages_unavailable, packages_hash_mismatch or packages_time_limit
+    end
+```
+
+_A run with packages on a runner. The installer is `install_in` of `runner.rs`; the folder of a
+list is `alyvix.packages.folder` of the runtime, the same for the installer and for the run._
+
+- **The packages travel with `start`** (`wire.rs: Package`): a name, a version and a SHA-256,
+  checked when they are read. A run without packages sends no field, and the runner starts no
+  installer.
+- **The installer is the runtime of the runner** (`runtime_home`), never a program that a
+  message names. The runner writes the test case file and `hashes.json` (`{"name==version":
+  "sha256"}`) into a new folder of `work_dir`, starts `python -I -m alyvix packages install
+  testcase.alyvix --hashes hashes.json` with its own account, in a job object with the limits of
+  a run, and removes the folder after it.
+- **The package index is the one of the runner.** The installer has the environment of the
+  runner, so `pip` takes the index, the proxy and the certificates that the account of the
+  runner is set up with (`pip.ini` or `pip.conf`, `PIP_INDEX_URL`, `PIP_EXTRA_INDEX_URL`). No
+  address of an index comes from the server.
+- **Checked by hash.** `pip` runs in its hash-checking mode (`--require-hashes`) with
+  `--no-deps` and built packages only: a file with another hash is not installed, and nothing
+  outside the list is. `--target` does not weaken the check: `pip` checks each file when it
+  gets it, whatever the target, and with `--target` it ignores the packages of the environment
+  of the runtime, so every listed package is fetched and checked.
+- **The folder** is `state_dir/packages/<hash of the list with its SHA-256 values>/<hash of the
+  list and of the interpreter>`. The runner makes the first name from the names, the versions
+  and the hashes that came with `start` (`runner.rs: one_run`), and gives that folder to the
+  installer and to the run as `ALYVIX_PACKAGES_DIR`: a run never uses files that were installed
+  for other hashes, and when the allow list gets another hash for a package the next run
+  installs again. The runtime makes the second name, and gives it only when the installer ended
+  well, so a run never finds half a list. The other per-user folders of a run stay inside the
+  folder of the run.
+- **One installation for each list at a time.** A run waits for it at most its time limit; the
+  installation goes on after that for the next run, for 30 minutes at most (the limit of the
+  runtime, and a second timer of the runner a minute later). The time of the installation is
+  part of the time of the run: the run gets what is left.
+- **A failure** ends the run before it starts, with a code of the table in
+  [A run on the machine of the server](#a-run-on-the-machine-of-the-server) and a message that
+  says which of the three it was. What `pip` said is in the log of the runner only.
+- **Limits.**
+  - A folder that is there is used as it is: its files are not checked again. Old folders are
+    not removed.
+  - The runs have the account of the runner, so the code of a run can change the folder of the
+    packages for the runs after it, also of other tenants on a runner of the shared pool. For
+    the same reason the code of a run can read the key of the runner: see "Limits and open
+    items" of `SECURITY.md` for what follows from it and what to do until each tenant has an
+    account of its own.
+  - With one SHA-256 for a package, a package with compiled code fits one kind of runner only
+    (see [The package allow list](#the-package-allow-list)).
+
+### Tests that need a database and the runtime
+
+```sh
+ALYVIX_TEST_DATABASE_URL=postgres://postgres:secret@127.0.0.1:5432/postgres \
+ALYVIX_TEST_RUNTIME_HOME=/opt/alyvix-runtime/bin \
+cargo test -- --ignored alpha::runner alpha::repositories::runners alpha::api::runners
+```
+
+The tests of `alpha::runner` start the endpoint on a free port of the loopback address and a real
+runner in the same process: enrolment, a run with a browser, a run with the file of a file
+parameter that the test case gives to a page, the time limit, a revoked runner, a
+changed runner that connects again with its new values, a runner that is killed during a run, the
+renewal of a certificate, callers that are not runners, and a run whose packages the runner
+installs first from a folder of built packages made by the test (`PIP_NO_INDEX`,
+`PIP_FIND_LINKS`: no network), then a file of another hash and a package that the folder does
+not have. The time limit of an installation, and two runs that wait for the same installation,
+are not tried. The tests of `alpha::api::runners`
+need the database only: they check the answers of the registry routes (unknown tenant, a name
+that is taken, a revoked runner) without the web server and the orchestrator.

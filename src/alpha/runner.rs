@@ -1,0 +1,1111 @@
+// SPDX-FileCopyrightText: 2026 Alan Pipitone
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! The role `runner` of this executable: a place outside the server that executes runs and
+//! nothing else. It dials the runner endpoint of the orchestrator and never listens.
+//!
+//! A runner holds the runtime, the certificate of the internal authority of the server, and its
+//! own key and client certificate. It holds no database address, no secrets store and no token
+//! of the API. For each run it makes a new folder with the test case file and the files of the
+//! file parameters, which come with the run and are checked against the limits of a run before
+//! they are read, starts the runtime there with a clean
+//! environment and copies the bytes of the session both ways; it has its own time limit for the
+//! run, kills every process of the run at the end and removes the folder. Before a run whose test
+//! case asks for Python packages, it has the runtime install them, checked by their hashes.
+
+use std::collections::{BTreeMap, HashMap};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
+
+use alyvix_format::Sha256Digest;
+use anyhow::{Context, Result, anyhow, bail};
+use figment::Figment;
+use figment::providers::{Env, Format, Json};
+use rustls::pki_types::ServerName;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use serde_json::json;
+use tokio::io::{AsyncBufRead, AsyncReadExt, AsyncWriteExt, BufReader, ReadHalf, WriteHalf};
+use tokio::net::TcpStream;
+use tokio::sync::watch;
+use tokio::task::JoinSet;
+use tokio_rustls::TlsConnector;
+use tokio_rustls::client::TlsStream;
+use tokio_util::sync::CancellationToken;
+
+use crate::alpha::entities::enums::Platform;
+use crate::alpha::repositories::files::{COUNT_MAX, FILE_MAX_BYTES, TOTAL_MAX_BYTES};
+use crate::alpha::runs::local::{self, PACKAGES_VARIABLE, Place, SHUTDOWN_GRACE};
+use crate::alpha::runs::process::{Limits, Pipes, Process, Spec};
+use crate::alpha::runs::run::{RUNNER_ENDED, RunFile, TESTCASE_FILE};
+use crate::alpha::runs::wire::{self, Certificate, Ended, FileHeader, FromOrchestrator, FromRunner, Package};
+use crate::alpha::session::framing;
+use crate::integrations::core_version;
+use crate::pki;
+use crate::platform::files::write_atomic;
+use crate::version::SERVER_VERSION;
+
+/// What a runner with the runtime can give to a run: the capabilities of a headless process.
+const CAPABILITIES: [&str; 3] = ["browser", "network", "filesystem"];
+/// The certificate is renewed when it has less than this left.
+const RENEW_BEFORE: Duration = Duration::from_secs(10 * 24 * 3600);
+/// How long connecting and each answer of the orchestrator may take.
+const ANSWER_WAIT: Duration = Duration::from_secs(20);
+/// The longest pause before the runner dials again.
+const LONGEST_PAUSE: Duration = Duration::from_secs(30);
+/// The system of this runner, as the registry of the orchestrator names it.
+const PLATFORM: Platform = if cfg!(windows) {
+    Platform::Windows
+} else if cfg!(target_os = "macos") {
+    Platform::Macos
+} else {
+    Platform::Linux
+};
+/// The largest test case file that a runner takes.
+const MAX_ARCHIVE_BYTES: u64 = framing::MAX_MESSAGE_BYTES;
+/// The second timer of an installation of Python packages: the runtime gives its installer 30
+/// minutes.
+const INSTALL_TIME_LIMIT: Duration = Duration::from_secs(31 * 60);
+
+fn default_processes() -> u32 {
+    200
+}
+fn default_memory_mb() -> u64 {
+    2048
+}
+fn default_report_mb() -> u64 {
+    64
+}
+
+/// The settings of a runner: the file `runner.json` of the configuration folder, and variables
+/// `ALYVIX_RUNNER_<KEY>` over it.
+#[derive(Debug, Clone, Deserialize)]
+pub struct RunnerSettings {
+    /// The runner endpoint of the orchestrator, `host:port`.
+    pub orchestrator: String,
+    /// The certificate of the internal authority of the server, which the administrator copies
+    /// to the runner.
+    pub authority_file: PathBuf,
+    /// The file with the one-time enrolment token. It is read only while the runner has no
+    /// certificate.
+    pub token_file: Option<PathBuf>,
+    /// Where the runner keeps its key and its certificate, and the Python packages of the test
+    /// cases in `packages`. Only its account may read it.
+    pub state_dir: PathBuf,
+    /// Folder of the Python executable of the runtime.
+    pub runtime_home: PathBuf,
+    /// Folder of the browsers of the runtime.
+    pub browsers: PathBuf,
+    /// Where the folder of each run is made. Nothing else is kept there.
+    pub work_dir: PathBuf,
+    #[serde(default = "default_processes")]
+    pub max_processes: u32,
+    #[serde(default = "default_memory_mb")]
+    pub max_memory_mb: u64,
+    #[serde(default = "default_report_mb")]
+    pub max_report_mb: u64,
+}
+
+impl RunnerSettings {
+    pub fn load(file: &Path) -> Result<Self> {
+        Figment::new()
+            .merge(Json::file(file))
+            .merge(Env::prefixed("ALYVIX_RUNNER_"))
+            .extract()
+            .with_context(|| format!("invalid runner settings ({} and the ALYVIX_RUNNER_ variables)", file.display()))
+    }
+
+    fn place(&self) -> Result<Place> {
+        // The runtime takes only an absolute folder.
+        let packages = std::path::absolute(self.state_dir.join("packages")).context("find the folder of the Python packages")?;
+        Ok(Place {
+            runtime_home: self.runtime_home.clone(),
+            browsers: self.browsers.clone(),
+            packages: Some(packages),
+            work_root: self.work_dir.clone(),
+            limits: Limits { processes: self.max_processes, memory_bytes: self.max_memory_mb.saturating_mul(1024 * 1024) },
+            report_max_bytes: self.max_report_mb.saturating_mul(1024 * 1024),
+        })
+    }
+}
+
+/// How the Python packages of a run were made ready.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Packages {
+    Ready,
+    /// The installer failed: no package index, a package that the index does not have as a built
+    /// package, or an installer that could not start.
+    Unavailable,
+    /// A file does not have the SHA-256 of the allow list.
+    HashMismatch,
+    /// The installation did not end in time.
+    TimeLimit,
+}
+
+impl Packages {
+    /// What the exit code of `alyvix packages install` says.
+    fn of_exit(code: Option<u32>) -> Self {
+        match code {
+            Some(0) => Self::Ready,
+            Some(3) => Self::HashMismatch,
+            Some(4) => Self::TimeLimit,
+            _ => Self::Unavailable,
+        }
+    }
+
+    /// The answer to the orchestrator for a run that cannot start without its packages.
+    fn refusal(self) -> Option<FromRunner> {
+        let (code, message) = match self {
+            Self::Ready => return None,
+            Self::Unavailable => ("packages_unavailable", "The runner could not install the Python packages of the test case: its package index cannot be reached, or does not have them as built packages."),
+            Self::HashMismatch => ("packages_hash_mismatch", "A Python package of the test case was not installed: its file from the package index of the runner does not have the SHA-256 of the allow list of the tenant."),
+            Self::TimeLimit => ("packages_time_limit", "The Python packages of the test case were not installed on the runner within the time of the run."),
+        };
+        Some(FromRunner::Failed { code: code.to_owned(), message: message.to_owned() })
+    }
+}
+
+/// The installations of package lists in progress, by list, and how each one ended.
+type Installing = Arc<Mutex<HashMap<String, watch::Receiver<Option<Packages>>>>>;
+
+/// The key and the certificate of the runner, in one file of its state folder. It has no
+/// `Debug`: it holds the private key.
+#[derive(Clone, Serialize, Deserialize)]
+struct Identity {
+    certificate_pem: String,
+    key_pem: String,
+    /// The end of the life of the certificate, in seconds of Unix time.
+    not_after: i64,
+}
+
+impl Identity {
+    fn with(certificate: Certificate, key_pem: String) -> Self {
+        Self { certificate_pem: certificate.certificate_pem, key_pem, not_after: certificate.not_after }
+    }
+
+    fn renewal_is_due(&self) -> bool {
+        let now = time::OffsetDateTime::now_utc().unix_timestamp();
+        self.not_after.saturating_sub(now) < i64::try_from(RENEW_BEFORE.as_secs()).unwrap_or(i64::MAX)
+    }
+}
+
+type Reader = BufReader<ReadHalf<TlsStream<TcpStream>>>;
+type Writer = WriteHalf<TlsStream<TcpStream>>;
+
+struct Runner {
+    settings: RunnerSettings,
+    place: Place,
+    authority_pem: String,
+    runtime_version: Option<String>,
+    identity: Mutex<Identity>,
+    /// One connection at a time asks a new certificate.
+    renewing: tokio::sync::Mutex<()>,
+    /// How many connections the orchestrator wants, as its last `welcome` said.
+    slots: watch::Sender<u32>,
+    /// Runs with the same packages wait for one installation.
+    installing: Installing,
+}
+
+/// Runs the role until `shutdown`.
+pub async fn run(settings: RunnerSettings, shutdown: CancellationToken) -> Result<()> {
+    let runner = Arc::new(Runner::prepare(settings).await?);
+    let mut wanted = runner.slots.subscribe();
+    let mut connections = JoinSet::new();
+    let mut started = 0;
+    loop {
+        // One connection is always kept: its `welcome` says how many the runner may open.
+        while started < (*wanted.borrow_and_update()).max(1) {
+            connections.spawn(Arc::clone(&runner).keep_connected(started));
+            started += 1;
+        }
+        tokio::select! {
+            () = shutdown.cancelled() => return Ok(()),
+            changed = wanted.changed() => changed.context("the runner stopped")?,
+            // A connection above the number that is wanted now ended for good.
+            Some(_) = connections.join_next() => started -= 1,
+        }
+    }
+}
+
+impl Runner {
+    /// Reads what the runner needs, and enrols it when it has no certificate yet.
+    async fn prepare(settings: RunnerSettings) -> Result<Self> {
+        let authority_pem = tokio::fs::read_to_string(&settings.authority_file)
+            .await
+            .with_context(|| format!("read the certificate of the server authority, {}", settings.authority_file.display()))?;
+        let runtime_version = core_version::installed_version(&settings.runtime_home.to_string_lossy(), core_version::RUNTIME).await;
+        if runtime_version.is_none() {
+            tracing::error!("The Alyvix runtime is not installed in {}: this runner can execute nothing", settings.runtime_home.display());
+        }
+        tokio::fs::create_dir_all(&settings.work_dir).await.with_context(|| format!("create {}", settings.work_dir.display()))?;
+        remove_leftovers(&settings.work_dir).await;
+
+        let identity_file = settings.state_dir.join("identity.json");
+        let identity = match tokio::fs::read(&identity_file).await {
+            Ok(stored) => serde_json::from_slice(&stored).with_context(|| format!("{} is damaged: remove it and enrol the runner again", identity_file.display()))?,
+            Err(_) => {
+                let identity = enrol(&settings, &authority_pem).await?;
+                store(&identity_file, &identity).await?;
+                tracing::info!("The runner is enrolled");
+                identity
+            }
+        };
+        Ok(Self {
+            place: settings.place()?,
+            settings,
+            authority_pem,
+            runtime_version,
+            identity: Mutex::new(identity),
+            renewing: tokio::sync::Mutex::new(()),
+            slots: watch::Sender::new(0),
+            installing: Installing::default(),
+        })
+    }
+
+    fn identity(&self) -> Identity {
+        self.identity.lock().unwrap_or_else(PoisonError::into_inner).clone()
+    }
+
+    /// Keeps one connection open for ever: after a run or a failure it dials again. It ends when
+    /// the orchestrator wants fewer connections than `index` + 1.
+    async fn keep_connected(self: Arc<Self>, index: u32) {
+        let mut pause = Duration::from_secs(1);
+        loop {
+            match self.one_connection().await {
+                Ok(()) => pause = Duration::from_secs(1),
+                Err(error) => {
+                    tracing::warn!("A connection to the orchestrator ended: {error:#}");
+                    pause = (pause * 2).min(LONGEST_PAUSE);
+                }
+            }
+            if index >= (*self.slots.borrow()).max(1) {
+                return;
+            }
+            tokio::time::sleep(pause).await;
+        }
+    }
+
+    /// One connection: `hello`, the wait for a run, and the run.
+    async fn one_connection(&self) -> Result<()> {
+        let identity = self.identity();
+        let (mut reader, mut writer) = dial(&self.settings.orchestrator, &self.authority_pem, Some(&identity)).await?;
+        let hello = FromRunner::Hello {
+            protocol_version: wire::PROTOCOL_VERSION,
+            executable_version: SERVER_VERSION.to_owned(),
+            runtime_version: self.runtime_version.clone(),
+            platform: PLATFORM,
+            capabilities: CAPABILITIES.map(str::to_owned).to_vec(),
+        };
+        wire::send(&mut writer, &hello).await?;
+        let heartbeat = match answer(&mut reader).await? {
+            FromOrchestrator::Welcome { name, slots, heartbeat_seconds } => {
+                if self.slots.send_replace(slots) != slots {
+                    tracing::info!("Connected to the orchestrator as the runner \"{name}\" with {slots} slots");
+                }
+                Duration::from_secs(u64::from(heartbeat_seconds))
+            }
+            FromOrchestrator::Refused { code, message } => bail!("the orchestrator refused the runner ({code}): {message}"),
+            _ => bail!("the orchestrator did not answer the first message as the protocol says"),
+        };
+        loop {
+            // An orchestrator that asks nothing for three heartbeats is gone.
+            let message = tokio::time::timeout(heartbeat * 3 + ANSWER_WAIT, wire::receive::<FromOrchestrator>(&mut reader))
+                .await
+                .map_err(|_| anyhow!("the orchestrator is silent"))??;
+            match message {
+                FromOrchestrator::Ping => self.pong(&mut reader, &mut writer).await?,
+                FromOrchestrator::Start { time_limit_ms, archive_bytes, packages, files } => {
+                    return self.one_run(reader, writer, Duration::from_millis(time_limit_ms), archive_bytes, packages, files).await;
+                }
+                _ => bail!("the orchestrator sent a message that an idle runner does not expect"),
+            }
+        }
+    }
+
+    /// Answers a heartbeat, and asks a new certificate with the answer when the one in use is
+    /// near its end.
+    async fn pong(&self, reader: &mut Reader, writer: &mut Writer) -> Result<()> {
+        let renewing = if self.identity().renewal_is_due() { self.renewing.try_lock().ok() } else { None };
+        let Some(_renewing) = renewing else {
+            return Ok(wire::send(writer, &FromRunner::Pong { renew: None }).await?);
+        };
+        let (key_pem, request_pem) = pki::runner_request()?;
+        wire::send(writer, &FromRunner::Pong { renew: Some(request_pem) }).await?;
+        let FromOrchestrator::Renewed(certificate) = answer(reader).await? else {
+            bail!("the orchestrator did not renew the certificate");
+        };
+        let identity = Identity::with(certificate, key_pem.expose().to_owned());
+        // The file first: a certificate that is only in memory is lost with the process.
+        store(&self.settings.state_dir.join("identity.json"), &identity).await?;
+        *self.identity.lock().unwrap_or_else(PoisonError::into_inner) = identity;
+        tracing::info!("The certificate of the runner was renewed");
+        Ok(())
+    }
+
+    /// One run: its files, its packages, the folder, the process, the relay of the session, the
+    /// report, the cleanup.
+    async fn one_run(&self, mut reader: Reader, mut writer: Writer, time_limit: Duration, archive_bytes: u64, packages: Vec<Package>, files: Vec<FileHeader>) -> Result<()> {
+        // The timer of the orchestrator started with `start`: the packages take time of the run.
+        let begun = Instant::now();
+        if archive_bytes > MAX_ARCHIVE_BYTES {
+            bail!("the orchestrator sent a test case file of {archive_bytes} bytes");
+        }
+        if !files_fit(&files) {
+            bail!("the orchestrator sent {} files for a run, over the limits of a run", files.len());
+        }
+        let archive = read_exactly(&mut reader, archive_bytes).await.context("the connection ended inside the test case file")?;
+        let mut run_files = Vec::with_capacity(files.len());
+        for file in files {
+            let content = read_exactly(&mut reader, file.size_bytes).await.context("the connection ended inside a file of the run")?;
+            run_files.push(RunFile { file_name: file.file_name, content });
+        }
+        let mut place = self.place.clone();
+        if !packages.is_empty() {
+            let list = packages.iter().map(|package| format!("{}=={} {}", package.name.as_str(), package.version.as_str(), package.sha256)).collect::<Vec<String>>().join("\n");
+            // The folder of the packages is named after the list with its hashes: a run never
+            // finds files that were installed for other hashes. Half of the digest keeps the
+            // paths of the package files short.
+            let named = Sha256Digest(Sha256::digest(&list).into()).to_string();
+            place.packages = place.packages.map(|root| root.join(&named[..32]));
+            if let Some(refusal) = self.packages_ready(&place, list, &archive, packages, time_limit).await.refusal() {
+                wire::send(&mut writer, &refusal).await?;
+                let _ = writer.shutdown().await;
+                return Ok(());
+            }
+        }
+        let time_limit = time_limit.saturating_sub(begun.elapsed());
+        let folder = place.new_folder();
+        let outcome = match local::start(&place, &folder, &archive, &run_files).await {
+            Ok(started) => self.run_in(started, &folder, time_limit, &mut reader, &mut writer).await,
+            Err(error) => {
+                tracing::error!("A run could not start: {error}");
+                let failed = FromRunner::Failed { code: "run_start_failed".to_owned(), message: "The runner could not start the run.".to_owned() };
+                wire::send(&mut writer, &failed).await.map_err(Into::into)
+            }
+        };
+        local::remove_folder(&folder).await;
+        let _ = writer.shutdown().await;
+        outcome
+    }
+
+    async fn run_in(&self, (process, mut pipes): (Process, Pipes), folder: &Path, time_limit: Duration, reader: &mut Reader, writer: &mut Writer) -> Result<()> {
+        wire::send(writer, &FromRunner::Started).await?;
+
+        // The bytes of the session, both ways, until the runtime closes its output.
+        let relayed = tokio::time::timeout(time_limit, async {
+            tokio::select! {
+                from_runtime = tokio::io::copy(&mut pipes.stdout, writer) => from_runtime.is_ok(),
+                // The end of what the orchestrator sends: it gave the run up. An error is a
+                // runtime that reads no more, and the other copy says how it ended.
+                to_runtime = tokio::io::copy(reader, &mut pipes.stdin) => to_runtime.is_err(),
+            }
+        })
+        .await;
+        let timed_out = relayed.is_err();
+        let orchestrator_is_there = relayed.unwrap_or(true);
+        // After a time limit or without the orchestrator nothing is waited for.
+        let grace = if timed_out || !orchestrator_is_there { Duration::ZERO } else { SHUTDOWN_GRACE };
+        drop(pipes);
+        let ended = process.end(grace).await?;
+        if timed_out {
+            tracing::warn!("A run was killed at its time limit of {time_limit:?}");
+        }
+        if !orchestrator_is_there {
+            bail!("the orchestrator closed the connection during a run, which was killed: {}", ended.stderr.trim());
+        }
+
+        // Every process of the run is dead: the report cannot change any more.
+        let (report_folder, max_bytes) = (folder.to_owned(), self.place.report_max_bytes);
+        let report = match tokio::task::spawn_blocking(move || local::open_report(&report_folder, max_bytes)).await? {
+            Ok(report) => report.filter(|_| !timed_out),
+            Err(failure) => {
+                tracing::warn!("The report of a run is not sent: {failure}");
+                None
+            }
+        };
+        let ended = Ended { timed_out, report_bytes: report.as_ref().map(|(_, size)| *size) };
+        let event = json!({"jsonrpc": "2.0", "method": RUNNER_ENDED, "params": ended}).to_string();
+        framing::write_message(writer, event.as_bytes()).await?;
+        if let Some((file, size)) = report
+            && matches!(answer(reader).await?, FromOrchestrator::SendReport)
+        {
+            tokio::io::copy(&mut tokio::fs::File::from_std(file).take(size), writer).await?;
+            writer.flush().await?;
+        }
+        Ok(())
+    }
+
+    /// Makes sure that the folder of the packages of a run is there. `list` names the packages
+    /// with their hashes: a run whose list is being installed already waits for that
+    /// installation. It waits at most `wait`; the installation goes on after it, for the next run.
+    async fn packages_ready(&self, place: &Place, list: String, archive: &[u8], packages: Vec<Package>, wait: Duration) -> Packages {
+        let mut ended = {
+            let mut installing = self.installing.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(ended) = installing.get(&list) {
+                ended.clone()
+            } else {
+                let (done, ended) = watch::channel(None);
+                installing.insert(list.clone(), ended.clone());
+                let (place, archive, installing) = (place.clone(), archive.to_vec(), Arc::clone(&self.installing));
+                tokio::spawn(async move {
+                    let outcome = install(&place, &archive, &packages).await;
+                    // The next run with this list installs again: the runtime finds the folder at once.
+                    installing.lock().unwrap_or_else(PoisonError::into_inner).remove(&list);
+                    done.send_replace(Some(outcome));
+                });
+                ended
+            }
+        };
+        match tokio::time::timeout(wait, ended.wait_for(Option::is_some)).await {
+            Ok(Ok(outcome)) => outcome.unwrap_or(Packages::Unavailable),
+            // The task of the installation ended without an answer.
+            Ok(Err(_)) => Packages::Unavailable,
+            Err(_) => Packages::TimeLimit,
+        }
+    }
+}
+
+/// Installs the packages of a run with the runtime of the runner, in a folder of the runner that
+/// no run sees. The details of a failure go to the log.
+async fn install(place: &Place, archive: &[u8], packages: &[Package]) -> Packages {
+    let folder = place.new_folder();
+    let outcome = install_in(place, &folder, archive, packages).await;
+    local::remove_folder(&folder).await;
+    outcome.unwrap_or_else(|error| {
+        tracing::error!("The Python packages of a run could not be installed: {error:#}");
+        Packages::Unavailable
+    })
+}
+
+/// `python -m alyvix packages install` with the hashes, in the environment of the runner, so pip
+/// takes the package index that the account of the runner is set up with. Every process of the
+/// installer is in a job, which is killed at the time limit.
+async fn install_in(place: &Place, folder: &Path, archive: &[u8], packages: &[Package]) -> Result<Packages> {
+    // shortcut: the allow list has one SHA-256 for a package, and a package with compiled code has
+    // another file for each system and Python version, so it can be allowed for one kind of
+    // runner only; upgrade to several hashes for a package when the runners of a tenant differ.
+    let hashes: BTreeMap<String, String> = packages.iter().map(|package| (format!("{}=={}", package.name.as_str(), package.version.as_str()), package.sha256.to_string())).collect();
+    let (testcase_file, hashes_file) = (folder.join(TESTCASE_FILE), folder.join("hashes.json"));
+    tokio::fs::create_dir(folder).await.context("create the folder of the installation")?;
+    tokio::fs::write(&testcase_file, archive).await.context("write the test case file")?;
+    tokio::fs::write(&hashes_file, serde_json::to_vec(&hashes)?).await.context("write the file of the hashes")?;
+
+    let text = |path: &Path| path.to_str().map(str::to_owned).context("a path of the installation is not text");
+    let target = place.packages.as_deref().context("the runner has no folder for the Python packages")?;
+    let mut environment: Vec<(String, String)> = std::env::vars_os()
+        .filter_map(|(name, value)| Some((name.into_string().ok()?, value.into_string().ok()?)))
+        .filter(|(name, _)| !name.eq_ignore_ascii_case(PACKAGES_VARIABLE))
+        .collect();
+    environment.push((PACKAGES_VARIABLE.to_owned(), text(target)?));
+    let arguments = vec!["-I".to_owned(), "-m".to_owned(), "alyvix".to_owned(), "packages".to_owned(), "install".to_owned(), text(&testcase_file)?, "--hashes".to_owned(), text(&hashes_file)?];
+    let spec = Spec { program: place.runtime_home.join("python.exe"), arguments, folder: folder.to_owned(), environment, limits: place.limits };
+    let (process, Pipes { stdin, mut stdout }) = Process::spawn(spec).await.context("start the installer")?;
+    drop(stdin);
+    // The standard output only says what the installer does; its errors are on the standard error.
+    let drained = tokio::time::timeout(INSTALL_TIME_LIMIT, tokio::io::copy(&mut stdout, &mut tokio::io::sink())).await;
+    drop(stdout);
+    let timed_out = drained.is_err();
+    let ended = process.end(if timed_out { Duration::ZERO } else { SHUTDOWN_GRACE }).await.context("end the installer")?;
+    let outcome = if timed_out { Packages::TimeLimit } else { Packages::of_exit(ended.exit_code) };
+    if outcome != Packages::Ready {
+        // The runtime made the folder of the list for its work: it stays only with packages in it.
+        let _ = tokio::fs::remove_dir(target).await;
+        let names: Vec<&String> = hashes.keys().collect();
+        tracing::warn!("The Python packages {names:?} of a run were not installed ({outcome:?}): {}", ended.stderr.trim());
+    }
+    Ok(outcome)
+}
+
+/// Whether the files of a run are within the limits of a run. They are checked before they are
+/// read, so a message cannot make the runner take more memory.
+fn files_fit(files: &[FileHeader]) -> bool {
+    let total = files.iter().try_fold(0_u64, |total, file| (file.size_bytes <= FILE_MAX_BYTES).then(|| total.saturating_add(file.size_bytes)));
+    files.len() <= COUNT_MAX && total.is_some_and(|total| total <= TOTAL_MAX_BYTES)
+}
+
+/// The next `size` bytes of the connection, which must all come.
+async fn read_exactly(reader: &mut Reader, size: u64) -> Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    (&mut *reader).take(size).read_to_end(&mut bytes).await?;
+    if bytes.len() as u64 != size {
+        bail!("{} bytes of {size} came", bytes.len());
+    }
+    Ok(bytes)
+}
+
+/// The next message of the orchestrator, which must come soon.
+async fn answer(reader: &mut (impl AsyncBufRead + Unpin)) -> Result<FromOrchestrator> {
+    Ok(tokio::time::timeout(ANSWER_WAIT, wire::receive(reader)).await.map_err(|_| anyhow!("the orchestrator did not answer in time"))??)
+}
+
+/// Opens a connection to the runner endpoint. The orchestrator is known by the certificate of
+/// the internal authority, under its fixed name, whatever address is dialled.
+async fn dial(address: &str, authority_pem: &str, identity: Option<&Identity>) -> Result<(Reader, Writer)> {
+    let client = identity.map(|identity| (identity.certificate_pem.as_str(), identity.key_pem.as_str()));
+    let config = pki::client_config_from_pem(authority_pem, client)?;
+    let name = ServerName::try_from(pki::ORCHESTRATOR_NAME)?;
+    let connected = async {
+        let stream = TcpStream::connect(address).await?;
+        TlsConnector::from(Arc::new(config)).connect(name, stream).await
+    };
+    let stream = tokio::time::timeout(ANSWER_WAIT, connected)
+        .await
+        .map_err(|_| anyhow!("the orchestrator at {address} did not answer in time"))?
+        .with_context(|| format!("connect to the orchestrator at {address}"))?;
+    let (reader, writer) = tokio::io::split(stream);
+    Ok((BufReader::new(reader), writer))
+}
+
+/// Makes a key pair and gets a certificate for it with the one-time token.
+async fn enrol(settings: &RunnerSettings, authority_pem: &str) -> Result<Identity> {
+    let token_file = settings.token_file.as_ref().context("the runner has no certificate and no token_file to enrol with")?;
+    let token = tokio::fs::read_to_string(token_file).await.with_context(|| format!("read the enrolment token, {}", token_file.display()))?;
+    let (key_pem, request_pem) = pki::runner_request()?;
+    let (mut reader, mut writer) = dial(&settings.orchestrator, authority_pem, None).await?;
+    let enrol = FromRunner::Enrol { protocol_version: wire::PROTOCOL_VERSION, token: token.trim().to_owned(), request_pem };
+    wire::send(&mut writer, &enrol).await?;
+    match answer(&mut reader).await? {
+        FromOrchestrator::Enrolled(certificate) => Ok(Identity::with(certificate, key_pem.expose().to_owned())),
+        FromOrchestrator::Refused { code, message } => bail!("the orchestrator refused the enrolment ({code}): {message}"),
+        _ => bail!("the orchestrator did not answer the enrolment as the protocol says"),
+    }
+}
+
+async fn store(file: &Path, identity: &Identity) -> Result<()> {
+    let (file, content) = (file.to_owned(), serde_json::to_vec(identity)?);
+    // shortcut: on Windows the file takes the permissions of the state folder, which whoever
+    // installs the runner must make private; upgrade when the runner is installed as a service.
+    tokio::task::spawn_blocking(move || {
+        if let Some(folder) = file.parent() {
+            std::fs::create_dir_all(folder).with_context(|| format!("create {}", folder.display()))?;
+        }
+        write_atomic(&file, &content)
+    })
+    .await?
+}
+
+/// Removes the folders of runs that a runner which was stopped left behind.
+async fn remove_leftovers(work_dir: &Path) {
+    let Ok(mut entries) = tokio::fs::read_dir(work_dir).await else {
+        return;
+    };
+    while let Ok(Some(entry)) = entries.next_entry().await {
+        if entry.file_name().to_string_lossy().starts_with("run-") {
+            local::remove_folder(&entry.path()).await;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use sea_orm::{ActiveModelTrait, ActiveValue, DatabaseConnection, EntityTrait};
+    use serde_json::Value;
+    use tokio::net::TcpListener;
+    use tokio::task::JoinHandle;
+
+    use super::*;
+    use crate::alpha::db::testing::TestDatabase;
+    use crate::alpha::entities::enums::RunExit;
+    use crate::alpha::entities::runners;
+    use crate::alpha::repositories::runners::{Change, NewRunner, change, create, revoke};
+    use crate::alpha::runs::endpoint::{Endpoint, Places, execute_on};
+    use crate::alpha::runs::local::tests::{data_file, left_in, request};
+    use crate::alpha::runs::pool::{ConnectedRunner, Need, RunnerPool, Slot};
+    use crate::alpha::runs::run::{Executed, Failure, REPORT_MAX_BYTES, Request};
+    use crate::alpha::session::testing;
+    use crate::entities::tenants;
+    use crate::pki::InternalCa;
+
+    const HEARTBEAT: Duration = Duration::from_millis(300);
+    const SOON: Duration = Duration::from_secs(30);
+
+    /// An orchestrator as far as runners see it: the registry in a new database, the authority,
+    /// and the endpoint on a free port of the loopback address.
+    struct Server {
+        database: TestDatabase,
+        ca: Arc<InternalCa>,
+        endpoint: Arc<Endpoint>,
+        pool: Places,
+        address: String,
+        root: PathBuf,
+        shutdown: CancellationToken,
+    }
+
+    impl Server {
+        async fn start() -> Self {
+            let database = TestDatabase::with_alpha().await;
+            let ca = Arc::new(InternalCa::for_tests());
+            let root = std::env::temp_dir().join(format!("alyvix-runner-test-{}", uuid::Uuid::new_v4().simple()));
+            std::fs::create_dir_all(root.join("spool")).unwrap();
+            std::fs::write(root.join("ca.crt"), ca.certificate_pem()).unwrap();
+            let pool: Places = RunnerPool::new(0, Vec::new());
+            let endpoint = Endpoint::with_heartbeat(database.db.clone(), Arc::clone(&ca), pool.clone(), root.join("spool"), REPORT_MAX_BYTES, HEARTBEAT);
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap().to_string();
+            let tls = Arc::new(pki::runner_endpoint_config(&ca.issue_server().unwrap(), &ca).unwrap());
+            let shutdown = CancellationToken::new();
+            tokio::spawn(Arc::clone(&endpoint).serve(listener, tls, shutdown.clone()));
+            Self { database, ca, endpoint, pool, address, root, shutdown }
+        }
+
+        fn db(&self) -> &DatabaseConnection {
+            &self.database.db
+        }
+
+        /// A runner in the registry, and the settings to start it: each runner has its folders.
+        async fn runner(&self, name: &str, tenant_id: Option<i32>, slots: i32) -> (runners::Model, RunnerSettings) {
+            let (runner, token) = create(self.db(), NewRunner { name, tenant_id, location: "default", slots, created_by: None }).await.unwrap();
+            let home = self.root.join(name);
+            std::fs::create_dir_all(&home).unwrap();
+            std::fs::write(home.join("token"), token.expose()).unwrap();
+            let settings = RunnerSettings {
+                orchestrator: self.address.clone(),
+                authority_file: self.root.join("ca.crt"),
+                token_file: Some(home.join("token")),
+                state_dir: home.join("state"),
+                runtime_home: testing::runtime_home(),
+                browsers: PathBuf::from(std::env::var("LOCALAPPDATA").unwrap()).join("alyvix-alpha").join("browsers"),
+                work_dir: home.join("work"),
+                max_processes: default_processes(),
+                max_memory_mb: default_memory_mb(),
+                max_report_mb: default_report_mb(),
+            };
+            (runner, settings)
+        }
+
+        async fn free_slots(&self, wanted: u32) {
+            let reached = async {
+                while self.pool.free() != wanted {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            };
+            tokio::time::timeout(SOON, reached).await.unwrap_or_else(|_| panic!("the pool has {} free slots, not {wanted}", self.pool.free()));
+        }
+
+        fn take(&self, tenant: i32) -> Slot<tokio::sync::oneshot::Sender<crate::alpha::runs::endpoint::Job>> {
+            self.pool.take(Need { tenant, capabilities: &["browser".to_owned()], location: None }).unwrap().expect("a free slot")
+        }
+
+        async fn execute(&self, tenant: i32, archive: Vec<u8>, time_limit: Duration) -> Result<Executed, Failure> {
+            let mut slot = self.take(tenant);
+            execute_on(slot.connection.take().unwrap(), request(archive, time_limit)).await
+        }
+
+        async fn stop(self) {
+            self.shutdown.cancel();
+            // A scanner or a child that just ended may still hold a file.
+            local::remove_folder(&self.root).await;
+            self.database.drop().await;
+        }
+    }
+
+    fn start(settings: RunnerSettings) -> (JoinHandle<Result<()>>, CancellationToken) {
+        let shutdown = CancellationToken::new();
+        (tokio::spawn(run(settings, shutdown.clone())), shutdown)
+    }
+
+    async fn tenant(db: &DatabaseConnection, name: &str) -> i32 {
+        tenants::ActiveModel { name: ActiveValue::Set(name.to_owned()), ..Default::default() }.insert(db).await.unwrap().id
+    }
+
+    fn stored_identity(settings: &RunnerSettings) -> Identity {
+        serde_json::from_slice(&std::fs::read(settings.state_dir.join("identity.json")).unwrap()).unwrap()
+    }
+
+    fn fingerprint(certificate_pem: &str) -> Vec<u8> {
+        use rustls::pki_types::pem::PemObject;
+        Sha256::digest(rustls::pki_types::CertificateDer::from_pem_slice(certificate_pem.as_bytes()).unwrap()).to_vec()
+    }
+
+    #[tokio::test]
+    #[ignore = "needs ALYVIX_TEST_DATABASE_URL and ALYVIX_TEST_RUNTIME_HOME"]
+    async fn a_runner_enrols_and_executes_the_runs_of_its_tenant_only() {
+        let server = Server::start().await;
+        let (ours, others) = (tenant(server.db(), "ours").await, tenant(server.db(), "others").await);
+        let (registered, settings) = server.runner("rome-1", Some(ours), 2).await;
+        let (runner, shutdown) = start(settings.clone());
+        server.free_slots(2).await;
+
+        let known = runners::Entity::find_by_id(registered.id).one(server.db()).await.unwrap().unwrap();
+        assert_eq!(known.certificate_sha256, Some(fingerprint(&stored_identity(&settings).certificate_pem)));
+        assert_eq!((known.executable_version.as_deref(), known.capabilities.len()), (Some(SERVER_VERSION), 3));
+        assert!(known.enrolment_used_at.is_some() && known.last_seen_at.is_some() && known.runtime_version.is_some());
+
+        // A run of another tenant never goes to this runner.
+        let refused = server.pool.take(Need { tenant: others, capabilities: &[], location: None }).err().unwrap();
+        assert_eq!(refused.code(), "no_runner_available");
+        // A schedule that names a location runs only in places with that label.
+        assert!(server.pool.take(Need { tenant: ours, capabilities: &[], location: Some("oslo") }).is_err());
+        assert!(server.pool.take(Need { tenant: ours, capabilities: &[], location: Some("default") }).unwrap().is_some());
+        // The slot that was taken and given back closed its connection: the runner dials again.
+        server.free_slots(2).await;
+
+        let page = testing::archive(testing::page("data:text/html,<title>ok</title><h1>ok</h1>")).await;
+        let executed = server.execute(ours, page.clone(), Duration::from_secs(120)).await.unwrap();
+        assert_eq!((executed.finished.exit, executed.finished.error_code.as_deref()), (RunExit::Ok, None));
+        assert_eq!(executed.platform, PLATFORM);
+        let report = executed.report.expect("the report of the run came back");
+        assert!(report.starts_with(server.root.join("spool")) && std::fs::metadata(&report).unwrap().len() > 0);
+        std::fs::remove_file(&report).unwrap();
+
+        // The file of a file parameter comes with the run, and the test case gets it.
+        server.free_slots(2).await;
+        let giving = testing::archive(testing::giving_file("input.csv: from the server")).await;
+        let mut slot = server.take(ours);
+        let with_file = Request { files: vec![data_file("input.csv", b"from the server")], ..request(giving, Duration::from_secs(120)) };
+        let executed = execute_on(slot.connection.take().unwrap(), with_file).await.unwrap();
+        drop(slot);
+        assert_eq!((executed.finished.exit, executed.finished.error_code.as_deref()), (RunExit::Ok, None), "{:?}", executed.finished.error_message);
+        std::fs::remove_file(executed.report.unwrap()).unwrap();
+
+        // After a run the runner is back with both slots, and its folder of runs is empty.
+        server.free_slots(2).await;
+        assert_eq!(left_in(&settings.work_dir), 0);
+
+        // The time limit of the runner kills a run, and the orchestrator hears why.
+        let failure = server.execute(ours, page, Duration::from_millis(50)).await.unwrap_err();
+        assert_eq!(failure.code(), "run_time_limit", "{failure:?}");
+        let failure = server.execute(ours, b"not an archive".to_vec(), Duration::from_secs(60)).await.unwrap_err();
+        assert_eq!(failure.code(), "archive_invalid", "{failure:?}");
+        server.free_slots(2).await;
+        assert_eq!((left_in(&settings.work_dir), left_in(&server.root.join("spool"))), (0, 0));
+
+        // The token worked once: a second runner with it is refused.
+        let thief = RunnerSettings { state_dir: server.root.join("thief"), ..settings };
+        let error = Runner::prepare(thief).await.err().expect("the token is used up");
+        assert!(format!("{error:#}").contains("enrolment_refused"), "{error:#}");
+
+        shutdown.cancel();
+        runner.await.unwrap().unwrap();
+        server.free_slots(0).await;
+        server.stop().await;
+    }
+
+    #[tokio::test]
+    #[ignore = "needs ALYVIX_TEST_DATABASE_URL and ALYVIX_TEST_RUNTIME_HOME"]
+    async fn a_runner_that_is_killed_during_a_run_gives_a_run_that_is_lost() {
+        let server = Server::start().await;
+        let (_, settings) = server.runner("fragile", None, 1).await;
+        let (runner, _shutdown) = start(settings);
+        server.free_slots(1).await;
+
+        let page = testing::archive(testing::page("data:text/html,<h1>ok</h1>")).await;
+        let run = server.execute(1, page, Duration::from_secs(120));
+        let killed = async {
+            // The runtime of the run is still starting.
+            tokio::time::sleep(Duration::from_millis(700)).await;
+            runner.abort();
+        };
+        let (outcome, ()) = tokio::join!(run, killed);
+        let failure = outcome.unwrap_err();
+        assert_eq!(failure.code(), "runner_lost", "{failure:?}");
+        // The run is not repeated, and nothing of it is in the spool.
+        assert_eq!((server.pool.free(), left_in(&server.root.join("spool"))), (0, 0));
+        server.stop().await;
+    }
+
+    #[tokio::test]
+    #[ignore = "needs ALYVIX_TEST_DATABASE_URL and ALYVIX_TEST_RUNTIME_HOME"]
+    async fn a_revoked_runner_is_disconnected_and_cannot_connect_again() {
+        let server = Server::start().await;
+        let (registered, settings) = server.runner("leaving", None, 2).await;
+        let (runner, shutdown) = start(settings.clone());
+        server.free_slots(2).await;
+
+        assert!(revoke(server.db(), registered.id).await.unwrap());
+        server.endpoint.disconnect(registered.id);
+        server.free_slots(0).await;
+
+        // Its certificate is of the authority, so the handshake passes, and nothing more.
+        let identity = stored_identity(&settings);
+        let (mut reader, mut writer) = dial(&server.address, server.ca.certificate_pem(), Some(&identity)).await.unwrap();
+        let hello = FromRunner::Hello { protocol_version: wire::PROTOCOL_VERSION, executable_version: "1".to_owned(), runtime_version: Some("1".to_owned()), platform: PLATFORM, capabilities: Vec::new() };
+        let _ = wire::send(&mut writer, &hello).await;
+        assert!(wire::receive::<FromOrchestrator>(&mut reader).await.is_err());
+        // The runner keeps dialling and is never a place again.
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        assert_eq!(server.pool.free(), 0);
+
+        shutdown.cancel();
+        runner.await.unwrap().unwrap();
+        server.stop().await;
+    }
+
+    #[tokio::test]
+    #[ignore = "needs ALYVIX_TEST_DATABASE_URL and ALYVIX_TEST_RUNTIME_HOME"]
+    async fn a_changed_runner_connects_again_and_the_pool_takes_the_new_values() {
+        let server = Server::start().await;
+        let (registered, settings) = server.runner("moving", None, 2).await;
+        let (runner, shutdown) = start(settings);
+        server.free_slots(2).await;
+
+        let ours = tenant(server.db(), "ours").await;
+        change(server.db(), registered.id, Change { tenant_id: Some(ours), location: "rome", slots: 1 }).await.unwrap().unwrap();
+        server.endpoint.disconnect(registered.id);
+        let connected = async |wanted: Vec<ConnectedRunner>| {
+            let reached = async {
+                while server.endpoint.capacity().runners != wanted {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            };
+            tokio::time::timeout(SOON, reached).await.unwrap_or_else(|_| panic!("the pool has {:?}", server.endpoint.capacity()));
+        };
+        let moved = |location: &str| vec![ConnectedRunner { name: "moving".to_owned(), tenant_id: Some(ours), location: location.to_owned(), slots: 1, free: 1, busy: 0 }];
+        connected(moved("rome")).await;
+        assert_eq!(server.pool.take(Need { tenant: ours + 1, capabilities: &[], location: None }).err().unwrap().code(), "no_runner_available");
+
+        // When the message that closes the connections is lost, the next heartbeat sees the change.
+        change(server.db(), registered.id, Change { tenant_id: Some(ours), location: "oslo", slots: 1 }).await.unwrap().unwrap();
+        connected(moved("oslo")).await;
+        assert!(revoke(server.db(), registered.id).await.unwrap());
+        connected(Vec::new()).await;
+
+        shutdown.cancel();
+        runner.await.unwrap().unwrap();
+        server.stop().await;
+    }
+
+    #[tokio::test]
+    #[ignore = "needs ALYVIX_TEST_DATABASE_URL and ALYVIX_TEST_RUNTIME_HOME"]
+    async fn a_certificate_near_its_end_is_renewed_and_the_new_one_takes_its_place() {
+        let server = Server::start().await;
+        let (registered, settings) = server.runner("old", None, 1).await;
+        // The runner enrols, and then believes that its certificate ends tomorrow.
+        let enrolled = Runner::prepare(settings.clone()).await.unwrap().identity();
+        let first = fingerprint(&enrolled.certificate_pem);
+        let soon = time::OffsetDateTime::now_utc().unix_timestamp() + 24 * 3600;
+        store(&settings.state_dir.join("identity.json"), &Identity { not_after: soon, ..enrolled }).await.unwrap();
+
+        let (runner, shutdown) = start(settings.clone());
+        let renewed = async {
+            loop {
+                let now = fingerprint(&stored_identity(&settings).certificate_pem);
+                if now != first {
+                    break now;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        };
+        let second = tokio::time::timeout(SOON, renewed).await.expect("the certificate is renewed at a heartbeat");
+        assert!(!stored_identity(&settings).renewal_is_due());
+        // Both certificates work until the runner connects with the new one.
+        let row = runners::Entity::find_by_id(registered.id).one(server.db()).await.unwrap().unwrap();
+        assert_eq!((row.certificate_sha256, row.next_certificate_sha256), (Some(first.clone()), Some(second.clone())));
+
+        // The connection ends, and the runner dials again with its new certificate.
+        drop(server.take(1));
+        server.free_slots(1).await;
+        let row = runners::Entity::find_by_id(registered.id).one(server.db()).await.unwrap().unwrap();
+        assert_eq!((row.certificate_sha256, row.next_certificate_sha256), (Some(second), None));
+
+        shutdown.cancel();
+        runner.await.unwrap().unwrap();
+        server.stop().await;
+    }
+
+    #[test]
+    fn the_files_of_a_run_are_checked_against_the_limits_of_a_run_before_they_are_read() {
+        let file = |size_bytes: u64| FileHeader { file_name: serde_json::from_value(json!("a.csv")).unwrap(), size_bytes };
+        assert!(files_fit(&[]));
+        assert!(files_fit(&vec![file(1); COUNT_MAX]));
+        assert!(!files_fit(&vec![file(1); COUNT_MAX + 1]));
+        assert!(files_fit(&[file(FILE_MAX_BYTES)]) && !files_fit(&[file(FILE_MAX_BYTES + 1)]));
+        let rest = TOTAL_MAX_BYTES - 6 * FILE_MAX_BYTES;
+        assert!(files_fit(&[vec![file(FILE_MAX_BYTES); 6], vec![file(rest)]].concat()));
+        assert!(!files_fit(&[vec![file(FILE_MAX_BYTES); 6], vec![file(rest + 1)]].concat()));
+        // Sizes that would overflow a sum do not pass either.
+        assert!(!files_fit(&[file(u64::MAX), file(u64::MAX)]));
+    }
+
+    /// A built package with one module, as the package index would give it, made by the Python of
+    /// the runtime. The SHA-256 of its file.
+    async fn wheel(shelf: &Path, version: &str) -> Sha256Digest {
+        const SCRIPT: &str = r#"
+import sys, zipfile
+shelf, version = sys.argv[1:3]
+about = f"alyvix_test_extra-{version}.dist-info"
+with zipfile.ZipFile(f"{shelf}/alyvix_test_extra-{version}-py3-none-any.whl", "w") as wheel:
+    wheel.writestr("alyvix_test_extra.py", "ANSWER = 42\n")
+    wheel.writestr(f"{about}/METADATA", f"Metadata-Version: 2.1\nName: alyvix_test_extra\nVersion: {version}\n")
+    wheel.writestr(f"{about}/WHEEL", "Wheel-Version: 1.0\nGenerator: test\nRoot-Is-Purelib: true\nTag: py3-none-any\n")
+    wheel.writestr(f"{about}/RECORD", "")
+"#;
+        let made = tokio::process::Command::new(testing::python()).args(["-I", "-c", SCRIPT]).arg(shelf).arg(version).status().await.unwrap();
+        assert!(made.success());
+        Sha256Digest(Sha256::digest(std::fs::read(shelf.join(format!("alyvix_test_extra-{version}-py3-none-any.whl"))).unwrap()).into())
+    }
+
+    #[tokio::test]
+    #[ignore = "needs ALYVIX_TEST_DATABASE_URL and ALYVIX_TEST_RUNTIME_HOME"]
+    async fn a_run_gets_its_packages_installed_first_and_a_file_of_another_hash_is_refused() {
+        let server = Server::start().await;
+        let shelf = server.root.join("shelf");
+        std::fs::create_dir(&shelf).unwrap();
+        let digest = wheel(&shelf, "1.0").await;
+        // The installer has the environment of the runner: the packages come from the shelf, and
+        // the settings of pip on this machine stay out of the test.
+        // SAFETY: no other test reads or writes these variables; only the installers that the
+        // runner starts read them.
+        unsafe {
+            std::env::set_var("PIP_NO_INDEX", "1");
+            std::env::set_var("PIP_FIND_LINKS", &shelf);
+            std::env::set_var("PIP_CONFIG_FILE", server.root.join("no-settings.ini"));
+        }
+        let (_, settings) = server.runner("packaged", None, 1).await;
+        let (runner, shutdown) = start(settings.clone());
+        server.free_slots(1).await;
+
+        let run = async |version: &str, sha256: Sha256Digest| {
+            let archive = testing::archive_requiring(testing::minimal(), &format!("alyvix-test-extra=={version}\n")).await;
+            let package = serde_json::from_value(json!({"name": "alyvix-test-extra", "version": version, "sha256": sha256})).unwrap();
+            let mut slot = server.take(1);
+            let request = Request { packages: vec![package], ..request(archive, Duration::from_secs(300)) };
+            let outcome = execute_on(slot.connection.take().unwrap(), request).await;
+            drop(slot);
+            server.free_slots(1).await;
+            outcome
+        };
+
+        // The runtime of the run finds the folder that the runner made before it.
+        let executed = run("1.0", digest).await.unwrap();
+        assert_eq!((executed.finished.exit, executed.finished.error_code.as_deref()), (RunExit::Ok, None));
+        let installed = settings.state_dir.join("packages");
+        assert_eq!(left_in(&installed), 1);
+
+        // The same package with another hash in the allow list: the folder that is there is not
+        // used, and the file is refused. A package that the index does not have. In both cases
+        // the run does not start, and nothing is left of the installation.
+        let failure = run("1.0", Sha256Digest([0; 32])).await.unwrap_err();
+        assert_eq!(failure.code(), "packages_hash_mismatch", "{failure:?}");
+        let failure = run("3.0", digest).await.unwrap_err();
+        assert_eq!(failure.code(), "packages_unavailable", "{failure:?}");
+        assert_eq!((left_in(&installed), left_in(&settings.work_dir)), (1, 0));
+
+        shutdown.cancel();
+        runner.await.unwrap().unwrap();
+        server.stop().await;
+    }
+
+    /// A runner that is enrolled and says hello, for a test that plays its part by hand.
+    async fn by_hand(server: &Server, name: &str) -> (Reader, Writer) {
+        let (_, settings) = server.runner(name, None, 1).await;
+        let identity = Runner::prepare(settings).await.unwrap().identity();
+        let (mut reader, mut writer) = dial(&server.address, server.ca.certificate_pem(), Some(&identity)).await.unwrap();
+        let hello = FromRunner::Hello { protocol_version: wire::PROTOCOL_VERSION, executable_version: "1".to_owned(), runtime_version: Some("1".to_owned()), platform: PLATFORM, capabilities: CAPABILITIES.map(str::to_owned).to_vec() };
+        wire::send(&mut writer, &hello).await.unwrap();
+        assert!(matches!(answer(&mut reader).await.unwrap(), FromOrchestrator::Welcome { slots: 1, .. }));
+        (reader, writer)
+    }
+
+    async fn command(reader: &mut Reader) -> Value {
+        serde_json::from_slice(&framing::read_message(reader).await.unwrap().unwrap()).unwrap()
+    }
+
+    async fn say(writer: &mut Writer, message: Value) {
+        framing::write_message(writer, message.to_string().as_bytes()).await.unwrap();
+    }
+
+    #[tokio::test]
+    #[ignore = "needs ALYVIX_TEST_DATABASE_URL and ALYVIX_TEST_RUNTIME_HOME"]
+    async fn what_a_runner_sends_for_a_run_that_it_was_not_given_is_refused() {
+        let server = Server::start().await;
+
+        // A runner that was given no run sends the end of one and a report: at the next
+        // heartbeat the orchestrator closes the connection, and nothing is stored.
+        let (mut reader, mut writer) = by_hand(&server, "eager").await;
+        server.free_slots(1).await;
+        say(&mut writer, json!({"jsonrpc": "2.0", "method": RUNNER_ENDED, "params": {"timed_out": false, "report_bytes": 4}})).await;
+        let _ = writer.write_all(b"fake").await;
+        let _ = writer.flush().await;
+        server.free_slots(0).await;
+        assert!(matches!(wire::receive::<FromOrchestrator>(&mut reader).await, Ok(FromOrchestrator::Ping)));
+        assert!(wire::receive::<FromOrchestrator>(&mut reader).await.is_err());
+
+        // A runner that was given a run ends another one: the result is refused.
+        let (mut reader, mut writer) = by_hand(&server, "liar").await;
+        server.free_slots(1).await;
+        let run = server.execute(1, b"archive".to_vec(), Duration::from_secs(30));
+        let lie = async {
+            let first = loop {
+                match answer(&mut reader).await.unwrap() {
+                    FromOrchestrator::Ping => wire::send(&mut writer, &FromRunner::Pong { renew: None }).await.unwrap(),
+                    other => break other,
+                }
+            };
+            assert!(matches!(first, FromOrchestrator::Start { archive_bytes: 7, .. }), "{first:?}");
+            let mut archive = [0_u8; 7];
+            reader.read_exact(&mut archive).await.unwrap();
+            wire::send(&mut writer, &FromRunner::Started).await.unwrap();
+            let initialize = command(&mut reader).await;
+            say(&mut writer, json!({"jsonrpc": "2.0", "id": initialize["id"], "result": {"protocol_version": 1, "runtime_version": "1", "platform": "linux", "capabilities": []}})).await;
+            let load = command(&mut reader).await;
+            say(&mut writer, json!({"jsonrpc": "2.0", "id": load["id"], "result": {}})).await;
+            let run = command(&mut reader).await;
+            say(&mut writer, json!({"jsonrpc": "2.0", "id": run["id"], "result": {"run_id": "0198c0de-0000-7000-8000-000000000001"}})).await;
+            let other = json!({"run_id": "0198c0de-0000-7000-8000-000000000002", "exit": "ok", "state": 0, "duration_us": 1});
+            say(&mut writer, json!({"jsonrpc": "2.0", "method": "run.finished", "params": other})).await;
+        };
+        let (outcome, ()) = tokio::join!(run, lie);
+        let failure = outcome.unwrap_err();
+        assert_eq!(failure.code(), "report_invalid", "{failure:?}");
+        assert_eq!(left_in(&server.root.join("spool")), 0);
+        server.stop().await;
+    }
+
+    #[tokio::test]
+    #[ignore = "needs ALYVIX_TEST_DATABASE_URL and ALYVIX_TEST_RUNTIME_HOME"]
+    async fn a_caller_that_is_not_a_runner_gets_nothing() {
+        let server = Server::start().await;
+        let hello = FromRunner::Hello { protocol_version: wire::PROTOCOL_VERSION, executable_version: "1".to_owned(), runtime_version: None, platform: PLATFORM, capabilities: Vec::new() };
+
+        // Without a certificate only an enrolment is read, and a wrong token gets a refusal.
+        let (mut reader, mut writer) = dial(&server.address, server.ca.certificate_pem(), None).await.unwrap();
+        wire::send(&mut writer, &hello).await.unwrap();
+        assert!(wire::receive::<FromOrchestrator>(&mut reader).await.is_err());
+        let (mut reader, mut writer) = dial(&server.address, server.ca.certificate_pem(), None).await.unwrap();
+        let (_, request_pem) = pki::runner_request().unwrap();
+        wire::send(&mut writer, &FromRunner::Enrol { protocol_version: wire::PROTOCOL_VERSION, token: "guess".to_owned(), request_pem: request_pem.clone() }).await.unwrap();
+        assert!(matches!(answer(&mut reader).await.unwrap(), FromOrchestrator::Refused { code, .. } if code == "enrolment_refused"));
+        // Another version of the protocol is refused with words.
+        let (mut reader, mut writer) = dial(&server.address, server.ca.certificate_pem(), None).await.unwrap();
+        wire::send(&mut writer, &FromRunner::Enrol { protocol_version: 99, token: "guess".to_owned(), request_pem }).await.unwrap();
+        assert!(matches!(answer(&mut reader).await.unwrap(), FromOrchestrator::Refused { code, .. } if code == "protocol_version"));
+
+        // A certificate of another authority fails the handshake: no message gets through.
+        let stranger = InternalCa::for_tests();
+        let (key_pem, request_pem) = pki::runner_request().unwrap();
+        let signed = stranger.sign_runner(&request_pem, 1).unwrap();
+        let identity = Identity { certificate_pem: signed.certificate_pem, key_pem: key_pem.expose().to_owned(), not_after: i64::MAX };
+        let refused = match dial(&server.address, server.ca.certificate_pem(), Some(&identity)).await {
+            Err(_) => true,
+            Ok((mut reader, mut writer)) => {
+                let _ = wire::send(&mut writer, &hello).await;
+                wire::receive::<FromOrchestrator>(&mut reader).await.is_err()
+            }
+        };
+        assert!(refused);
+
+        // A certificate of the right authority that no runner has is closed after the handshake.
+        let (key_pem, request_pem) = pki::runner_request().unwrap();
+        let signed = server.ca.sign_runner(&request_pem, 1).unwrap();
+        let identity = Identity { certificate_pem: signed.certificate_pem, key_pem: key_pem.expose().to_owned(), not_after: i64::MAX };
+        let (mut reader, mut writer) = dial(&server.address, server.ca.certificate_pem(), Some(&identity)).await.unwrap();
+        let _ = wire::send(&mut writer, &hello).await;
+        assert!(wire::receive::<FromOrchestrator>(&mut reader).await.is_err());
+
+        // A runner without the runtime is known, and is no place for a run with a browser.
+        let (_, settings) = server.runner("bare", None, 1).await;
+        let identity = Runner::prepare(settings).await.unwrap().identity();
+        let (mut reader, mut writer) = dial(&server.address, server.ca.certificate_pem(), Some(&identity)).await.unwrap();
+        wire::send(&mut writer, &hello).await.unwrap();
+        assert!(matches!(answer(&mut reader).await.unwrap(), FromOrchestrator::Welcome { .. }));
+        let needs_browser = server.pool.take(Need { tenant: 1, capabilities: &["browser".to_owned()], location: None });
+        assert_eq!(needs_browser.err().unwrap().code(), "capability_missing");
+        // A second connection is one more than its only slot.
+        let (mut second_reader, mut second_writer) = dial(&server.address, server.ca.certificate_pem(), Some(&identity)).await.unwrap();
+        wire::send(&mut second_writer, &hello).await.unwrap();
+        assert!(matches!(answer(&mut second_reader).await.unwrap(), FromOrchestrator::Refused { code, .. } if code == "too_many_connections"));
+        server.stop().await;
+    }
+}

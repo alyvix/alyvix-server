@@ -1,0 +1,70 @@
+# SPDX-FileCopyrightText: 2026 Alan Pipitone
+# SPDX-License-Identifier: AGPL-3.0-or-later
+
+# Spike S7, second half: the server executable in a container, its two services as two users.
+#
+# The build needs the private crate `timeperiod`. The workflow clones it with a read-only token
+# kept in the secrets of this repository:
+#   TIMEPERIOD_GIT_TOKEN  the token
+#   TIMEPERIOD_GIT_USER   the user name that goes with it; leave it out for a repository access
+#                         token of Bitbucket, whose user name is always `x-token-auth`
+
+name: Alpha spike S7
+
+# Started by hand: the checks of every push are in `alpha.yml`.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  server-container:
+    name: Server in a container
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: alyvix-server
+      # The build needs the runtime next to the folder of this repository.
+      - name: Get the runtime
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: alyvix/alyvix
+          ref: alpha
+          path: alyvix-alpha
+      - name: Get the timeperiod crate
+        env:
+          TIMEPERIOD_GIT_TOKEN: ${{ secrets.TIMEPERIOD_GIT_TOKEN }}
+          TIMEPERIOD_GIT_USER: ${{ secrets.TIMEPERIOD_GIT_USER }}
+        run: |
+          if [ -z "$TIMEPERIOD_GIT_TOKEN" ]; then
+            echo "::error::The secret TIMEPERIOD_GIT_TOKEN is not set. See the top of this workflow file."
+            exit 1
+          fi
+          # The credentials go through a helper that reads the environment, so they are never
+          # part of a command line or of the saved configuration of the clone.
+          git -c credential.helper='!f() { echo "username=${TIMEPERIOD_GIT_USER:-x-token-auth}"; echo "password=${TIMEPERIOD_GIT_TOKEN}"; }; f' \
+            clone --quiet --depth 1 --branch develop \
+            https://bitbucket.org/siwuerthphoenix/timeperiod.git siwuerthphoenix-timeperiod
+      - name: Install the system libraries the build needs
+        # Sound and window libraries come in with the RDP client of the server; the server itself
+        # sets access lists on its files with libacl.
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends             pkg-config libasound2-dev libopus-dev libwayland-dev libxkbcommon-dev libsqlite3-dev libacl1-dev
+      - name: Build the server
+        working-directory: alyvix-server
+        run: |
+          cargo build --release --locked
+          echo "== shared libraries the executable needs"
+          ldd target/release/alyvix-server
+      - name: Test the configuration and the permission checks
+        # The check of the password file exists only on Linux, so its test runs only here.
+        working-directory: alyvix-server
+        run: |
+          cargo test --release --locked -- config:: permissions::
+      - name: Start it in a container and check
+        working-directory: alyvix-server/spikes/s7-server-container
+        run: bash check.sh

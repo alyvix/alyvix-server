@@ -1,0 +1,73 @@
+# SPDX-FileCopyrightText: 2026 Alan Pipitone
+# SPDX-License-Identifier: AGPL-3.0-or-later
+
+# Spike S7, second half: PostgreSQL with TLS and Alyvix Server with its two services.
+# The server shares the network of the database container, so `localhost` is the database and
+# the name in its certificate is right.
+
+services:
+  pg-tls-init:
+    build: .
+    image: alyvix-server-spike-s7
+    entrypoint: [bash, /spike/pg-tls-init.sh]
+    volumes:
+      - pgtls:/pgtls
+      - ./pg-tls-init.sh:/spike/pg-tls-init.sh:ro
+
+  postgres:
+    image: postgres:18
+    depends_on:
+      pg-tls-init:
+        condition: service_completed_successfully
+    environment:
+      POSTGRES_USER: alyvix
+      POSTGRES_PASSWORD: ${ALYVIX_DB_PASSWORD}
+    command:
+      - -c
+      - ssl=on
+      - -c
+      - ssl_cert_file=/pgtls/server.crt
+      - -c
+      - ssl_key_file=/pgtls/server.key
+      - -c
+      - hba_file=/pgtls/pg_hba.conf
+    volumes:
+      - pgtls:/pgtls:ro
+    ports:
+      # The HTTPS port of the web server, which lives in this network.
+      - "127.0.0.1:8443:8443"
+    healthcheck:
+      test: [CMD, pg_isready, --username, alyvix]
+      interval: 2s
+      retries: 60
+
+  server:
+    image: alyvix-server-spike-s7
+    network_mode: service:postgres
+    # Only what the orchestrator uses. SYS_PTRACE: it finds out which process is on the other end
+    # of a loopback connection by reading /proc/<pid>/fd and /proc/<pid>/exe, and for a process of
+    # another user (the web server) the kernel allows that only with this capability. CHOWN,
+    # FOWNER and DAC_OVERRIDE: it sets the owner and the mode of the files of both services.
+    # SETUID and SETGID: the entry point starts the web server as its own user.
+    cap_drop: [ALL]
+    cap_add: [CHOWN, DAC_OVERRIDE, FOWNER, SETGID, SETUID, SYS_PTRACE]
+    security_opt:
+      - no-new-privileges:true
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      ALYVIX_DB_USER: alyvix
+    secrets:
+      - alyvix_db_password
+    volumes:
+      - pgtls:/pgtls:ro
+
+volumes:
+  pgtls:
+
+secrets:
+  # Compose mounts the file of the host as it is, so the host file must already belong to root
+  # with mode 0600: the orchestrator refuses a password file that other users can read.
+  alyvix_db_password:
+    file: ${ALYVIX_DB_PASSWORD_FILE}

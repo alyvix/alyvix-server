@@ -1,0 +1,10 @@
+# ironrdp-viewer turns on WebAuthn redirection, which imports WebAuthNGetApiVersionNumber,
+# WebAuthNGetCancellationId and WebAuthNCancelCurrentOperation from webauthn.dll. On Windows
+# Server 2019 (build 17763) the DLL exists but those exports do not, and the loader would stop the
+# process before main. With delay-loading the DLL is resolved only if those functions are called,
+# and the client never calls them (WebAuthn is switched off in its config).
+[target.x86_64-pc-windows-msvc]
+rustflags = [
+    "-C", "link-arg=/DELAYLOAD:webauthn.dll",
+    "-C", "link-arg=delayimp.lib",
+]

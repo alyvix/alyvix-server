@@ -1,0 +1,36 @@
+[Unit]
+Description=Alyvix Orchestrator
+Documentation=file:///usr/share/doc/alyvix/SECURITY.md
+Wants=network-online.target
+After=network-online.target postgresql.service xrdp.service
+
+[Service]
+# The process sends READY=1 on NOTIFY_SOCKET once its internal endpoint listens on 127.0.0.1.
+Type=notify
+ExecStart=/usr/lib/alyvix/server/alyvix-server --orchestrator
+# Root: it holds the secrets store, logs off xrdp sessions (signals xrdp-sesexec), writes the
+# autostart entries in the homes of the agent accounts, sets the ACLs of the tenant folders and
+# reads /proc to identify its callers.
+User=root
+Restart=on-failure
+RestartSec=5
+# Stopping disconnects and logs off every desktop.
+TimeoutStopSec=90
+# /usr, /boot and /etc are read-only except the configuration folder, whose config.json the
+# orchestrator rewrites (the database password becomes encrypted_password). The test case folders
+# and the homes stay writable: their paths come from config.json.
+ProtectSystem=full
+ReadWritePaths=/etc/alyvix
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+RestrictRealtime=yes
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

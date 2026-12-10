@@ -1,0 +1,329 @@
+// SPDX-FileCopyrightText: 2026 Alan Pipitone
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! The runner endpoint of the orchestrator: the only listener of the new test cases that other
+//! machines reach. Runners dial it; it never dials out.
+//!
+//! - TLS 1.3. A certificate that is not of the internal authority fails the handshake.
+//! - A caller without a certificate can only enrol: one small message is read from it, with a
+//!   one-time token, and the connection is closed after the answer.
+//! - A caller with a certificate is looked up in the registry by the fingerprint of the
+//!   certificate. When it is unknown or revoked the connection is closed and nothing is read.
+//! - A runner that is known says who it is (`hello`) and then waits. Its connection is a free
+//!   slot of the pool until a run takes it or it ends.
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
+
+use rustls::ServerConfig;
+use sea_orm::DatabaseConnection;
+use sha2::{Digest, Sha256};
+use tokio::io::{AsyncBufRead, AsyncWrite, BufReader};
+use tokio::net::TcpListener;
+use tokio::sync::{Semaphore, oneshot};
+use tokio_rustls::TlsAcceptor;
+use tokio_util::sync::CancellationToken;
+
+use super::pool::{Capacity, Runner, RunnerPool};
+use super::remote;
+use super::run::{Executed, Failure, Request};
+use super::wire::{self, Certificate, FromOrchestrator, FromRunner};
+use crate::alpha::entities::runners::Model;
+use crate::alpha::repositories::runners;
+use crate::pki::{InternalCa, RunnerCertificate};
+
+/// How often the orchestrator asks an idle runner whether it is there.
+const HEARTBEAT: Duration = Duration::from_secs(15);
+/// How long the handshake, the first message and the answer to a heartbeat may take.
+const ANSWER_WAIT: Duration = Duration::from_secs(10);
+/// Callers that did not say who they are yet, at the same time. More are not accepted.
+const PENDING_CALLERS: usize = 64;
+/// The pause after an accept that failed: a failure that stays, such as no file handle left,
+/// would turn the loop into a busy one.
+const ACCEPT_PAUSE: Duration = Duration::from_millis(100);
+
+/// A run for the runner of a connection, and where its result goes.
+pub type Job = (Request, oneshot::Sender<Result<Executed, Failure>>);
+/// The pool of the orchestrator: an idle connection is the way to give its task a run.
+pub type Places = RunnerPool<oneshot::Sender<Job>>;
+
+/// Executes a run on the connection of a slot that the pool gave.
+pub async fn execute_on(connection: oneshot::Sender<Job>, request: Request) -> Result<Executed, Failure> {
+    let (reply, result) = oneshot::channel();
+    if connection.send((request, reply)).is_err() {
+        return Err(Failure::RunnerLost);
+    }
+    result.await.unwrap_or(Err(Failure::RunnerLost))
+}
+
+pub struct Endpoint {
+    db: DatabaseConnection,
+    ca: Arc<InternalCa>,
+    pool: Places,
+    /// Where the reports of the runs wait for the code that stores them.
+    spool: PathBuf,
+    report_max_bytes: u64,
+    heartbeat: Duration,
+    /// One token for each runner with a connection; cancelled when the runner is revoked or
+    /// changed.
+    connected: Mutex<HashMap<i64, CancellationToken>>,
+    pending: Arc<Semaphore>,
+}
+
+fn certificate_message(certificate: RunnerCertificate) -> Certificate {
+    Certificate { not_after: certificate.not_after.unix_timestamp(), certificate_pem: certificate.certificate_pem }
+}
+
+fn refused(code: &str, message: &str) -> FromOrchestrator {
+    FromOrchestrator::Refused { code: code.to_owned(), message: message.to_owned() }
+}
+
+impl Endpoint {
+    pub fn new(db: DatabaseConnection, ca: Arc<InternalCa>, pool: Places, spool: PathBuf, report_max_bytes: u64) -> Arc<Self> {
+        Self::with_heartbeat(db, ca, pool, spool, report_max_bytes, HEARTBEAT)
+    }
+
+    pub fn with_heartbeat(db: DatabaseConnection, ca: Arc<InternalCa>, pool: Places, spool: PathBuf, report_max_bytes: u64, heartbeat: Duration) -> Arc<Self> {
+        Arc::new(Self {
+            db,
+            ca,
+            pool,
+            spool,
+            report_max_bytes,
+            heartbeat,
+            connected: Mutex::new(HashMap::new()),
+            pending: Arc::new(Semaphore::new(PENDING_CALLERS)),
+        })
+    }
+
+    /// Accepts runners until `shutdown`. Each connection is served by its own task.
+    pub async fn serve(self: Arc<Self>, listener: TcpListener, tls: Arc<ServerConfig>, shutdown: CancellationToken) {
+        let acceptor = TlsAcceptor::from(tls);
+        loop {
+            let accepted = tokio::select! {
+                () = shutdown.cancelled() => return,
+                accepted = listener.accept() => accepted,
+            };
+            let (stream, address) = match accepted {
+                Ok(connection) => connection,
+                Err(error) => {
+                    tracing::warn!("The runner endpoint could not accept a connection: {error}");
+                    tokio::time::sleep(ACCEPT_PAUSE).await;
+                    continue;
+                }
+            };
+            // Too many callers that are still unknown: this one is closed at once.
+            let Ok(permit) = Arc::clone(&self.pending).try_acquire_owned() else {
+                continue;
+            };
+            let (endpoint, acceptor, shutdown) = (Arc::clone(&self), acceptor.clone(), shutdown.clone());
+            tokio::spawn(async move {
+                let handshake = tokio::time::timeout(ANSWER_WAIT, acceptor.accept(stream)).await;
+                let Ok(Ok(stream)) = handshake else {
+                    tracing::warn!("A caller of the runner endpoint failed the TLS handshake: {address}");
+                    return;
+                };
+                let fingerprint = stream.get_ref().1.peer_certificates().and_then(<[_]>::first).map(|certificate| Sha256::digest(certificate).to_vec());
+                let (reader, writer) = tokio::io::split(stream);
+                tokio::select! {
+                    () = shutdown.cancelled() => {}
+                    () = endpoint.caller(fingerprint, BufReader::new(reader), writer, permit, address.to_string()) => {}
+                }
+            });
+        }
+    }
+
+    /// The slots of the pool as they are now.
+    pub fn capacity(&self) -> Capacity {
+        self.pool.capacity()
+    }
+
+    /// Closes at once the connections of a runner that was revoked or changed, also during a run.
+    /// A runner that was changed connects again, with what the registry says now.
+    pub fn disconnect(&self, runner_id: i64) {
+        if let Some(token) = self.connected.lock().unwrap_or_else(PoisonError::into_inner).remove(&runner_id) {
+            token.cancel();
+        }
+    }
+
+    fn revocation_of(&self, runner_id: i64) -> CancellationToken {
+        self.connected.lock().unwrap_or_else(PoisonError::into_inner).entry(runner_id).or_default().child_token()
+    }
+
+    /// What the registry says of a runner now. `None`: it is revoked, or the registry cannot be
+    /// read, and then its connection is closed.
+    async fn registered(&self, runner_id: i64) -> Option<Model> {
+        match runners::by_id(&self.db, runner_id).await {
+            Ok(runner) => runner.filter(|runner| runner.revoked_at.is_none()),
+            Err(error) => {
+                tracing::error!("The registry of the runners cannot be read: {error}");
+                None
+            }
+        }
+    }
+
+    async fn caller<R, W>(&self, fingerprint: Option<Vec<u8>>, mut reader: R, mut writer: W, permit: tokio::sync::OwnedSemaphorePermit, address: String)
+    where
+        R: AsyncBufRead + Unpin,
+        W: AsyncWrite + Unpin,
+    {
+        let first = tokio::time::timeout(ANSWER_WAIT, async {
+            match fingerprint {
+                None => {
+                    self.enrol(&mut reader, &mut writer, &address).await;
+                    None
+                }
+                Some(fingerprint) => self.known(&fingerprint, &mut reader, &mut writer, &address).await,
+            }
+        })
+        .await;
+        drop(permit);
+        if let Ok(Some((runner, capabilities))) = first {
+            self.wait_for_a_run(runner, capabilities, reader, writer).await;
+        }
+    }
+
+    /// The only thing a caller without a certificate can do.
+    async fn enrol(&self, reader: &mut (impl AsyncBufRead + Unpin), writer: &mut (impl AsyncWrite + Unpin), address: &str) {
+        let Ok(FromRunner::Enrol { protocol_version, token, request_pem }) = wire::receive(reader).await else {
+            tracing::warn!("A caller of the runner endpoint without a certificate did not ask to enrol: {address}");
+            return;
+        };
+        let answer = if protocol_version != wire::PROTOCOL_VERSION {
+            tracing::warn!("A runner that asked to enrol speaks version {protocol_version} of the runner protocol, this server version {}: {address}", wire::PROTOCOL_VERSION);
+            refused("protocol_version", &format!("This server speaks version {} of the runner protocol.", wire::PROTOCOL_VERSION))
+        } else {
+            match runners::enrol(&self.db, &token, |runner_id| self.ca.sign_runner(&request_pem, runner_id)).await {
+                Ok(Some((runner, certificate))) => {
+                    tracing::info!("The runner \"{}\" enrolled from {address}", runner.name);
+                    FromOrchestrator::Enrolled(certificate_message(certificate))
+                }
+                Ok(None) => {
+                    tracing::warn!("An enrolment with a token that is unknown, used or expired was refused: {address}");
+                    refused("enrolment_refused", "The enrolment token is unknown, was used before, or is expired.")
+                }
+                Err(error) => {
+                    tracing::error!("An enrolment failed, and its token is used up: {address}: {error:#}");
+                    refused("enrolment_failed", "The enrolment failed. Create a new enrolment token for the runner.")
+                }
+            }
+        };
+        let _ = wire::send(writer, &answer).await;
+    }
+
+    /// The first message of a caller with a certificate. `None`: it is not a runner that may wait
+    /// for runs.
+    async fn known(&self, fingerprint: &[u8], reader: &mut (impl AsyncBufRead + Unpin), writer: &mut (impl AsyncWrite + Unpin), address: &str) -> Option<(Model, Vec<String>)> {
+        let runner = match runners::with_certificate(&self.db, fingerprint).await {
+            Ok(Some(runner)) => runner,
+            Ok(None) => {
+                tracing::warn!("A certificate that no runner has, or of a revoked runner, was refused: {address}");
+                return None;
+            }
+            Err(error) => {
+                tracing::error!("The registry of the runners cannot be read: {error}");
+                return None;
+            }
+        };
+        let Ok(FromRunner::Hello { protocol_version, executable_version, runtime_version, platform: _, capabilities }) = wire::receive(reader).await else {
+            tracing::warn!("The runner \"{}\" did not say who it is: {address}", runner.name);
+            return None;
+        };
+        if protocol_version != wire::PROTOCOL_VERSION {
+            tracing::warn!("The runner \"{}\" speaks version {protocol_version} of the runner protocol, this server version {}", runner.name, wire::PROTOCOL_VERSION);
+            let _ = wire::send(writer, &refused("protocol_version", &format!("This server speaks version {} of the runner protocol.", wire::PROTOCOL_VERSION))).await;
+            return None;
+        }
+        if let Err(error) = runners::seen(&self.db, runner.id, &executable_version, runtime_version.as_deref(), &capabilities).await {
+            tracing::error!("The registry of the runners cannot be written: {error}");
+            return None;
+        }
+        // A runner without the runtime can execute nothing, whatever it says it can.
+        Some((runner, if runtime_version.is_some() { capabilities } else { Vec::new() }))
+    }
+
+    /// The connection is a free slot of the pool until a run takes it, the runner goes away, or
+    /// it is revoked.
+    async fn wait_for_a_run<R, W>(&self, runner: Model, capabilities: Vec<String>, mut reader: R, mut writer: W)
+    where
+        R: AsyncBufRead + Unpin,
+        W: AsyncWrite + Unpin,
+    {
+        let revoked = self.revocation_of(runner.id);
+        // Read again: a change or a revocation stored before the line above closed nothing here.
+        let Some(runner) = self.registered(runner.id).await else {
+            return;
+        };
+        let slots = u32::try_from(runner.slots).unwrap_or(0);
+        let (assign, mut assigned) = oneshot::channel::<Job>();
+        let place = Runner { name: runner.name.clone(), tenant: runner.tenant_id, location: runner.location.clone(), capabilities, slots };
+        let Ok(number) = self.pool.connected(place, assign) else {
+            tracing::warn!("The runner \"{}\" opened more connections than its {slots} slots", runner.name);
+            let _ = wire::send(&mut writer, &refused("too_many_connections", "The runner has a connection for each of its slots already.")).await;
+            return;
+        };
+        let heartbeat_seconds = u32::try_from(self.heartbeat.as_secs()).unwrap_or(u32::MAX);
+        let mut alive = wire::send(&mut writer, &FromOrchestrator::Welcome { name: runner.name.clone(), slots, heartbeat_seconds }).await.is_ok();
+        while alive {
+            tokio::select! {
+                job = &mut assigned => {
+                    if let Ok((request, reply)) = job {
+                        let result = tokio::select! {
+                            result = remote::execute(reader, writer, request, &self.spool, self.report_max_bytes) => result,
+                            () = revoked.cancelled() => Err(Failure::RunnerLost),
+                        };
+                        let _ = reply.send(result);
+                    }
+                    return;
+                }
+                () = revoked.cancelled() => break,
+                () = tokio::time::sleep(self.heartbeat) => {
+                    alive = matches!(tokio::time::timeout(ANSWER_WAIT, self.heartbeat(&runner, &mut reader, &mut writer)).await, Ok(true));
+                }
+            }
+        }
+        // The connection is of no use any more. A run that took it in the meantime has no runner.
+        if self.pool.gone(number).is_none()
+            && let Ok((_, reply)) = assigned.await
+        {
+            let _ = reply.send(Err(Failure::RunnerLost));
+        }
+    }
+
+    /// One question to an idle runner. With its answer the runner may ask a new certificate.
+    /// `false`: the connection is of no use any more.
+    async fn heartbeat(&self, runner: &Model, reader: &mut (impl AsyncBufRead + Unpin), writer: &mut (impl AsyncWrite + Unpin)) -> bool {
+        if wire::send(writer, &FromOrchestrator::Ping).await.is_err() {
+            return false;
+        }
+        let Ok(FromRunner::Pong { renew }) = wire::receive(reader).await else {
+            return false;
+        };
+        // The message that closes the connections of a revoked or changed runner can be lost.
+        let same = |now: Model| (now.tenant_id, now.slots) == (runner.tenant_id, runner.slots) && now.location == runner.location;
+        if !self.registered(runner.id).await.is_some_and(same) {
+            tracing::info!("The runner \"{}\" was revoked or changed: its connection is closed", runner.name);
+            return false;
+        }
+        let Some(request_pem) = renew else {
+            return true;
+        };
+        let renewed = async {
+            let certificate = self.ca.sign_runner(&request_pem, runner.id)?;
+            anyhow::ensure!(runners::renew(&self.db, runner.id, &certificate).await?, "the runner was revoked");
+            Ok(certificate)
+        };
+        match renewed.await {
+            Ok(certificate) => {
+                tracing::info!("The certificate of the runner \"{}\" was renewed", runner.name);
+                wire::send(writer, &FromOrchestrator::Renewed(certificate_message(certificate))).await.is_ok()
+            }
+            Err(error) => {
+                tracing::warn!("The certificate of the runner \"{}\" was not renewed: {error:#}", runner.name);
+                false
+            }
+        }
+    }
+}

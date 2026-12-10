@@ -1,0 +1,50 @@
+# Rust build output
+/target
+
+# Local configuration and secrets
+config.json
+.env
+.env.*
+!.env.example
+*.key
+*.pem
+*.crt
+*.pfx
+*.p12
+
+# Editors and IDEs
+.vscode/
+.idea/
+.vs/
+.fleet/
+.zed/
+*.code-workspace
+*.swp
+*~
+.DS_Store
+Thumbs.db
+
+# Node / frontend (Vue, React, Angular, ...)
+node_modules/
+dist/
+build/
+.angular/
+.nuxt/
+.output/
+.next/
+.vite/
+.cache/
+coverage/
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+
+# Private planning notes (any letter case)
+[Pp][Ll][Aa][Nn].[Mm][Dd]
+[Pp][Ll][Aa][Nn]_*.[Mm][Dd]
+[Jj][Oo][Uu][Rr][Nn][Aa][Ll].[Mm][Dd]
+
+# Reports of tools/verify (host names, accounts)
+tools/verify/verify_report_*.txt
+__pycache__/

@@ -1,0 +1,39 @@
+// SPDX-FileCopyrightText: 2026 Alan Pipitone
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+use sea_orm::entity::prelude::*;
+
+/// A place outside the server that executes runs. It is known by its client certificate.
+#[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel)]
+#[sea_orm(schema_name = "alpha", table_name = "runners")]
+pub struct Model {
+    #[sea_orm(primary_key)]
+    pub id: i64,
+    pub name: String,
+    /// `None`: the shared pool, where runs of different tenants follow each other.
+    pub tenant_id: Option<i32>,
+    pub location: String,
+    pub slots: i32,
+    /// SHA-256 of the one-time token of the enrolment.
+    pub enrolment_token_sha256: Option<Vec<u8>>,
+    pub enrolment_expires_at: Option<DateTimeUtc>,
+    pub enrolment_used_at: Option<DateTimeUtc>,
+    /// Fingerprint of the client certificate, checked at every connection.
+    pub certificate_sha256: Option<Vec<u8>>,
+    pub certificate_expires_at: Option<DateTimeUtc>,
+    /// A renewed certificate, until the runner connects with it.
+    pub next_certificate_sha256: Option<Vec<u8>>,
+    pub next_certificate_expires_at: Option<DateTimeUtc>,
+    pub executable_version: Option<String>,
+    pub runtime_version: Option<String>,
+    pub capabilities: Vec<String>,
+    pub last_seen_at: Option<DateTimeUtc>,
+    pub created_by: Option<String>,
+    pub created_at: DateTimeUtc,
+    pub revoked_at: Option<DateTimeUtc>,
+}
+
+#[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
+pub enum Relation {}
+
+impl ActiveModelBehavior for ActiveModel {}
