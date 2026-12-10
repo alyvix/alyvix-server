@@ -101,9 +101,9 @@ json() { expect "$1" "$2" "$3" --header 'Content-Type: application/json' --data 
 # --- Files of this run ---------------------------------------------------------------------
 
 log "files of this run"
-# The database password, a file of root as the orchestrator asks; mktemp gives mode 0600.
+# The database password, a file of root with mode 0600, as the orchestrator asks.
 export DB_PASSWORD_FILE="$work/db-password"
-random > "$DB_PASSWORD_FILE"
+(umask 0077 && random > "$DB_PASSWORD_FILE")
 sudo chown root:root "$DB_PASSWORD_FILE"
 # Filled once the server and the runner exist. A bind mount keeps the file, so it is written in
 # place, never replaced.
