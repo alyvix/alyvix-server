@@ -11,6 +11,8 @@ config.json
 *.crt
 *.pfx
 *.p12
+# The public keys of the license service are part of the product.
+!/packaging/certs/**/public.pem
 
 # Editors and IDEs
 .vscode/
