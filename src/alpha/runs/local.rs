@@ -328,7 +328,7 @@ pub mod tests {
         let archive = testing::archive(testing::page("data:text/html,<title>ok</title><h1>ok</h1>")).await;
         let executed = execute(&place, &spool, request(archive, Duration::from_secs(120))).await.unwrap();
         assert_eq!((executed.finished.exit, executed.finished.error_code.as_deref()), (RunExit::Ok, None));
-        assert_eq!(executed.platform, Platform::Windows);
+        assert_eq!(executed.platform, if cfg!(windows) { Platform::Windows } else { Platform::Linux });
         assert!(!executed.runtime_version.is_empty());
         let report = executed.report.expect("a run writes its report");
         assert!(report.starts_with(&spool) && std::fs::metadata(&report).unwrap().len() > 0);
