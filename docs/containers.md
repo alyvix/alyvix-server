@@ -272,8 +272,9 @@ default filter. The new namespaces give no power over the host: they are owned b
 `no-new-privileges` still holds.
 
 On an Ubuntu host from 23.10 on, AppArmor may also restrict unprivileged user namespaces
-(`kernel.apparmor_restrict_unprivileged_userns`); the check of the workflow shows whether the
-sandbox starts on the runner machines of GitHub, which are such hosts.
+(`kernel.apparmor_restrict_unprivileged_userns`). On the Ubuntu 24.04 machines of the workflow
+the sandbox starts with the filter of the runner and does not start with the default filter of
+Docker; another host may differ, and the check script shows it.
 
 When the filter is updated, take the new default filter of Docker and add the same rule again.
 
