@@ -161,7 +161,10 @@ root.
 3. **The key of the signed tokens and the role mapping.** A new installation has no
    `mapping.json` and no `certs/jwt/public.pem`: until they are given, every request gets 401. Put
    them into the configuration volume with a one-time container, before the first start of the
-   server (here they are in `seed/etc/alyvix/`):
+   server (here they are in `seed/etc/alyvix/`). The two public keys of the license service go the
+   same way, as `seed/etc/alyvix/certs/alyvix/public.pem` and
+   `seed/etc/alyvix/certs/alyvix/signature/public.pem`: the image does not hold them, and without
+   them no license request can be made and no license is accepted.
 
    ```bash
    tar --create --file - --directory seed etc |
@@ -290,6 +293,11 @@ made for: it is bound to
 
 Keep the three for the life of the installation. A new container on the same volumes with the same
 host name keeps the license; the check of the workflow tries this.
+
+The server also needs the two public keys of the license service in
+`/etc/alyvix/certs/alyvix/` (`public.pem` encrypts the request, `signature/public.pem` checks the
+license). They are not in the image: put them into the configuration volume (step 3 of the first
+start).
 
 To ask for a license, stop the server and use one-time containers (see the next section):
 `docker compose run --rm --no-deps server --license-request` prints the request, and
