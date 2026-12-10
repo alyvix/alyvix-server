@@ -1,0 +1,29 @@
+# SPDX-FileCopyrightText: 2026 Alan Pipitone
+# SPDX-License-Identifier: AGPL-3.0-or-later
+
+# Added to compose.yaml by check.sh: the page that the test case opens, and an OpenTelemetry
+# collector that writes what it receives to a file of the host. Paths are relative to the folder
+# of compose.yaml, the project folder.
+
+services:
+  # A static page inside the Compose network: the check reaches no public site.
+  site:
+    image: ${ALYVIX_RUNNER_IMAGE:-alyvix-runner:latest}
+    entrypoint: [python3, -m, http.server, --directory, /site, "8080"]
+    read_only: true
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    volumes:
+      - ./check/site:/site:ro
+
+  otel-collector:
+    image: otel/opentelemetry-collector-contrib:0.166.0
+    command: [--config=/etc/otelcol-check/config.yaml]
+    read_only: true
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    volumes:
+      - ./check/otel-collector.yaml:/etc/otelcol-check/config.yaml:ro
+      - ${CHECK_OTEL_DIR:?the folder where the collector writes}:/otel-out

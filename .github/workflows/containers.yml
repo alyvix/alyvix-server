@@ -1,0 +1,149 @@
+# SPDX-FileCopyrightText: 2026 Alan Pipitone
+# SPDX-License-Identifier: AGPL-3.0-or-later
+
+# The container deployment: the Helm chart is linted and rendered, the two images are built, and
+# the Compose deployment is started and checked end to end by packaging/container/check/check.sh
+# (enrolment of a runner, a scheduled run on it, its measures in an OpenTelemetry collector).
+# Nothing is published.
+#
+# The build needs two things next to the folder of this repository:
+#   alyvix-alpha                 the runtime, from the branch `alpha` of the public repository
+#                                `alyvix/alyvix`
+#   siwuerthphoenix-timeperiod   the private crate `timeperiod`, cloned with a read-only token
+#                                kept in the secrets of this repository:
+#     TIMEPERIOD_GIT_TOKEN  the token
+#     TIMEPERIOD_GIT_USER   the user name that goes with it; leave it out for a repository
+#                           access token of Bitbucket, whose user name is always `x-token-auth`
+# The crate is compiled into the executable on the machine of the job; it is never part of the
+# build context of an image.
+#
+# One more secret, optional:
+#   ALYVIX_CHECK_LICENSE_BUNDLE  base64 of the .tar.gz of a license made for the host name
+#                                `alyvix-server` (docs/containers.md, "The license"). Without it
+#                                the scheduler starts no run: the check leaves out the scheduled
+#                                runs and says so with a warning.
+#
+# The job is long (a release build and two images), so it starts only when the container files
+# change, or by hand.
+
+name: Containers
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - packaging/**
+      - .github/workflows/containers.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: containers-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  chart:
+    name: Helm chart
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Lint and render the chart
+        # Helm comes with the image of the runner machine.
+        run: |
+          helm version
+          helm lint --strict packaging/helm/alyvix --values packaging/helm/alyvix/ci/two-runners-values.yaml
+          helm template alyvix packaging/helm/alyvix --values packaging/helm/alyvix/ci/two-runners-values.yaml
+
+  compose:
+    name: Images and Compose check
+    runs-on: ubuntu-24.04
+    # The first run compiles OpenCV and Tesseract for the runtime.
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: alyvix-server
+      - name: Get the runtime
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: alyvix/alyvix
+          ref: alpha
+          path: alyvix-alpha
+      - name: Get the timeperiod crate
+        env:
+          TIMEPERIOD_GIT_TOKEN: ${{ secrets.TIMEPERIOD_GIT_TOKEN }}
+          TIMEPERIOD_GIT_USER: ${{ secrets.TIMEPERIOD_GIT_USER }}
+        run: |
+          if [ -z "$TIMEPERIOD_GIT_TOKEN" ]; then
+            echo "::error::The secret TIMEPERIOD_GIT_TOKEN is not set. See the top of this workflow file."
+            exit 1
+          fi
+          # The credentials go through a helper that reads the environment, so they are never
+          # part of a command line or of the saved configuration of the clone. The empty helper
+          # comes first: it takes away the helpers of the machine.
+          git -c credential.helper= -c credential.helper='!f() { echo "username=${TIMEPERIOD_GIT_USER:-x-token-auth}"; echo "password=${TIMEPERIOD_GIT_TOKEN}"; }; f' \
+            clone --quiet --depth 1 --branch develop \
+            https://bitbucket.org/siwuerthphoenix/timeperiod.git siwuerthphoenix-timeperiod
+      - name: Install the system libraries the build needs
+        # Sound and window libraries come in with the RDP client of the server; the server itself
+        # sets access lists on its files with libacl.
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends \
+            pkg-config libasound2-dev libopus-dev libwayland-dev libxkbcommon-dev libsqlite3-dev libacl1-dev
+      - name: Install the Rust toolchain
+        run: rustup toolchain install stable --no-self-update --profile minimal && rustup default stable
+      - name: Build the executable
+        working-directory: alyvix-server
+        run: |
+          cargo build --release --locked
+          echo "== shared libraries the executable needs"
+          ldd target/release/alyvix-server
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Keep the libraries that Conan built
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.conan2/p
+          key: conan-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('alyvix-alpha/native/conan/**', 'alyvix-alpha/native/crates/alyvix-vision-sys/build.rs') }}
+      - name: Build the wheel of the runtime
+        # The build of the package installs Conan by itself.
+        run: python -m pip wheel ./alyvix-alpha --no-deps --wheel-dir "$RUNNER_TEMP/context/wheels"
+
+      - name: Prepare the build context of the images
+        # Only the files the Dockerfile copies: no source code, no private crate.
+        run: |
+          context="$RUNNER_TEMP/context"
+          install --mode 0755 alyvix-server/target/release/alyvix-server "$context/alyvix-server"
+          cp alyvix-server/packaging/container/entrypoint.sh alyvix-server/packaging/container/runner.json "$context/"
+          find "$context" -type f -printf '%M %s %P\n'
+      - name: Build the images
+        run: |
+          for target in server runner; do
+            docker build --file alyvix-server/packaging/container/Dockerfile --target "$target" \
+              --tag "alyvix-$target:latest" "$RUNNER_TEMP/context"
+          done
+          docker image ls 'alyvix-*'
+
+      - name: Get the license of the check
+        env:
+          LICENSE_BUNDLE: ${{ secrets.ALYVIX_CHECK_LICENSE_BUNDLE }}
+        run: |
+          if [ -z "$LICENSE_BUNDLE" ]; then
+            echo "::warning::The secret ALYVIX_CHECK_LICENSE_BUNDLE is not set: the check leaves out the scheduled runs. See the top of this workflow file."
+            exit 0
+          fi
+          (umask 0077 && base64 --decode <<< "$LICENSE_BUNDLE" > "$RUNNER_TEMP/license.tar.gz")
+          echo "ALYVIX_CHECK_LICENSE_BUNDLE=$RUNNER_TEMP/license.tar.gz" >> "$GITHUB_ENV"
+      - name: Start the Compose deployment and check it end to end
+        working-directory: alyvix-server
+        run: bash packaging/container/check/check.sh

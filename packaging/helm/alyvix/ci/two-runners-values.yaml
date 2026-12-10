@@ -1,0 +1,19 @@
+# SPDX-FileCopyrightText: 2026 Alan Pipitone
+# SPDX-License-Identifier: AGPL-3.0-or-later
+
+# Values for `helm lint` and `helm template` in the workflow. Only names of Secrets and
+# ConfigMaps: none of them exists.
+server:
+  database:
+    host: postgres.example.internal
+    passwordSecret: alyvix-db-password
+    rootCertSecret: alyvix-db-root-cert
+runner:
+  authorityConfigMap: alyvix-authority
+runners:
+  - name: rome-1
+    tenant: rome
+    tokenSecret: alyvix-runner-rome-1
+  - name: milan-1
+    tenant: milan
+    tokenSecret: alyvix-runner-milan-1

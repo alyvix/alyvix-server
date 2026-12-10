@@ -1,0 +1,160 @@
+# SPDX-FileCopyrightText: 2026 Alan Pipitone
+# SPDX-License-Identifier: AGPL-3.0-or-later
+
+{{- $fullname := include "alyvix.fullname" . }}
+{{- $database := .Values.server.database }}
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: {{ $fullname }}-config
+  labels:
+    {{- include "alyvix.labels" . | nindent 4 }}
+spec:
+  {{- include "alyvix.claim" .Values.server.persistence.config | nindent 2 }}
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: {{ $fullname }}-state
+  labels:
+    {{- include "alyvix.labels" . | nindent 4 }}
+spec:
+  {{- include "alyvix.claim" .Values.server.persistence.state | nindent 2 }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $fullname }}-server
+  labels:
+    {{- include "alyvix.labels" . | nindent 4 }}
+    app.kubernetes.io/component: server
+spec:
+  type: {{ .Values.server.service.type }}
+  selector:
+    {{- include "alyvix.selector" . | nindent 4 }}
+    app.kubernetes.io/component: server
+  ports:
+    - name: https
+      port: 8443
+      targetPort: https
+    # For the runners only.
+    - name: runners
+      port: 7444
+      targetPort: runners
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ $fullname }}-server
+  labels:
+    {{- include "alyvix.labels" . | nindent 4 }}
+    app.kubernetes.io/component: server
+spec:
+  # One server for each installation: the orchestrator owns its volumes, and two copies must
+  # never run at the same time, not even during an update.
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      {{- include "alyvix.selector" . | nindent 6 }}
+      app.kubernetes.io/component: server
+  template:
+    metadata:
+      labels:
+        {{- include "alyvix.selector" . | nindent 8 }}
+        app.kubernetes.io/component: server
+    spec:
+      # The license is bound to this host name.
+      hostname: {{ .Values.server.hostname }}
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      # No fsGroup: the password file must stay root's with mode 0400, and the orchestrator sets
+      # the owner and the mode of its own files.
+      securityContext:
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: server
+          image: "{{ .Values.image.server.repository }}:{{ .Values.image.server.tag }}"
+          imagePullPolicy: {{ .Values.image.server.pullPolicy }}
+          # The orchestrator runs as root and starts the web server as alyvix-web. Only the
+          # capabilities it uses: SYS_PTRACE to find the process on the other end of a loopback
+          # connection, CHOWN, FOWNER and DAC_OVERRIDE for the files of both services, SETUID and
+          # SETGID to start the web server as its own user.
+          securityContext:
+            runAsUser: 0
+            runAsGroup: 0
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: [ALL]
+              add: [CHOWN, DAC_OVERRIDE, FOWNER, SETGID, SETUID, SYS_PTRACE]
+          env:
+            - name: ALYVIX_SERVER__PORT
+              value: "8443"
+            - name: ALYVIX_SERVER__LOG_LEVEL
+              value: {{ .Values.server.logLevel | quote }}
+            - name: ALYVIX_SERVER__DATABASE__HOST
+              value: {{ required "server.database.host is required" $database.host | quote }}
+            - name: ALYVIX_SERVER__DATABASE__PORT
+              value: {{ $database.port | quote }}
+            - name: ALYVIX_SERVER__DATABASE__NAME
+              value: {{ $database.name | quote }}
+            - name: ALYVIX_SERVER__DATABASE__USERNAME
+              value: {{ $database.username | quote }}
+            - name: ALYVIX_SERVER__DATABASE__SSL_ROOT_CERT
+              value: /etc/alyvix-db/root.crt
+            - name: ALYVIX_ALPHA__ENABLED
+              value: "true"
+            - name: ALYVIX_ALPHA__RUNNER__LISTEN
+              value: "0.0.0.0:7444"
+          ports:
+            - name: https
+              containerPort: 8443
+            - name: runners
+              containerPort: 7444
+          readinessProbe:
+            tcpSocket:
+              port: https
+            periodSeconds: 10
+          {{- with .Values.server.resources }}
+          resources:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          volumeMounts:
+            - name: config
+              mountPath: /etc/alyvix
+            - name: state
+              mountPath: /var/lib/alyvix
+            - name: db-password
+              mountPath: /run/secrets
+              readOnly: true
+            - name: db-root-cert
+              mountPath: /etc/alyvix-db
+              readOnly: true
+      volumes:
+        - name: config
+          persistentVolumeClaim:
+            claimName: {{ $fullname }}-config
+        - name: state
+          persistentVolumeClaim:
+            claimName: {{ $fullname }}-state
+        # The orchestrator refuses a password file that is not root's with mode 0400 or 0600.
+        - name: db-password
+          secret:
+            secretName: {{ required "server.database.passwordSecret is required" $database.passwordSecret }}
+            defaultMode: 0400
+            items:
+              - key: password
+                path: alyvix_db_password
+        - name: db-root-cert
+          secret:
+            secretName: {{ required "server.database.rootCertSecret is required" $database.rootCertSecret }}
+            defaultMode: 0444
+            items:
+              - key: root.crt
+                path: root.crt

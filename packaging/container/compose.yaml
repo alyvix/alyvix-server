@@ -1,0 +1,135 @@
+# SPDX-FileCopyrightText: 2026 Alan Pipitone
+# SPDX-License-Identifier: AGPL-3.0-or-later
+
+# Alyvix Server in containers: PostgreSQL 18 with TLS, the server, and one runner. How to build
+# the images, prepare the files and enrol the runner: docs/containers.md.
+#
+# Files of the host that this file mounts, given as variables:
+#   DB_PASSWORD_FILE   the database password; owner root, mode 0600 or 0400
+#   AUTHORITY_FILE     the certificate of the internal authority of the server
+#                      (/var/lib/alyvix/certs/internal/ca.crt in the server container)
+#   RUNNER_TOKEN_FILE  the one-time enrolment token of the runner; owner 10001, mode 0400
+
+name: alyvix
+
+services:
+  # Makes the certificates of PostgreSQL once, with the host name of the database service.
+  pg-tls-init:
+    image: ${ALYVIX_SERVER_IMAGE:-alyvix-server:latest}
+    hostname: postgres
+    entrypoint: [bash, /alyvix/pg-tls-init.sh]
+    network_mode: none
+    volumes:
+      - pgtls:/pgtls
+      - ./pg-tls-init.sh:/alyvix/pg-tls-init.sh:ro
+
+  postgres:
+    image: postgres:18.7
+    restart: unless-stopped
+    depends_on:
+      pg-tls-init:
+        condition: service_completed_successfully
+    environment:
+      POSTGRES_USER: alyvix
+      # The official image reads the file as root at its start.
+      POSTGRES_PASSWORD_FILE: /run/secrets/alyvix_db_password
+    secrets:
+      - alyvix_db_password
+    command:
+      - -c
+      - ssl=on
+      - -c
+      - ssl_cert_file=/pgtls/server.crt
+      - -c
+      - ssl_key_file=/pgtls/server.key
+      - -c
+      - hba_file=/pgtls/pg_hba.conf
+    volumes:
+      - pgtls:/pgtls:ro
+      - pgdata:/var/lib/postgresql
+    healthcheck:
+      test: [CMD, pg_isready, --username, alyvix]
+      interval: 2s
+      retries: 60
+
+  server:
+    image: ${ALYVIX_SERVER_IMAGE:-alyvix-server:latest}
+    restart: unless-stopped
+    # The license is bound to the host name and to the server id of /etc/alyvix.
+    hostname: alyvix-server
+    init: true
+    # Only what the orchestrator uses. SYS_PTRACE: it finds out which process is on the other end
+    # of a loopback connection by reading /proc/<pid>/fd and /proc/<pid>/exe, and for a process of
+    # another user (the web server) the kernel allows that only with this capability. CHOWN,
+    # FOWNER and DAC_OVERRIDE: it sets the owner and the mode of the files of both services.
+    # SETUID and SETGID: the entry point starts the web server as its own user. Never start this
+    # container with the process namespace of the host (pid: host).
+    cap_drop: [ALL]
+    cap_add: [CHOWN, DAC_OVERRIDE, FOWNER, SETGID, SETUID, SYS_PTRACE]
+    security_opt:
+      - no-new-privileges:true
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      ALYVIX_SERVER__PORT: "8443"
+      ALYVIX_SERVER__LOG_LEVEL: ${ALYVIX_LOG_LEVEL:-error}
+      ALYVIX_SERVER__DATABASE__HOST: postgres
+      ALYVIX_SERVER__DATABASE__USERNAME: alyvix
+      ALYVIX_SERVER__DATABASE__SSL_ROOT_CERT: /pgtls/root.crt
+      ALYVIX_ALPHA__ENABLED: "true"
+      ALYVIX_ALPHA__RUNNER__LISTEN: 0.0.0.0:7444
+    secrets:
+      - alyvix_db_password
+    volumes:
+      - pgtls:/pgtls:ro
+      # Configuration: config.json, mapping.json, the JWT key, the server id.
+      - alyvix-config:/etc/alyvix
+      # State: the master key and the secrets store, the license and its local key, the key of
+      # the internal authority (sealed in the store). Protect and back up this volume.
+      - alyvix-state:/var/lib/alyvix
+    ports:
+      # HTTPS of the web server. The runner endpoint (7444) stays inside the Compose network.
+      - "127.0.0.1:8443:8443"
+
+  runner:
+    image: ${ALYVIX_RUNNER_IMAGE:-alyvix-runner:latest}
+    # The first start ends with an error when the server cannot be reached yet.
+    restart: unless-stopped
+    read_only: true
+    cap_drop: [ALL]
+    # The filter is the default one of Docker plus what the sandbox of the browser needs.
+    security_opt:
+      - no-new-privileges:true
+      - seccomp=runner-seccomp.json
+    # The browser keeps its shared memory here.
+    shm_size: 1gb
+    tmpfs:
+      # The folders of the runs.
+      - /tmp:mode=1777
+    environment:
+      ALYVIX_RUNNER_ORCHESTRATOR: server:7444
+    secrets:
+      - alyvix_authority
+      - alyvix_runner_token
+    volumes:
+      # The key and the certificate of the runner, and the Python packages of the test cases.
+      - runner-state:/var/lib/alyvix-runner
+
+volumes:
+  pgtls:
+  pgdata:
+  alyvix-config:
+  alyvix-state:
+  runner-state:
+
+secrets:
+  # Compose mounts the files of the host as they are: the owner and the mode of the host file
+  # are the ones the container sees.
+  alyvix_db_password:
+    file: ${DB_PASSWORD_FILE:?the file of the database password}
+  # Not a secret: a file the runner must read and nobody may change.
+  alyvix_authority:
+    file: ${AUTHORITY_FILE:?the certificate of the internal authority of the server}
+  alyvix_runner_token:
+    file: ${RUNNER_TOKEN_FILE:?the file of the enrolment token of the runner}

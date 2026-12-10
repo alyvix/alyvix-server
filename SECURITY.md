@@ -590,6 +590,32 @@ The package installs:
 Recommended: mount `/proc` with `hidepid=invisible`, so agents cannot see each other's processes
 (the orchestrator is root and still sees everything), and keep the agents' homes at mode `0700`.
 
+### Containers
+
+The images, `compose.yaml` and the Helm chart are described in
+[docs/containers.md](docs/containers.md). Their rules:
+
+- **Server container.** The orchestrator runs as root and starts the web server as `alyvix-web`
+  with no capability. The container drops every capability and adds back only `CHOWN`,
+  `DAC_OVERRIDE`, `FOWNER`, `SETGID`, `SETUID` and `SYS_PTRACE` (see
+  [section 5](#5-the-orchestrators-internal-endpoint)), with `no-new-privileges`. It never shares
+  the process namespace of the host.
+- **Secrets as files only.** The database password (`server.database.password_file`, root, `0400`
+  or `0600`) and the enrolment token of a runner come from mounted secret files, never from the
+  environment. In Kubernetes the password Secret uses `defaultMode: 0400` and the server pod has
+  no `fsGroup`, which would open the file to a group. No value of the Helm chart holds a secret.
+- **The state volume** (`/var/lib/alyvix`) holds the raw master key: whoever reads it, or a backup
+  of it, can decrypt every secret. The configuration volume holds the server id, to which the
+  license is bound together with the host name of the container.
+- **Runner containers.** User 10001, no capability, `no-new-privileges`, a read-only root file
+  system, no listening port and no database address. Each runner is one row of the registry with
+  its own one-time token and its own volume, and serves one tenant; a runner is never scaled with
+  copies. Its filter of system calls is the default one of Docker plus `chroot`, `clone`, `setns`
+  and `unshare`, so that the browser keeps its sandbox without `CAP_SYS_ADMIN`.
+- **One-time admin commands** (`--new-master-key`, `--import-secrets`, …) run in a container on
+  the volumes of the server, after the server container is stopped: such a container cannot see
+  whether the orchestrator of another container runs.
+
 ## 13. Logging
 
 - Each service writes its errors to the `log` table and, while the database cannot be reached, to
@@ -699,6 +725,10 @@ Passphrases are read with a hidden prompt, never from the command line.
    with `hidepid=invisible`, keep the agents' homes `0700`.
 7. Export the secrets (`--export-secrets`) and keep the file and its passphrase in two safe places.
 
+In containers the steps are in [docs/containers.md](docs/containers.md#first-start-step-by-step):
+the password comes from `server.database.password_file` instead of steps 3 and 5, and the state
+volume is protected and backed up like the master key it holds.
+
 ## 18. Limits and open items
 
 - **Administrators and root can read everything.** They can stop the orchestrator, read the master
@@ -740,3 +770,6 @@ Passphrases are read with a hidden prompt, never from the command line.
   account on port 443, DPAPI machine scope, RDP over TLS/NLA). The Linux checks (`tools/verify/
   verify_linux.sh`: POSIX ACLs, `/proc` peer lookup, the web server unit, `hidepid`, `xrdp.ini`)
   must be run on the target Linux machines before production use.
+- **Containers**: the Compose deployment is checked end to end by the workflow `containers.yml`;
+  the Helm chart is only linted and rendered, never installed in a cluster yet. What else is not
+  tried is listed in [docs/containers.md](docs/containers.md#what-the-workflow-checks).

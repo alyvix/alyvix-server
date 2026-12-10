@@ -1,0 +1,8 @@
+{
+  "authority_file": "/run/secrets/alyvix_authority",
+  "token_file": "/run/secrets/alyvix_runner_token",
+  "state_dir": "/var/lib/alyvix-runner",
+  "runtime_home": "/opt/alyvix/runtime/bin",
+  "browsers": "/opt/alyvix/browsers",
+  "work_dir": "/tmp/alyvix-runs"
+}

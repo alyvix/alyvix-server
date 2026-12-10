@@ -296,6 +296,15 @@ Linux: the package installs [alyvix-orchestrator.service](packaging/linux/alyvix
 Before the first start: enable TLS on PostgreSQL and fill `config.json` (see the
 [installation checklist](SECURITY.md#17-installation-checklist)).
 
+## Containers
+
+Two images come from [packaging/container/Dockerfile](packaging/container/Dockerfile) with the same
+executable: `alyvix-server` (the orchestrator and the web server) and `alyvix-runner` (a runner with
+the runtime and its browser). [compose.yaml](packaging/container/compose.yaml) starts PostgreSQL 18
+with TLS, the server and one runner; the Helm chart is in [packaging/helm/alyvix](packaging/helm/alyvix/README.md).
+How to build, configure and start them, how a runner is enrolled, which volumes to protect and what
+the workflow `containers.yml` checks: [docs/containers.md](docs/containers.md).
+
 ## Building
 
 The timeperiods are evaluated in-process by the `timeperiod` crate, kept in the private Würth Phoenix repository [siwuerthphoenix/timeperiod](https://bitbucket.org/siwuerthphoenix/timeperiod) (branch `develop`).
@@ -411,6 +420,7 @@ The reading rule is always the same: **routes in `src/api`**, **JSON bodies in `
 - [Data, logs, and cleanup](docs/data.md) — tables, `lax.rs`, `legacy.rs`, cleaner.
 - [Measures, NATS, OpenTelemetry, license, and blocking code](docs/integrations.md) — publication, timeperiod evaluation, `spawn_blocking`.
 - [The new test cases](docs/alpha.md) — the switch `alpha.enabled`, `src/alpha`, the capabilities of the machine, `/alpha/v1`, the schema `alpha` of the database and its tests.
+- [Containers](docs/containers.md) — the two images, Compose, the Helm chart, enrolment of a runner container, volumes, capabilities, the filter of the browser sandbox, what the workflow checks.
 
 OpenAPI and Swagger UI (no authentication): `/v6/openapi.json` and `/v6/apidocs`.
 

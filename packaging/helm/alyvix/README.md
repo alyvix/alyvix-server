@@ -1,0 +1,96 @@
+<!--
+SPDX-FileCopyrightText: 2026 Alan Pipitone
+SPDX-License-Identifier: AGPL-3.0-or-later
+-->
+
+# Helm chart of Alyvix Server
+
+This chart runs Alyvix Server and its runners in Kubernetes, with the two images of
+`packaging/container/Dockerfile`. How the images are built, and what each rule below protects, is
+in [docs/containers.md](../../../docs/containers.md).
+
+**This chart has not been installed in a cluster yet.** The workflow only checks it with
+`helm lint` and `helm template`. The Compose deployment of `packaging/container` is the one that
+is tried end to end.
+
+## What it makes
+
+- One server Deployment with **one replica** and the strategy `Recreate`: two orchestrators must
+  never use the same volumes, not even for a moment during an update. Its two volumes are
+  `/etc/alyvix` (configuration) and `/var/lib/alyvix` (state).
+- One Service for the server, with port 8443 (HTTPS) and port 7444 (the runner endpoint).
+- For **each entry of `runners`**: one Deployment with **one replica** and its own volume.
+
+### Why one workload for each runner
+
+A runner of Alyvix is a row of the runner registry. It has its own one-time enrolment token, and
+after enrolment its own key and certificate, which are kept in its volume. Two copies of the same
+runner would share or fight over that identity, so a runner can never be scaled with `replicas`.
+To add capacity, register a new runner (`POST /alpha/v1/super-admin/runners`), create the Secret
+with its token, and add one entry to the list. A runner serves one tenant; the tenant and the
+number of slots are set in the registry, and the `tenant` of the list is only a note for the
+reader (it becomes an annotation).
+
+```yaml
+runners:
+  - name: rome-1                       # the name in the registry, a DNS label
+    tenant: rome                       # for the reader only
+    tokenSecret: alyvix-runner-rome-1  # an existing Secret, key `token`
+```
+
+## No secret in the values
+
+No value of the chart holds a secret: the values only name Secrets and ConfigMaps that you
+create before the installation.
+
+| Value | Kind | Key | Content |
+| --- | --- | --- | --- |
+| `server.database.passwordSecret` | Secret | `password` | the password of the database user |
+| `server.database.rootCertSecret` | Secret | `root.crt` | the CA certificate of PostgreSQL |
+| `runners[].tokenSecret` | Secret | `token` | the one-time enrolment token of that runner |
+| `runner.authorityConfigMap` | ConfigMap | `ca.crt` | `/var/lib/alyvix/certs/internal/ca.crt` of the server |
+
+The authority certificate exists only after the first start of the server, so the order is:
+
+1. Create the two database Secrets and install the chart with `runners: []`.
+2. Copy the authority certificate out of the server pod into the ConfigMap.
+3. Register each runner in the API, store its token in its Secret, add it to `runners`, and
+   upgrade the release.
+
+The token is worth nothing once the runner has enrolled, but keep its Secret: the pod needs it to
+start.
+
+## Rules the chart keeps
+
+- **Password file.** The Secret is mounted with `defaultMode: 0400`, and the server pod has **no
+  `fsGroup`**, so the file belongs to root and nobody else can read it. The orchestrator refuses
+  any other owner or mode. The password never goes into an environment variable.
+- **Server capabilities.** The container runs as root (the orchestrator) with every capability
+  dropped and only `CHOWN`, `DAC_OVERRIDE`, `FOWNER`, `SETGID`, `SETUID` and `SYS_PTRACE` added,
+  and with `allowPrivilegeEscalation: false`. The web server runs as `alyvix-web` with no
+  capability. Never give the pod the process namespace of the node (`hostPID`).
+- **Runners.** User 10001, no capability, no privilege escalation, a read-only root file system,
+  no listening port and no database address. `fsGroup: 10001` makes the state volume writable for
+  the runner, with `fsGroupChangePolicy: OnRootMismatch`.
+- **No service account token** is mounted in any pod.
+
+## License and host name
+
+The license of the server is bound to its host name (`server.hostname`), to the server id in the
+configuration volume and to the local key in the state volume. Keep the three for the life of the
+installation. Without a valid license no scheduled run starts.
+
+## The filter of the runners
+
+With the filter `RuntimeDefault` the browser cannot start its sandbox, and the runtime then
+starts it without one and logs that. To keep the sandbox, copy
+`packaging/container/runner-seccomp.json` to `<kubelet root>/seccomp/alyvix/runner-seccomp.json`
+on every node that may run a runner (usually `/var/lib/kubelet/seccomp/`). This is the default
+`runner.seccompProfile`; a pod whose filter file is missing on its node does not start.
+
+## Checking the chart
+
+```bash
+helm lint --strict packaging/helm/alyvix --values packaging/helm/alyvix/ci/two-runners-values.yaml
+helm template alyvix packaging/helm/alyvix --values packaging/helm/alyvix/ci/two-runners-values.yaml
+```

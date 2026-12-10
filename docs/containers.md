@@ -1,0 +1,376 @@
+<!--
+SPDX-FileCopyrightText: 2026 Alan Pipitone
+SPDX-License-Identifier: AGPL-3.0-or-later
+-->
+
+# Alyvix Server in containers
+
+Back to the [README](../README.md).
+
+Alyvix Server ships as two container images, built from one file
+([packaging/container/Dockerfile](../packaging/container/Dockerfile)) with the same executable:
+
+| Image | Target | What runs in it |
+| --- | --- | --- |
+| `alyvix-server` | `server` | The orchestrator as root and the web server as `alyvix-web`, two processes of one container, as the two systemd units on a host. No Python and no browser. |
+| `alyvix-runner` | `runner` | The role `alyvix-server --runner` as user 10001, the runtime in its own virtual environment, its browser and a fixed font set. |
+
+Two ways to start them:
+
+- **Compose**: [packaging/container/compose.yaml](../packaging/container/compose.yaml), with
+  PostgreSQL 18 with TLS, the server and one runner. This is the deployment that the workflow
+  `containers.yml` starts and checks end to end.
+- **Kubernetes**: the Helm chart [packaging/helm/alyvix](../packaging/helm/alyvix/README.md). It is
+  linted and rendered by the workflow, but it has not been installed in a cluster yet.
+
+The rules that stay the same everywhere:
+
+- The database password and the enrolment token of a runner come only from mounted files, never
+  from the environment.
+- The server drops every capability and adds back only six (see [Capabilities](#capabilities)),
+  with `no-new-privileges`.
+- A runner is an unprivileged user with no capability, no listening port and no database address.
+- A runner serves one tenant. Each runner is one row of the runner registry, with its own one-time
+  token and its own volume.
+- The orchestrator never starts a program from a path that a configuration value chooses.
+
+## The Compose deployment
+
+```mermaid
+flowchart LR
+    admin["Administrator (browser or API client)"]
+    subgraph host["Host"]
+        files["Files of the host:<br/>DB_PASSWORD_FILE<br/>AUTHORITY_FILE<br/>RUNNER_TOKEN_FILE"]
+        subgraph network["Compose network"]
+            postgres["postgres<br/>PostgreSQL 18, TLS only"]
+            subgraph server["server (alyvix-server image)"]
+                orchestrator["alyvix-server --orchestrator<br/>root, six capabilities"]
+                web["alyvix-server --webserver<br/>alyvix-web, no capability"]
+            end
+            runner["runner (alyvix-runner image)<br/>alyvix-server --runner, user 10001"]
+            otel["OpenTelemetry collector<br/>(yours, or the one of the check)"]
+        end
+        subgraph volumes["Named volumes"]
+            config["alyvix-config: /etc/alyvix"]
+            state["alyvix-state: /var/lib/alyvix"]
+            rstate["runner-state: /var/lib/alyvix-runner"]
+            pg["pgtls, pgdata"]
+        end
+    end
+
+    admin -->|"HTTPS 127.0.0.1:8443"| web
+    web -->|"loopback HTTPS 7443, caller checked in /proc"| orchestrator
+    orchestrator -->|"TLS, verify-full"| postgres
+    web -->|"TLS, verify-full"| postgres
+    runner -->|"TLS 1.3 to server:7444, dials out only"| orchestrator
+    orchestrator -->|"OTLP/HTTP traces and gauges"| otel
+    files -.->|"secrets mounted in /run/secrets"| server
+    files -.->|"secrets mounted in /run/secrets"| runner
+    config -.- server
+    state -.- server
+    rstate -.- runner
+    pg -.- postgres
+```
+
+_The containers of `compose.yaml`. Only port 8443 of the web server is published, on the loopback
+address of the host; the runner endpoint (7444) and the database stay inside the Compose network.
+Dotted lines are mounts._
+
+The service `pg-tls-init` runs once before PostgreSQL: it makes the certificates of the database
+with `alyvix-server --db-tls-init`, under the host name `postgres`, and an access file that allows
+TLS connections only (`hostssl ... scram-sha-256`, `hostnossl ... reject`).
+
+## Building the images
+
+Nothing is compiled inside an image. The executable and the wheel of the runtime are built on
+Ubuntu 24.04, the base of both images, so that the C and C++ libraries they need are the same.
+
+```bash
+# Next to this repository: alyvix-alpha (the runtime) and siwuerthphoenix-timeperiod (see the
+# README, "Building").
+(cd alyvix-server && cargo build --release --locked)
+python3 -m pip wheel ./alyvix-alpha --no-deps --wheel-dir context/wheels
+
+# The build context holds only the files the Dockerfile copies.
+install --mode 0755 alyvix-server/target/release/alyvix-server context/alyvix-server
+cp alyvix-server/packaging/container/entrypoint.sh alyvix-server/packaging/container/runner.json context/
+
+docker build --file alyvix-server/packaging/container/Dockerfile --target server --tag alyvix-server:latest context
+docker build --file alyvix-server/packaging/container/Dockerfile --target runner --tag alyvix-runner:latest context
+```
+
+- **The private crate `timeperiod` is compiled into the executable on the build machine.** Its
+  sources are never part of a build context, of an image layer or of any file of the images.
+- The wheel is mounted for one step of the build only (`RUN --mount=type=bind`), so it is in no
+  layer. The runtime is installed from it into `/opt/alyvix/runtime`, then
+  `alyvix browsers install --with-deps` adds the browser and the system packages it needs, in
+  `/opt/alyvix/browsers`. Every user may read `/opt/alyvix`; only root may change it.
+- **Fonts.** The runner image has `fonts-dejavu-core`, `fonts-liberation`, `fonts-noto-core` and
+  `fonts-noto-color-emoji`, and the fonts that the browser installer adds. A screenshot does not
+  depend on the fonts of the host. The versions are the ones of Ubuntu 24.04 on the day of the
+  build: they are not pinned.
+- Both images use the BuildKit syntax (`COPY --chmod`, `RUN --mount`), which `docker build` uses
+  by default.
+
+## Configuration
+
+The server takes its settings from the `ALYVIX_*` variables of `compose.yaml` (see the README,
+"Configuration"). The entry point writes a minimal `/etc/alyvix/config.json` at the first start,
+with only `server.database.password_file`, because that key is never read from the environment.
+The file stays in the configuration volume and the orchestrator may change its owner and mode at
+every start, so **do not mount `config.json` read-only**: the orchestrator would log `Unable to
+protect` at every start.
+
+The runner takes its settings from `/etc/alyvix/runner.json` of the image
+([packaging/container/runner.json](../packaging/container/runner.json)) and
+`ALYVIX_RUNNER_ORCHESTRATOR` (the address of the runner endpoint, `server:7444` in Compose). The
+keys are described in [docs/alpha.md](alpha.md#on-the-machine-of-the-runner).
+
+`compose.yaml` mounts three files of the host, which you name with variables:
+
+| Variable | File | Owner and mode on the host |
+| --- | --- | --- |
+| `DB_PASSWORD_FILE` | The password of the database user `alyvix`. PostgreSQL takes it at its first start, the orchestrator at every start | root, `0600` or `0400`: the orchestrator refuses any other |
+| `AUTHORITY_FILE` | The certificate of the internal authority of the server. Not a secret, but nobody may change it | readable by user 10001 |
+| `RUNNER_TOKEN_FILE` | The one-time enrolment token of the runner | user 10001, `0400` |
+
+Compose mounts a file of the host as it is: the owner and the mode that the container sees are
+those of the host file. Compose refuses to start any service while one of the three variables is
+missing, so create the two files of the runner empty before the first start, and fill them in place
+later (a bind mount keeps the file, not its name).
+
+Optional variables: `ALYVIX_SERVER_IMAGE` and `ALYVIX_RUNNER_IMAGE` (the images, default
+`alyvix-server:latest` and `alyvix-runner:latest`), `ALYVIX_LOG_LEVEL` (default `error`).
+
+## First start, step by step
+
+Run the commands from `packaging/container`, as root or with `sudo` where a file must belong to
+root.
+
+1. **Files.** Write the database password into a file of root with mode `0600`; create the
+   authority file and the token file, empty.
+
+   ```bash
+   export DB_PASSWORD_FILE=/srv/alyvix/db-password AUTHORITY_FILE=/srv/alyvix/authority.crt RUNNER_TOKEN_FILE=/srv/alyvix/runner-token
+   sudo install -d -m 0755 /srv/alyvix
+   openssl rand -hex 24 | sudo install -m 0600 -o root -g root /dev/stdin "$DB_PASSWORD_FILE"
+   sudo touch "$AUTHORITY_FILE" "$RUNNER_TOKEN_FILE"
+   ```
+
+2. **Database.** `docker compose up --detach --wait postgres`.
+3. **The key of the signed tokens and the role mapping.** A new installation has no
+   `mapping.json` and no `certs/jwt/public.pem`: until they are given, every request gets 401. Put
+   them into the configuration volume with a one-time container, before the first start of the
+   server (here they are in `seed/etc/alyvix/`):
+
+   ```bash
+   tar --create --file - --directory seed etc |
+       docker compose run --rm --no-deps -T --entrypoint tar server \
+           --extract --file - --no-same-owner --no-overwrite-dir --directory /
+   ```
+
+4. **Server.** `docker compose up --detach server`. The orchestrator creates the master key, the
+   internal authority and the server id at its first start.
+5. **License.** See [The license](#the-license). Without a valid license the scheduler starts no
+   run.
+6. **Tenant and runner.** In the API, as an administrator: create the tenant
+   (`POST /v6/super-admin/tenants`), its channels, then the runner
+   (`POST /alpha/v1/super-admin/runners` with `name`, `tenant_id`, `slots`). The answer holds the
+   enrolment token, shown once. It works once and only for one hour.
+7. **Give the token and the authority to the runner.**
+
+   ```bash
+   jq --raw-output --join-output '.enrolment.token' answer.json | sudo tee "$RUNNER_TOKEN_FILE" > /dev/null
+   sudo chown 10001:10001 "$RUNNER_TOKEN_FILE" && sudo chmod 0400 "$RUNNER_TOKEN_FILE"
+   docker compose exec -T server cat /var/lib/alyvix/certs/internal/ca.crt | sudo tee "$AUTHORITY_FILE" > /dev/null
+   ```
+
+8. **Runner.** `docker compose up --detach runner`. It enrols with the token, keeps its key and
+   its certificate in its volume, and connects one time for each slot.
+   `GET /alpha/v1/super-admin/runners` shows it as `enrolled`, with `open_connections`. A runner
+   that cannot reach the server ends; the restart policy starts it again.
+
+```mermaid
+sequenceDiagram
+    participant A as Administrator
+    participant W as Web server (server container)
+    participant O as Orchestrator (server container)
+    participant R as Runner container
+    participant C as Runtime and browser (runner container)
+    participant T as OpenTelemetry collector
+    A->>W: POST /alpha/v1/super-admin/runners (name, tenant_id, slots)
+    W-->>A: 201 with the one-time enrolment token
+    A->>R: token file (user 10001, mode 0400) and authority file, then docker compose up runner
+    R->>O: TLS 1.3 to server:7444 without a certificate, enrol (token, certificate request)
+    O-->>R: enrolled (client certificate, 30 days), kept in /var/lib/alyvix-runner
+    R->>O: TLS 1.3 with the client certificate, hello (versions, capabilities)
+    O-->>R: welcome (name, slots, heartbeat)
+    A->>W: POST /alpha/v1/{tenant}/schedules
+    Note over O: the scheduler finds the run due, the license gives a seat
+    O->>R: start (time limit), then the test case file
+    R->>C: a new folder in /tmp, alyvix session --stdio in it
+    C->>C: the browser starts with its sandbox under runner-seccomp.json
+    O->>C: the session of the run, relayed by the runner
+    C-->>O: answers and events, relayed by the runner
+    R-->>O: the report file
+    O->>O: stores the run in PostgreSQL
+    O->>T: trace of the run and gauge alyvix.measure.duration (OTLP/HTTP)
+```
+
+_The enrolment of the runner container and one scheduled run on it. The messages between the
+orchestrator and the runner are described in [docs/alpha.md](alpha.md#runners)._
+
+## Volumes and what to protect
+
+| Volume | Path | What it holds | Protect |
+| --- | --- | --- | --- |
+| `alyvix-state` | `/var/lib/alyvix` | `secrets/master.key` (**the raw master key**: on Linux there is no protection bound to the machine), the secrets store, the license and its local key, the internal authority | **The most sensitive volume.** Whoever reads it can decrypt every secret of the server. Restrict access to it and to its backups; export the secrets as well (below). |
+| `alyvix-config` | `/etc/alyvix` | `config.json` (no password), `mapping.json`, the JWT key, `server_id` | Back it up: the license is bound to `server_id`. |
+| `runner-state` | `/var/lib/alyvix-runner` | `identity.json` (the key and the certificate of the runner), the Python packages of the test cases | Whoever holds the key can connect as that runner and receive the runs of its tenant. If it is lost or in doubt, revoke the runner, or give it a new token. |
+| `pgdata` | `/var/lib/postgresql` | The database | Database backups as usual. |
+| `pgtls` | `/pgtls` | The key and the certificates of PostgreSQL, `pg_hba.conf` | Read-only for the server. |
+
+The master key file belongs to root with mode `0600`, and the orchestrator sets this again at every
+start. The secrets store can be exported to a file encrypted with a passphrase
+(`--export-secrets`, see [SECURITY.md](../SECURITY.md#15-disaster-recovery)).
+
+## Capabilities
+
+**Server.** `cap_drop: [ALL]`, then only:
+
+| Capability | Why |
+| --- | --- |
+| `SYS_PTRACE` | The orchestrator finds which process is on the other end of a loopback connection through `/proc/<pid>/fd` and `/proc/<pid>/exe`. For a process of another user (the web server) the kernel allows that only with this capability. Without it, the web server gets 403 for every request. |
+| `CHOWN`, `FOWNER`, `DAC_OVERRIDE` | The orchestrator sets the owner and the mode of the files of both services. |
+| `SETUID`, `SETGID` | The entry point starts the web server as `alyvix-web`. |
+
+With `no-new-privileges`, and the container has its own process namespace: never start it with
+`pid: host`, because `SYS_PTRACE` would then reach the processes of the host. The web server holds
+no capability at all: the change of user drops them, and `setpriv --no-new-privs` keeps it that way.
+
+**Runner.** User 10001, `cap_drop: [ALL]` and nothing added, `no-new-privileges`, a read-only root
+file system, `/tmp` as a `tmpfs` for the folders of the runs. It has no listening port and no
+database address: it only dials the runner endpoint of the server.
+
+## The browser sandbox and the system call filter
+
+The browser of a run protects itself with a sandbox: it puts its renderer processes into a new
+user namespace and moves them into an empty folder there. For that it needs the system calls
+`clone` and `unshare` with namespace flags, `setns` and `chroot`.
+
+The default filter of Docker allows these calls only to a container that holds `CAP_SYS_ADMIN`
+(`chroot` with `CAP_SYS_CHROOT`). The runner holds no capability, so under that filter the sandbox
+cannot start; the runtime then starts the browser without it and logs a warning. Giving the
+container `CAP_SYS_ADMIN` would be far worse than a missing sandbox.
+
+So the runner uses its own filter,
+[packaging/container/runner-seccomp.json](../packaging/container/runner-seccomp.json): the default
+filter of Docker (`profiles/seccomp/default.json` of `github.com/moby/profiles`, commit
+`9ee3204f0d0cfa19ca2c6a7b0fcf5a2b353954ae`) with one rule added at the top, which allows
+`chroot`, `clone`, `setns` and `unshare` without a capability. Everything else is as in the
+default filter. The new namespaces give no power over the host: they are owned by user 10001, and
+`no-new-privileges` still holds.
+
+On an Ubuntu host from 23.10 on, AppArmor may also restrict unprivileged user namespaces
+(`kernel.apparmor_restrict_unprivileged_userns`); the check of the workflow shows whether the
+sandbox starts on the runner machines of GitHub, which are such hosts.
+
+When the filter is updated, take the new default filter of Docker and add the same rule again.
+
+## The license
+
+A run on a runner needs a seat of the license. The license is valid only on the installation it was
+made for: it is bound to
+
+- the **host name** of the server container (`hostname: alyvix-server` in `compose.yaml`,
+  `server.hostname` in the chart),
+- the **server id** in `/etc/alyvix/server_id` (configuration volume),
+- the **local key** in `/var/lib/alyvix/certs/local` (state volume).
+
+Keep the three for the life of the installation. A new container on the same volumes with the same
+host name keeps the license; the check of the workflow tries this.
+
+To ask for a license, stop the server and use one-time containers (see the next section):
+`docker compose run --rm --no-deps server --license-request` prints the request, and
+`--import-license FILE` installs the answer (the file must be mounted into the one-time container,
+for example with `--volume ./license.txt:/tmp/license.txt:ro`). These two commands in a container
+are not tried by the workflow: it uses a prepared license (below).
+
+**The license of the check.** The check needs a license that gives at least one seat. The workflow
+takes it from the secret `ALYVIX_CHECK_LICENSE_BUNDLE`: the base64 text of a `.tar.gz` with these
+files of an installation whose host name was `alyvix-server`:
+
+```text
+etc/alyvix/server_id
+etc/alyvix/certs/alyvix/signature/public.pem
+var/lib/alyvix/certs/local/private.key
+var/lib/alyvix/certs/local/public.pem
+var/lib/alyvix/license/license.txt
+```
+
+The check puts them into the volumes before the first start of the server. Without the secret the
+check leaves out the scheduled runs and what follows from them, and says so with a warning: the
+schedule is still saved, and the rest is checked.
+
+## One-time commands
+
+The admin commands that need the volumes of the server (`--new-master-key`, `--import-secrets`,
+`--export-secrets`, `--license-request`, `--migrate-legacy`) run in a one-time container on the
+same volumes:
+
+```bash
+docker compose stop server
+docker compose run --rm --no-deps server --new-master-key
+docker compose up --detach server
+```
+
+**Stop the server first.** A command such as `--new-master-key` refuses to run while the
+orchestrator runs, but it looks for it on the loopback address of its own container, which is not
+the one of the server container: it cannot see the running server, and only the order of the
+commands above protects the store. The commands that ask for a passphrase (`--export-secrets`,
+`--import-secrets`) need a terminal: leave out `-T`, and mount the export file into the container.
+
+## Kubernetes
+
+The chart [packaging/helm/alyvix](../packaging/helm/alyvix/README.md) applies the same rules. It
+takes a list of runners and makes one workload with one replica and one volume for each, because
+each runner has its own token and its own key. The password Secret is mounted with
+`defaultMode: 0400` and the server pod has no `fsGroup`, so the file belongs to root as the
+orchestrator asks. No value of the chart holds a secret, only names of existing Secrets. The
+filter of the runners must be copied to the nodes.
+
+## What the workflow checks
+
+The workflow [containers.yml](../.github/workflows/containers.yml) builds the executable and the
+wheel on Ubuntu 24.04, builds both images, and runs
+[packaging/container/check/check.sh](../packaging/container/check/check.sh) against
+`compose.yaml` plus [check/compose.check.yaml](../packaging/container/check/compose.check.yaml),
+which adds a static page and an OpenTelemetry collector that writes what it receives to a file.
+Every password, key and token of the check is made at run time. It also runs `helm lint` and
+`helm template` on the chart.
+
+| Point | State |
+| --- | --- |
+| PostgreSQL 18 with TLS only; the server connects to it with `password_file` | Tried |
+| The orchestrator runs as root, the web server as `alyvix-web` with no capability | Tried |
+| The server container: every capability dropped but six, `no-new-privileges`, its own process namespace | Tried |
+| The password file is root's with mode `0600`; `config.json` holds no password | Tried |
+| `/var/lib/alyvix` holds the raw master key (`secrets/master.key`, root `0600`): the volume to protect | Tried |
+| An administrator token made from a key and a mapping given at run time; tenant, OpenTelemetry channel, secret, test case and runner created in the API | Tried |
+| The runner enrols with its one-time token and connects; it reports its runtime and the capability `browser` | Tried |
+| The runner runs as 10001 with no capability, `no-new-privileges`, a system call filter, a read-only root, no listening port; its key is in its volume, mode `0600` | Tried |
+| The wheel built on Ubuntu 24.04 loads its native module in the image | Tried |
+| The browser starts with its sandbox under `runner-seccomp.json` | Tried (the result under the default filter of Docker is printed as a note) |
+| A schedule runs the test case on the runner container; the page is inside the Compose network | Tried, when the license secret is given |
+| The trace of the run and the gauge of its measure reach the collector | Tried, when the license secret is given |
+| The license depends on the host name and on `server_id`: a new container on the same volumes keeps the same server id, host name and license | Tried (the license part when the secret is given) |
+| `--new-master-key` with `password_file`, in a one-time container on the volumes of the stopped server; the runs after it read their secrets | Tried |
+| The runner connects again with its certificate after the server is replaced | Tried |
+| `--import-secrets` and `--export-secrets` in a one-time container | **Not tried**: they need a terminal for the passphrase |
+| `--license-request` and `--import-license` in a one-time container | **Not tried** |
+| `--migrate-legacy` with `password_file` | **Not tried** |
+| A read-only mount of `config.json` | **Not tried**, avoided by design: the entry point writes the file into the configuration volume |
+| Docker secrets other than a file of the host (Swarm, external secrets) | **Not tried** |
+| The Helm chart in a cluster (password Secret `0400` with no `fsGroup`, runners with the filter on the nodes) | **Not tried**: only `helm lint` and `helm template` |
+| The orchestrator as a Windows service with `password_file` | **Not tried** here (not a container topic) |
+| Publishing the images to a registry | Not done: the workflow publishes nothing |

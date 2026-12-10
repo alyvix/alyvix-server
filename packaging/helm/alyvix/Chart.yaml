@@ -1,0 +1,9 @@
+# SPDX-FileCopyrightText: 2026 Alan Pipitone
+# SPDX-License-Identifier: AGPL-3.0-or-later
+
+apiVersion: v2
+name: alyvix
+description: Alyvix Server (orchestrator and web server) and its runners, one workload for each registered runner
+type: application
+version: 0.1.0
+appVersion: "2.9.1"

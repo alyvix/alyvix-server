@@ -1,0 +1,125 @@
+# SPDX-FileCopyrightText: 2026 Alan Pipitone
+# SPDX-License-Identifier: AGPL-3.0-or-later
+
+{{- /* One workload and one volume for each runner of the registry. */}}
+{{- $fullname := include "alyvix.fullname" . }}
+{{- $runner := .Values.runner }}
+{{- $names := dict }}
+{{- range .Values.runners }}
+{{- if not (regexMatch "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$" (toString .name)) }}
+{{- fail (printf "runners: %q is not a valid name; use lower-case letters, digits and '-'" (toString .name)) }}
+{{- end }}
+{{- if hasKey $names .name }}
+{{- fail (printf "runners: %q is listed twice" .name) }}
+{{- end }}
+{{- $_ := set $names .name true }}
+{{- $name := printf "%s-runner-%s" $fullname .name | trunc 63 | trimSuffix "-" }}
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- include "alyvix.labels" $ | nindent 4 }}
+    app.kubernetes.io/component: runner
+    alyvix.com/runner: {{ .name }}
+spec:
+  {{- include "alyvix.claim" $runner.persistence | nindent 2 }}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- include "alyvix.labels" $ | nindent 4 }}
+    app.kubernetes.io/component: runner
+    alyvix.com/runner: {{ .name }}
+  annotations:
+    alyvix.com/tenant: {{ .tenant | default "" | quote }}
+spec:
+  # One copy: the runner has one enrolment token and one key in its volume.
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      {{- include "alyvix.selector" $ | nindent 6 }}
+      app.kubernetes.io/component: runner
+      alyvix.com/runner: {{ .name }}
+  template:
+    metadata:
+      labels:
+        {{- include "alyvix.selector" $ | nindent 8 }}
+        app.kubernetes.io/component: runner
+        alyvix.com/runner: {{ .name }}
+    spec:
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      {{- with $.Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext:
+        runAsUser: 10001
+        runAsGroup: 10001
+        runAsNonRoot: true
+        # The volume of the state must be writable by the runner account. The owner is set once,
+        # not at every start, so the key keeps the mode the runner gave it.
+        fsGroup: 10001
+        fsGroupChangePolicy: OnRootMismatch
+        seccompProfile:
+          {{- toYaml $runner.seccompProfile | nindent 10 }}
+      containers:
+        - name: runner
+          image: "{{ $.Values.image.runner.repository }}:{{ $.Values.image.runner.tag }}"
+          imagePullPolicy: {{ $.Values.image.runner.pullPolicy }}
+          # No capability, no listening port: the runner only dials the server.
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          env:
+            - name: ALYVIX_RUNNER_ORCHESTRATOR
+              value: {{ printf "%s-server:7444" $fullname | quote }}
+          {{- with $runner.resources }}
+          resources:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          volumeMounts:
+            - name: state
+              mountPath: /var/lib/alyvix-runner
+            - name: files
+              mountPath: /run/secrets
+              readOnly: true
+            - name: tmp
+              mountPath: /tmp
+            - name: shm
+              mountPath: /dev/shm
+      volumes:
+        - name: state
+          persistentVolumeClaim:
+            claimName: {{ $name }}
+        # The names that runner.json of the image expects.
+        - name: files
+          projected:
+            sources:
+              - secret:
+                  name: {{ required (printf "runners: %s needs tokenSecret" .name) .tokenSecret }}
+                  items:
+                    - key: token
+                      path: alyvix_runner_token
+                      mode: 0440
+              - configMap:
+                  name: {{ required "runner.authorityConfigMap is required when runners are listed" $runner.authorityConfigMap }}
+                  items:
+                    - key: ca.crt
+                      path: alyvix_authority
+                      mode: 0444
+        - name: tmp
+          emptyDir: {}
+        - name: shm
+          emptyDir:
+            medium: Memory
+            sizeLimit: {{ $runner.shmSize }}
+{{- end }}

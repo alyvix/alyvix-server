@@ -1,0 +1,7 @@
+# SPDX-FileCopyrightText: 2026 Alan Pipitone
+# SPDX-License-Identifier: AGPL-3.0-or-later
+
+# Files that a Linux shell or a container build reads as they are on disk: keep LF line endings in
+# every working copy, also where Git turns LF into CRLF on checkout.
+*.sh        text eol=lf
+Dockerfile  text eol=lf

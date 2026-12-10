@@ -1927,6 +1927,8 @@ A runner is this executable in a third role, `alyvix-server --runner`: a place o
 that executes runs and nothing else. It holds the runtime, the certificate of the internal
 authority of the server, and its own key and client certificate. It holds no database address, no
 secrets store and no token of the API. A runner always dials out: it has no listening port.
+The image `alyvix-runner`, its enrolment in Compose and the Helm chart are in
+[docs/containers.md](containers.md).
 
 ```mermaid
 sequenceDiagram
@@ -2133,6 +2135,10 @@ Its settings are the file `runner.json` of the configuration folder, and variabl
 
 If the state folder is lost, the runner is enrolled again with a new token.
 
+The runner image has these settings in its own `runner.json`, and takes only
+`ALYVIX_RUNNER_ORCHESTRATOR` from the environment (see
+[docs/containers.md](containers.md#configuration)).
+
 ### Python packages on a runner
 
 A run installs nothing: the runner installs the Python packages of a test case before the run,
@@ -2225,3 +2231,6 @@ not have. The time limit of an installation, and two runs that wait for the same
 are not tried. The tests of `alpha::api::runners`
 need the database only: they check the answers of the registry routes (unknown tenant, a name
 that is taken, a revoked runner) without the web server and the orchestrator.
+
+A runner in its own container, enrolled through the API and given a scheduled run, is checked by
+the workflow `containers.yml` (see [docs/containers.md](containers.md#what-the-workflow-checks)).

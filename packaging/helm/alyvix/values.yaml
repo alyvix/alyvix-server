@@ -1,0 +1,77 @@
+# SPDX-FileCopyrightText: 2026 Alan Pipitone
+# SPDX-License-Identifier: AGPL-3.0-or-later
+
+# No value of this chart holds a secret: secrets are named by existing Secrets only.
+
+# The two images built from packaging/container/Dockerfile, with the same executable. They are
+# released together: a runner and its server must speak the same protocol version.
+image:
+  server:
+    repository: alyvix-server
+    tag: "2.9.1"
+    pullPolicy: IfNotPresent
+  runner:
+    repository: alyvix-runner
+    tag: "2.9.1"
+    pullPolicy: IfNotPresent
+imagePullSecrets: []
+
+server:
+  # The license is bound to this host name and to the server id in the configuration volume:
+  # keep both for the life of the installation.
+  hostname: alyvix-server
+  # error, debug or off (server.log_level).
+  logLevel: error
+  database:
+    # PostgreSQL with TLS; the certificate must name this host.
+    host: ""
+    port: 5432
+    name: alyvix_server
+    username: alyvix
+    # An existing Secret with the password under the key `password`. It is mounted with mode
+    # 0400 and belongs to root: the orchestrator refuses a password file that others can read.
+    passwordSecret: ""
+    # An existing Secret with the CA certificate of PostgreSQL under the key `root.crt`.
+    rootCertSecret: ""
+  persistence:
+    # /etc/alyvix: config.json, mapping.json, the JWT key, the server id.
+    config:
+      size: 1Gi
+      storageClass: ""
+    # /var/lib/alyvix: the master key and the secrets store, the license and its local key.
+    # Whoever reads this volume can decrypt every secret of the server.
+    state:
+      size: 1Gi
+      storageClass: ""
+  service:
+    type: ClusterIP
+  resources: {}
+
+# What every runner of the list below shares.
+runner:
+  # An existing ConfigMap with the certificate of the internal authority of the server
+  # (/var/lib/alyvix/certs/internal/ca.crt in the server pod) under the key `ca.crt`.
+  authorityConfigMap: ""
+  # The filter that lets the browser keep its sandbox: packaging/container/runner-seccomp.json,
+  # copied to the seccomp folder of the kubelet on every node that may run a runner. Under the
+  # default filter of Docker the sandbox cannot start; the runtime then starts the browser
+  # without it and logs that.
+  seccompProfile:
+    type: Localhost
+    localhostProfile: alyvix/runner-seccomp.json
+  # The shared memory of the browser.
+  shmSize: 1Gi
+  # The key and the certificate of the runner, and the Python packages of the test cases.
+  persistence:
+    size: 2Gi
+    storageClass: ""
+  resources: {}
+
+# One entry for each runner of the registry (POST /alpha/v1/super-admin/runners). Each one is a
+# workload with one copy and its own volume: a runner has one enrolment token and one key, so a
+# second copy of the same runner is not possible. The tenant and the slots are set in the
+# registry, not here.
+runners: []
+#  - name: rome-1                         # the name in the registry, a DNS label here
+#    tenant: rome                         # for the reader only
+#    tokenSecret: alyvix-runner-rome-1    # an existing Secret with the token under the key `token`
