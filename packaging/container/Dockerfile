@@ -10,6 +10,7 @@
 # docs/containers.md) that holds only:
 #   alyvix-server                  the executable, built on Ubuntu 24.04
 #   entrypoint.sh, runner.json     from this folder
+#   certs/                         packaging/certs: the public keys of the license service
 #   wheels/alyvix_alpha-*.whl      the runtime, built on Ubuntu 24.04 (runner only)
 # The base image is the system the executable and the runtime were built on, so the C and C++
 # libraries are the same.
@@ -28,6 +29,10 @@ FROM base AS server
 RUN useradd --system --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin alyvix-web \
     && install --directory --mode 0755 /etc/alyvix /var/lib/alyvix
 COPY --chmod=0755 entrypoint.sh /usr/local/bin/alyvix-entrypoint
+# The public keys of the license service. The entry point puts them into the configuration
+# volume when it does not have them.
+COPY --chmod=0644 certs/alyvix/public.pem /usr/share/alyvix/certs/alyvix/public.pem
+COPY --chmod=0644 certs/alyvix/signature/public.pem /usr/share/alyvix/certs/alyvix/signature/public.pem
 # 8443: HTTPS of the web server. 7444: the runner endpoint, for the runners only.
 EXPOSE 8443 7444
 ENTRYPOINT ["/usr/local/bin/alyvix-entrypoint"]

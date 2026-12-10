@@ -119,6 +119,7 @@ jobs:
           context="$RUNNER_TEMP/context"
           install --mode 0755 alyvix-server/target/release/alyvix-server "$context/alyvix-server"
           cp alyvix-server/packaging/container/entrypoint.sh alyvix-server/packaging/container/runner.json "$context/"
+          cp --recursive alyvix-server/packaging/certs "$context/certs"
           find "$context" -type f -printf '%M %s %P\n'
       - name: Build the images
         run: |

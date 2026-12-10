@@ -26,6 +26,16 @@ install --directory --mode 0755 /etc/alyvix /var/lib/alyvix /var/lib/alyvix/cert
 install --directory --mode 0700 /var/lib/alyvix/secrets /var/log/alyvix/orchestrator
 install --directory --mode 0750 --owner alyvix-web --group alyvix-web /var/log/alyvix/webserver
 
+# The public keys of the license service: one encrypts the license request, the other checks
+# the signature of a license. A key that is already in the volume is kept.
+install --directory --mode 0755 /etc/alyvix/certs /etc/alyvix/certs/alyvix \
+    /etc/alyvix/certs/alyvix/signature
+for key in public.pem signature/public.pem; do
+    if [ ! -f "/etc/alyvix/certs/alyvix/$key" ]; then
+        install --mode 0644 "/usr/share/alyvix/certs/alyvix/$key" "/etc/alyvix/certs/alyvix/$key"
+    fi
+done
+
 if [ ! -f "$CONFIG" ]; then
     # Only what cannot come from the ALYVIX_* variables: the server never reads a key with
     # "password" in its name from the environment. The password itself is in the secret file.

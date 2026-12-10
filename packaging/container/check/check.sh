@@ -184,6 +184,7 @@ echo "master_key $(stat --format '%U %a' /var/lib/alyvix/secrets/master.key)"
 echo "server_id $(cat /etc/alyvix/server_id)"
 echo "server_id_file $(stat --format '%U:%G %a' /etc/alyvix/server_id)"
 echo "host_name $(cat /proc/sys/kernel/hostname)"
+echo "license_keys $(cat /etc/alyvix/certs/alyvix/public.pem /etc/alyvix/certs/alyvix/signature/public.pem | grep --count 'BEGIN PUBLIC KEY')"
 if grep --quiet --extended-regexp '"(encrypted_)?password"' /etc/alyvix/config.json; then
     echo "config_password yes"
 else
@@ -212,6 +213,8 @@ ok "the master key is in the state volume, root 600"
 ok "the web server can read the server id, other users cannot"
 [ "$(fact host_name)" = alyvix-server ] || fail "the host name is $(fact host_name)"
 ok "the host name is fixed: alyvix-server"
+[ "$(fact license_keys)" = 2 ] || fail "the public keys of the license service are not in the configuration volume"
+ok "the two public keys of the license service are in the configuration volume"
 server_id=$(fact server_id)
 inspected=$(docker inspect --format '{{.HostConfig.PidMode}}|{{.HostConfig.CapDrop}}|{{.HostConfig.SecurityOpt}}' "$(compose ps --quiet server)")
 [[ "$inspected" == "|"*ALL*"no-new-privileges"* ]] || fail "the server container is started as: $inspected"
