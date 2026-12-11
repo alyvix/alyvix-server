@@ -420,6 +420,7 @@ The reading rule is always the same: **routes in `src/api`**, **JSON bodies in `
 - [Data, logs, and cleanup](docs/data.md) — tables, `lax.rs`, `legacy.rs`, cleaner.
 - [Measures, NATS, OpenTelemetry, license, and blocking code](docs/integrations.md) — publication, timeperiod evaluation, `spawn_blocking`.
 - [The new test cases](docs/alpha.md) — the switch `alpha.enabled`, `src/alpha`, the capabilities of the machine, `/alpha/v1`, the schema `alpha` of the database and its tests.
+- [The package allow list](docs/packages.md) — for administrators: why a tenant has a list of the Python packages its test cases may use, how to make it with pip-compile or uv, send it, change it, and what each refusal means.
 - [Containers](docs/containers.md) — the two images, Compose, the Helm chart, enrolment of a runner container, volumes, capabilities, the filter of the browser sandbox, what the workflow checks.
 
 OpenAPI and Swagger UI (no authentication): `/v6/openapi.json` and `/v6/apidocs`.

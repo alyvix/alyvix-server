@@ -185,7 +185,7 @@ pub(crate) mod tests {
         assert!(schema_is_current(db).await.unwrap());
         // A second start changes nothing.
         migrate(db).await.unwrap();
-        assert_eq!(count(db, "SELECT count(*) FROM alpha.seaql_migrations", vec![]).await, 4);
+        assert_eq!(count(db, "SELECT count(*) FROM alpha.seaql_migrations", vec![]).await, 5);
         // The list of the public schema did not see the new migrations, and is still current.
         assert_eq!(count(db, public, vec![]).await, applied);
         assert!(bootstrap::schema_is_current(db).await.unwrap());
@@ -302,7 +302,7 @@ pub(crate) mod tests {
             tenant_id: ActiveValue::Set(tenant_id),
             name: ActiveValue::Set("requests".to_owned()),
             version: ActiveValue::Set("2.32.0".to_owned()),
-            sha256: ActiveValue::Set(vec![4; 32]),
+            hashes: ActiveValue::Set(vec![vec![4; 32], vec![5; 32]]),
         }
         .insert(db)
         .await
@@ -349,14 +349,35 @@ pub(crate) mod tests {
         // A key frame stays while a delta frame is the difference from it.
         assert!(blobs::Entity::delete_by_id(key.id).exec(db).await.is_err());
 
-        // A hash that is not a SHA-256 is refused by the table itself.
-        let short = tenant_packages::ActiveModel {
-            tenant_id: ActiveValue::Set(tenant_id),
-            name: ActiveValue::Set("short".to_owned()),
-            version: ActiveValue::Set("1".to_owned()),
-            sha256: ActiveValue::Set(vec![4; 31]),
-        };
-        assert!(short.insert(db).await.is_err());
+        // A package without a hash, or with more than 256, is refused by the table itself.
+        for hashes in [Vec::new(), vec![vec![4; 32]; 257]] {
+            let wrong = tenant_packages::ActiveModel {
+                tenant_id: ActiveValue::Set(tenant_id),
+                name: ActiveValue::Set("wrong".to_owned()),
+                version: ActiveValue::Set("1".to_owned()),
+                hashes: ActiveValue::Set(hashes),
+            };
+            assert!(wrong.insert(db).await.is_err());
+        }
+        database.drop().await;
+    }
+
+    #[tokio::test]
+    #[ignore = "needs ALYVIX_TEST_DATABASE_URL"]
+    async fn the_hash_of_a_package_of_before_is_carried_over_to_its_list_of_hashes() {
+        let database = TestDatabase::create().await;
+        let db = &database.db;
+        db.execute_unprepared(&format!("CREATE SCHEMA {SCHEMA}")).await.unwrap();
+        let transaction = in_schema(db).await.unwrap();
+        Migrator::up(&transaction, Some(4)).await.unwrap();
+        transaction.commit().await.unwrap();
+        let tenant_id = tenant(db, "ours").await;
+        let before = "INSERT INTO alpha.tenant_packages (tenant_id, name, version, sha256) VALUES ($1, 'requests', '2.32.0', $2)";
+        db.execute_raw(statement(before, [tenant_id.into(), vec![4_u8; 32].into()])).await.unwrap();
+
+        migrate(db).await.unwrap();
+        let row = tenant_packages::Entity::find_by_id((tenant_id, "requests".to_owned())).one(db).await.unwrap().unwrap();
+        assert_eq!(row.hashes, [vec![4; 32]]);
         database.drop().await;
     }
 

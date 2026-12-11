@@ -17,8 +17,8 @@ pub struct Allowed {
     /// As the package index writes it.
     pub name: String,
     pub version: String,
-    /// The SHA-256 of its file.
-    pub sha256: [u8; 32],
+    /// The SHA-256 of each of its files that may be installed, sorted, each once.
+    pub hashes: Vec<[u8; 32]>,
 }
 
 /// Puts `packages` in the place of the list of the tenant, all of them or none. Each name is
@@ -30,7 +30,7 @@ pub async fn replace(db: &DatabaseConnection, tenant_id: i32, packages: Vec<Allo
         tenant_id: ActiveValue::Set(tenant_id),
         name: ActiveValue::Set(package.name),
         version: ActiveValue::Set(package.version),
-        sha256: ActiveValue::Set(package.sha256.to_vec()),
+        hashes: ActiveValue::Set(package.hashes.iter().map(|hash| hash.to_vec()).collect()),
     });
     tenant_packages::Entity::insert_many(rows).exec_without_returning(&transaction).await?;
     let list = of_tenant(&transaction, tenant_id).await?;

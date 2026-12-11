@@ -3,7 +3,7 @@
 
 use sea_orm::entity::prelude::*;
 
-/// A Python package that the code nodes of a tenant may import, pinned to one file.
+/// A Python package that the code nodes of a tenant may import, pinned to the files of one version.
 #[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel)]
 #[sea_orm(schema_name = "alpha", table_name = "tenant_packages")]
 pub struct Model {
@@ -12,7 +12,8 @@ pub struct Model {
     #[sea_orm(primary_key, auto_increment = false)]
     pub name: String,
     pub version: String,
-    pub sha256: Vec<u8>,
+    /// The SHA-256 of each file that may be installed, 1 to 64, sorted.
+    pub hashes: Vec<Vec<u8>>,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]

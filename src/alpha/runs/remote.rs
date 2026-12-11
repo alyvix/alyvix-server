@@ -279,7 +279,7 @@ mod tests {
         assert_eq!(failed.await.unwrap_err().code(), "run_start_failed");
 
         // The packages of the run go with its start, and the runner could not install them.
-        let package: Package = serde_json::from_value(json!({"name": "requests", "version": "2.32.0", "sha256": "0f".repeat(32)})).unwrap();
+        let package: Package = serde_json::from_value(json!({"name": "requests", "version": "2.32.0", "hashes": ["0f".repeat(32)]})).unwrap();
         let with_packages = Request { packages: vec![package.clone()], ..request() };
         let refused = execute_with(with_packages, &spool, 100, |mut reader, mut writer| async move {
             let FromOrchestrator::Start { packages, .. } = wire::receive(&mut reader).await.unwrap() else { panic!("not a start") };

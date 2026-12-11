@@ -449,7 +449,7 @@ mod tests {
         let database = TestDatabase::with_alpha().await;
         let db = &database.db;
         let (ours, others) = (tenant(db, "ours").await, tenant(db, "others").await);
-        let numpy = |version: &str| vec![Allowed { name: "numpy".to_owned(), version: version.to_owned(), sha256: [7; 32] }];
+        let numpy = |version: &str| vec![Allowed { name: "numpy".to_owned(), version: version.to_owned(), hashes: vec![[7; 32]] }];
         let (id, text) = (Uuid::new_v4(), "# pinned\nNumPy==2.0.0\n");
         let asking = |text: &str| variant(Some(id), Some(("requirements.txt", text)));
 

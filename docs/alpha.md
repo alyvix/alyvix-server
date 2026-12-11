@@ -584,11 +584,26 @@ sets (`src/alpha/api/packages.rs`):
 
 | Route | Does |
 | --- | --- |
-| `GET /alpha/v1/super-admin/tenants/{tenant_id}/packages` | `{"packages": [{"name", "version", "sha256"}]}`, by name; 404 for a tenant that does not exist |
-| `PUT /alpha/v1/super-admin/tenants/{tenant_id}/packages` | Replaces the whole list in one transaction and answers it |
+| `GET /alpha/v1/super-admin/tenants/{tenant_id}/packages` | `{"packages": [{"name", "version", "hashes"}]}`, by name; with `Accept: text/plain` the same list as a requirements file with hashes; 404 for a tenant that does not exist |
+| `PUT /alpha/v1/super-admin/tenants/{tenant_id}/packages` | Replaces the whole list in one transaction and answers it, as `GET` does. The body is JSON, or with `Content-Type: text/plain` a requirements file with hashes |
 
-- **A package** is a name of the package index, one exact version and the SHA-256 of its file (64
-  lowercase hexadecimal digits). At most 500, each name once.
+- **A package** is a name of the package index, one exact version and the SHA-256 of each of its
+  files that may be installed (64 lowercase hexadecimal digits), 1 to 256, each once, kept sorted:
+  a package with compiled code has a file for each system and version of Python. At most 500
+  packages, each name once. The column is `tenant_packages.hashes`, an array of `bytea`
+  (migration 5 of the schema carried the one hash of each package of before into it).
+- **The format of the tools** (`packages.rs: hashed`, `write_hashed`) is the one that
+  `pip-compile --generate-hashes` (pip-tools) and `uv pip compile --generate-hashes` write: one
+  `name==version` for a package, followed by one or more `--hash=sha256:<64 hex>`, on the same
+  line or on continuation lines that end with `\`. Comments and empty lines ask for nothing; an
+  environment marker after `;` is accepted and not stored: the list is a permission, not an
+  installation plan. Every other line (an option such as `--index-url`, `-r` or `-e`, an
+  address, a package without `==` or without a hash, a hash of another algorithm, a name or a
+  version that the JSON would refuse, a package named twice) is 422 `invalid_request`, with
+  `"details": [{"line": 3, "message": "..."}]`: the number of the line where the package starts
+  and why. `GET` writes each package with one hash on a line, by name and with the hashes sorted,
+  so a list is downloaded, changed and sent again. The administrator guide is
+  [docs/packages.md](packages.md).
 - **Names are compared as the package index compares them** (PEP 503): lower case, and every run
   of `-`, `_` and `.` as one `-`. They are stored that way: `Ruamel_Yaml` is `ruamel-yaml`. A
   version is compared as text.
@@ -607,6 +622,10 @@ sets (`src/alpha/api/packages.rs`):
 ```mermaid
 flowchart LR
     admin["Administrator"]
+    read{"api/packages.rs: NewList, by Content-Type"}
+    json["schemas.rs: PackagesBody, JSON"]
+    text["packages.rs: hashed, then PackagesBody::from_hashed"]
+    wrong["422 invalid_request with the lines"]
     route["api/packages.rs: replace_packages"]
     table["alpha.tenant_packages"]
     save["api/testcases.rs: create, save"]
@@ -616,7 +635,12 @@ flowchart LR
     unprocessable["422 package_not_allowed or requirements_invalid"]
     queue["Queue of the scheduler"]
     failed["Ended with End::Refused: a failed run"]
-    admin -- "PUT the whole list" --> route
+    admin -- "PUT the whole list" --> read
+    read -- "application/json or none" --> json
+    read -- "text/plain" --> text
+    text -- "a line that cannot be used" --> wrong
+    json -- "packages with their hashes" --> route
+    text -- "packages with their hashes" --> route
     route -- "delete and insert, one transaction" --> table
     table -- "rows of the tenant" --> check
     save -- "requirements.txt of the file" --> check
@@ -627,28 +651,32 @@ flowchart LR
     check -- "run, refused" --> failed
 ```
 
-_One check for a save and for a run. A list that changes after a save does not touch the stored
-revisions: their runs fail until the list has their packages again._
+_Two formats for the list, one check for a save and for a run. A list that changes after a save
+does not touch the stored revisions: their runs fail until the list has their packages again._
 
-- **A run that is allowed takes its packages with it**: each one with the SHA-256 of the allow
+- **The checks at save time and at run time compare name and exact version only**: the hashes
+  do not count there.
+- **A run that is allowed takes its packages with it**: each one with every SHA-256 of the allow
   list as it was when the run was put in the queue (`scheduler.rs: Wanted::packages`). The
-  runner installs them, checked by those hashes, before it starts the run (see
-  [Python packages on a runner](#python-packages-on-a-runner)).
+  runner installs them, each file checked against the hashes of its package, before it starts
+  the run (see [Python packages on a runner](#python-packages-on-a-runner)).
 - **Only runners prepare the packages today.** A run on the machine of the server gets none, so
   the runtime refuses a test case with packages there (`packages_missing`).
 - **Every package that the code imports is in the list,** also the ones that the listed packages
   depend on: the runner installs the listed packages only, so the allow list and
   `requirements.txt` name the dependencies too.
-- **One SHA-256 for a package.** A package with compiled code has another file for each system
-  and version of Python, so with one hash it can be allowed for one kind of runner only: on a
-  runner of another kind its file has another hash, and the run fails with
-  `packages_hash_mismatch`. A package of pure Python has one file for all.
+- **Several SHA-256 values for a package.** A package with compiled code has another file for
+  each system and version of Python; with the hash of each file that the runners of the tenant
+  take, one list fits every kind of runner. A package of pure Python has one file for all.
 - **A revision stored before this check** has no `requirements` and counts as asking for nothing.
 
-Tests: the reader of `requirements.txt` and the check (plain); the list of a tenant, a save with
-and without the package, and from another tenant (database, `alpha::api::packages`,
-`alpha::api::testcases`); the packages that a run takes with their hashes (database,
-`alpha::scheduler`).
+Tests: the reader of `requirements.txt`, the check, and the reader and the writer of the format
+of the tools with continuation lines, comments, markers and each refusal (plain,
+`alpha::packages`, `alpha::schemas`); the list of a tenant in both formats, a save with and
+without the package, and from another tenant (database, `alpha::api::packages`,
+`alpha::api::testcases`, `alpha::api::over_http`); the hash of a package of before carried over by
+migration 5 (database, `alpha::db`); the packages that a run takes with all their hashes
+(database, `alpha::scheduler`).
 
 ## Runs in the API
 
@@ -1063,8 +1091,9 @@ _The tables of the schema `alpha` and what each one points to; `tenants` and `ti
 tables of the public schema. The table `sync_state` (one row for a peer server and a tenant) is
 left out: nothing uses it yet. The columns are in `migration/src/alpha/m0001_schema.sql`, and
 `m0002_parameters_and_requirements.sql` adds `tenant_parameters` and the column `requirements` of
-`testcase_revisions`, `m0003_tenant_files.sql` adds `tenant_files`, and
-`m0004_runner_of_one_tenant.sql` makes the tenant of a runner required._
+`testcase_revisions`, `m0003_tenant_files.sql` adds `tenant_files`,
+`m0004_runner_of_one_tenant.sql` makes the tenant of a runner required, and
+`m0005_package_hashes.sql` gives a package of `tenant_packages` several hashes._
 
 - **Made only with the switch on.** The orchestrator makes the schema and applies its migrations
   at its start (`alpha::db::migrate`), after the ones of the public schema. The web server waits
@@ -1995,7 +2024,14 @@ run on a runner._
 The messages have a version (`wire.rs: PROTOCOL_VERSION`), which `enrol` and `hello` say. The
 orchestrator refuses a runner of another version (`protocol_version`), so a runner and its server
 are upgraded together. Version 2 added the files of a run after the test case file: a runner of
-version 1 would have read them as bytes of the session.
+version 1 would have read them as bytes of the session. Version 3 gives each package of `start`
+every hash of the allow list (`hashes` in the place of `sha256`), which a runner of version 2
+cannot read.
+
+A message has a size limit for each direction (`wire.rs: Message`). A message of a runner is at
+most 256 KiB: the orchestrator reads `enrol` before it knows who sent it. A message of the
+orchestrator is at most 16 MiB: the largest `start`, with 500 packages of 256 hashes and 100
+files, is under 9 MiB, and a runner reads only from the server that it verified.
 
 ### The registry in the API
 
@@ -2170,7 +2206,8 @@ The runner image has these settings in its own `runner.json`, and takes only
 ### Python packages on a runner
 
 A run installs nothing: the runner installs the Python packages of a test case before the run,
-with the runtime, and checks every file against the SHA-256 of the allow list of the tenant.
+with the runtime, and checks every file against the SHA-256 values of its package in the allow
+list of the tenant.
 
 ```mermaid
 sequenceDiagram
@@ -2179,13 +2216,13 @@ sequenceDiagram
     participant I as Installer (python -I -m alyvix packages install)
     participant X as Package index of the runner
     participant C as Runtime of the run (alyvix session --stdio)
-    O->>O: Scheduler::admit, the packages of the revision with the SHA-256 of the allow list
-    O->>R: start (time limit, packages with name, version, sha256), then the test case file
+    O->>O: Scheduler::admit, the packages of the revision with every SHA-256 of the allow list
+    O->>R: start (time limit, packages with name, version, hashes), then the test case file
     R->>R: packages_ready, one installation for each list, other runs with that list wait for it
     R->>I: Process::spawn in a job, testcase.alyvix and hashes.json in a folder of the runner, ALYVIX_PACKAGES_DIR set to the folder of the list with its hashes in state_dir/packages
     I->>X: pip install in hash-checking mode, without dependencies, built packages only
-    X-->>I: the package files, each one checked against its SHA-256
-    I-->>R: exit code, 0 installed, 1 not installed, 3 another hash, 4 time limit
+    X-->>I: the package files, each one checked against the SHA-256 values of its package
+    I-->>R: exit code, 0 installed, 1 not installed, 3 none of the hashes, 4 time limit
     alt the folder of the list is there
         R->>C: new folder of the run, ALYVIX_PACKAGES_DIR in its environment
         R-->>O: started, then the session of the run as in the diagram above
@@ -2197,12 +2234,12 @@ sequenceDiagram
 _A run with packages on a runner. The installer is `install_in` of `runner.rs`; the folder of a
 list is `alyvix.packages.folder` of the runtime, the same for the installer and for the run._
 
-- **The packages travel with `start`** (`wire.rs: Package`): a name, a version and a SHA-256,
-  checked when they are read. A run without packages sends no field, and the runner starts no
-  installer.
+- **The packages travel with `start`** (`wire.rs: Package`): a name, a version and 1 to 256
+  SHA-256 values (`hashes`), checked when they are read. A run without packages sends no field,
+  and the runner starts no installer.
 - **The installer is the runtime of the runner** (`runtime_home`), never a program that a
   message names. The runner writes the test case file and `hashes.json` (`{"name==version":
-  "sha256"}`) into a new folder of `work_dir`, starts `python -I -m alyvix packages install
+  ["sha256", ...]}`) into a new folder of `work_dir`, starts `python -I -m alyvix packages install
   testcase.alyvix --hashes hashes.json` with its own account, as it starts the process of a run,
   and removes the folder after it.
 - **The package index is the one of the runner.** The installer has the environment of the
@@ -2210,8 +2247,9 @@ list is `alyvix.packages.folder` of the runtime, the same for the installer and 
   runner is set up with (`pip.ini` or `pip.conf`, `PIP_INDEX_URL`, `PIP_EXTRA_INDEX_URL`). No
   address of an index comes from the server.
 - **Checked by hash.** `pip` runs in its hash-checking mode (`--require-hashes`) with
-  `--no-deps` and built packages only: a file with another hash is not installed, and nothing
-  outside the list is. `--target` does not weaken the check: `pip` checks each file when it
+  `--no-deps` and built packages only: it takes the file of the index that has one of the hashes
+  of its package, a file with another hash is not installed, and nothing outside the list is.
+  `packages_hash_mismatch` means that no hash of the list fits the file. `--target` does not weaken the check: `pip` checks each file when it
   gets it, whatever the target, and with `--target` it ignores the packages of the environment
   of the runtime, so every listed package is fetched and checked.
 - **The folder** is `state_dir/packages/<hash of the list with its SHA-256 values>/<hash of the
@@ -2237,8 +2275,7 @@ list is `alyvix.packages.folder` of the runtime, the same for the installer and 
     the same reason the code of a run can read the key of the runner: see "Limits and open
     items" of `SECURITY.md` for what follows from it and what to do until each tenant has an
     account of its own.
-  - With one SHA-256 for a package, a package with compiled code fits one kind of runner only
-    (see [The package allow list](#the-package-allow-list)).
+  - The packages are installed at the first run that needs them, not when the runner connects.
 
 ### Tests that need a database and the runtime
 
@@ -2254,8 +2291,8 @@ parameter that the test case gives to a page, the time limit, a revoked runner, 
 changed runner that connects again with its new values, a runner that is killed during a run, the
 renewal of a certificate, callers that are not runners, and a run whose packages the runner
 installs first from a folder of built packages made by the test (`PIP_NO_INDEX`,
-`PIP_FIND_LINKS`: no network), then a file of another hash and a package that the folder does
-not have. The time limit of an installation, and two runs that wait for the same installation,
+`PIP_FIND_LINKS`: no network) by the second of its two hashes, then a file of another hash and a
+package that the folder does not have. The time limit of an installation, and two runs that wait for the same installation,
 are not tried. The tests of `alpha::api::runners`
 need the database only: they check the answers of the registry routes (unknown tenant, a name
 that is taken, a revoked runner) without the web server and the orchestrator.

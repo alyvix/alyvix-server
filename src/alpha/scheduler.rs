@@ -124,7 +124,7 @@ pub struct Wanted {
     /// The names of the secret parameters of the revision. Their values are read from the secrets
     /// store only when the run has its place.
     pub secrets: Vec<String>,
-    /// The Python packages of the revision, with the SHA-256 of the allow list of the tenant as
+    /// The Python packages of the revision, with every SHA-256 of the allow list of the tenant as
     /// it was when the run was put in the queue.
     pub packages: Vec<Package>,
     /// The file parameters of the revision, each with the name of the file of the tenant that it
@@ -971,7 +971,7 @@ mod tests {
         // A package that the allow list of the tenant does not have with that version: the run
         // fails before it looks for a place. The list of another tenant does not count.
         fixture.require(login, "# pinned\nNumPy==2.0.0\n").await;
-        let numpy = |version: &str| vec![packages::Allowed { name: "numpy".to_owned(), version: version.to_owned(), sha256: [7; 32] }];
+        let numpy = |version: &str| vec![packages::Allowed { name: "numpy".to_owned(), version: version.to_owned(), hashes: vec![[7; 32], [9; 32]] }];
         packages::replace(fixture.db(), ours, numpy("1.0.0")).await.unwrap();
         packages::replace(fixture.db(), others, numpy("2.0.0")).await.unwrap();
         let ask = RunNow { tenant_id: ours, testcase_id: login, revision_id: None, location: None, arguments: Map::new() };
@@ -982,7 +982,7 @@ mod tests {
         assert_eq!((refused.code(), refused.to_string().contains("numpy==2.0.0")), ("package_not_allowed", true));
         assert_eq!(fixture.counts(), (0, 0));
 
-        // With the version in its allow list the run starts, and takes the hash of the list.
+        // With the version in its allow list the run starts, and takes every hash of the list.
         packages::replace(fixture.db(), ours, numpy("2.0.0")).await.unwrap();
         let connection = fixture.connection("rome-1", ours, "default");
         let ask = RunNow { tenant_id: ours, testcase_id: login, revision_id: None, location: None, arguments: Map::new() };
@@ -990,8 +990,8 @@ mod tests {
         fixture.scheduler.pass().await.unwrap();
         let request = taken(connection, LOST).await;
         assert_eq!(request.arguments, values(&[("city", "milan"), ("region", "lazio")]));
-        let sent: Vec<(&str, &str, [u8; 32])> = request.packages.iter().map(|package| (package.name.as_str(), package.version.as_str(), package.sha256.0)).collect();
-        assert_eq!(sent, [("numpy", "2.0.0", [7; 32])]);
+        let sent: Vec<(&str, &str, Vec<[u8; 32]>)> = request.packages.iter().map(|package| (package.name.as_str(), package.version.as_str(), package.hashes.as_slice().iter().map(|hash| hash.0).collect())).collect();
+        assert_eq!(sent, [("numpy", "2.0.0", vec![[7; 32], [9; 32]])]);
         fixture.next_ended().await;
         fixture.database.drop().await;
     }

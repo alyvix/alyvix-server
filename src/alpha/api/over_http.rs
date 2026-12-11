@@ -385,14 +385,30 @@ async fn parameters_secrets_files_and_packages_answer_over_http_and_no_secret_co
 
     // Only an administrator sets the allow list of a tenant, which then decides what a test case may ask for.
     let packages = format!("/alpha/v1/super-admin/tenants/{}/packages", server.ours);
-    let list = json!({"packages": [{"name": "NumPy", "version": "2.0.0", "sha256": "ab".repeat(32)}]});
+    let list = json!({"packages": [{"name": "NumPy", "version": "2.0.0", "hashes": ["ab".repeat(32)]}]});
     assert_eq!(refused(answer(server.request(Method::PUT, &packages, Some(&editor)).json(&list)).await).0, StatusCode::UNAUTHORIZED);
     let (status, stored) = answer(server.request(Method::PUT, &packages, Some(&admin)).json(&list)).await;
     assert_eq!((status, stored["packages"][0]["name"].as_str()), (StatusCode::OK, Some("numpy")));
     assert_eq!(server.get(&packages, &admin).await.1, stored);
     assert_eq!(refused(server.get("/alpha/v1/super-admin/tenants/2147483647/packages", &admin).await), (StatusCode::NOT_FOUND, "not_found".to_owned()));
-    let twice = json!({"packages": [{"name": "a.b", "version": "1", "sha256": "ab".repeat(32)}, {"name": "A_B", "version": "2", "sha256": "ab".repeat(32)}]});
+    let twice = json!({"packages": [{"name": "a.b", "version": "1", "hashes": ["ab".repeat(32)]}, {"name": "A_B", "version": "2", "hashes": ["ab".repeat(32)]}]});
     assert_eq!(refused(answer(server.request(Method::PUT, &packages, Some(&admin)).json(&twice)).await), (StatusCode::UNPROCESSABLE_ENTITY, "invalid_request".to_owned()));
+
+    // The same list as a requirements file with hashes, both ways; a line that cannot be used is
+    // named with why.
+    let text = |body: &str| server.request(Method::PUT, &packages, Some(&admin)).header(header::CONTENT_TYPE, "text/plain").body(body.to_owned());
+    let compiled = format!("NumPy==2.0.0 \\\n    --hash=sha256:{} \\\n    --hash=sha256:{}\n    # via -r requirements.in\n", "ab".repeat(32), "0c".repeat(32));
+    let sent = text(&compiled).header(header::ACCEPT, "text/plain").send().await.unwrap();
+    assert_eq!((sent.status(), sent.headers()[header::CONTENT_TYPE].to_str().unwrap()), (StatusCode::OK, "text/plain; charset=utf-8"));
+    let written = format!("numpy==2.0.0 \\\n    --hash=sha256:{} \\\n    --hash=sha256:{}\n", "0c".repeat(32), "ab".repeat(32));
+    assert_eq!(sent.text().await.unwrap(), written);
+    let read = server.request(Method::GET, &packages, Some(&admin)).header(header::ACCEPT, "text/plain").send().await.unwrap();
+    assert_eq!(read.text().await.unwrap(), written);
+    assert_eq!(server.get(&packages, &admin).await.1["packages"][0]["hashes"], json!(["0c".repeat(32), "ab".repeat(32)]));
+    let (status, error) = answer(text("numpy==2.0.0 --hash=sha256:00\n--index-url https://example.com/simple\n")).await;
+    assert_eq!(refused((status, error.clone())), (StatusCode::UNPROCESSABLE_ENTITY, "invalid_request".to_owned()));
+    assert_eq!((error["details"][0]["line"].as_u64(), error["details"][1]["line"].as_u64()), (Some(1), Some(2)), "{error}");
+    assert_eq!(server.get(&packages, &admin).await.1["packages"][0]["hashes"].as_array().map(Vec::len), Some(2));
 
     let create = |name: &str, requirements: &str| server.request(Method::POST, &format!("/alpha/v1/ours/testcases?name={name}"), Some(&editor)).body(requiring(requirements));
     let (status, error) = answer(create("newer", "numpy==2.1.0\n")).await;

@@ -1107,6 +1107,8 @@ pub struct SecretList {
 const PACKAGE_TEXT_MAX: usize = 100;
 /// The most packages in the allow list of a tenant.
 const PACKAGES_MAX: usize = 500;
+/// The most files of one package in the allow list.
+const PACKAGE_HASHES_MAX: usize = 256;
 
 /// The name of a package of the package index, kept as the index writes it (PEP 503): lower case,
 /// every run of `-`, `_` and `.` as one `-`. Checked when it is read.
@@ -1153,6 +1155,31 @@ impl TryFrom<String> for PackageVersion {
     }
 }
 
+/// The SHA-256 values of the files of one package that may be installed: one for each kind of
+/// runner when the package has compiled code. 1 to 256, each once, kept sorted. Checked when they
+/// are read.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "Vec<Sha256Digest>")]
+pub struct PackageHashes(Vec<Sha256Digest>);
+
+impl PackageHashes {
+    #[cfg_attr(all(not(any(windows, target_os = "linux")), not(test)), expect(dead_code, reason = "only a runner uses it, and the runner is written for Windows and for Linux"))]
+    pub fn as_slice(&self) -> &[Sha256Digest] {
+        &self.0
+    }
+}
+
+impl TryFrom<Vec<Sha256Digest>> for PackageHashes {
+    type Error = &'static str;
+
+    fn try_from(mut value: Vec<Sha256Digest>) -> Result<Self, Self::Error> {
+        let count = value.len();
+        value.sort_by_key(|hash| hash.0);
+        value.dedup();
+        if value.len() == count && (1..=PACKAGE_HASHES_MAX).contains(&count) { Ok(Self(value)) } else { Err("A package has 1 to 256 SHA-256 values, each once.") }
+    }
+}
+
 /// One package of the allow list of a tenant.
 #[derive(Debug, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
@@ -1163,16 +1190,20 @@ pub struct PackageBody {
     /// The only version that a test case may ask for, as `name==version` in `requirements.txt`.
     #[schema(value_type = String, example = "2.32.0")]
     pub version: PackageVersion,
-    /// SHA-256 of the file of the package that may be installed, 64 lowercase hexadecimal digits.
-    #[schema(value_type = String, pattern = "^[0-9a-f]{64}$")]
-    pub sha256: Sha256Digest,
+    /// SHA-256 of each file of the package that may be installed, 64 lowercase hexadecimal digits:
+    /// 1 to 256, each once.
+    #[schema(value_type = Vec<String>, pattern = "^[0-9a-f]{64}$")]
+    pub hashes: PackageHashes,
 }
 
 impl PackageBody {
     pub fn into_allowed(self) -> Allowed {
-        Allowed { name: self.name.0, version: self.version.0, sha256: self.sha256.0 }
+        Allowed { name: self.name.0, version: self.version.0, hashes: self.hashes.0.into_iter().map(|hash| hash.0).collect() }
     }
 }
+
+const TOO_MANY_PACKAGES: &str = "An allow list has at most 500 packages.";
+const PACKAGE_TWICE: &str = "A package is in the list once; names are compared as the package index compares them.";
 
 /// The packages of an allow list, each once. Checked when they are read.
 #[derive(Debug, Deserialize)]
@@ -1184,10 +1215,10 @@ impl TryFrom<Vec<PackageBody>> for PackageSet {
 
     fn try_from(value: Vec<PackageBody>) -> Result<Self, Self::Error> {
         if value.len() > PACKAGES_MAX {
-            return Err("An allow list has at most 500 packages.");
+            return Err(TOO_MANY_PACKAGES);
         }
         if value.iter().enumerate().any(|(at, package)| value[..at].iter().any(|before| before.name == package.name)) {
-            return Err("A package is in the list once; names are compared as the package index compares them.");
+            return Err(PACKAGE_TWICE);
         }
         Ok(Self(value))
     }
@@ -1208,6 +1239,31 @@ pub struct PackagesBody {
     pub packages: PackageSet,
 }
 
+impl PackagesBody {
+    /// The allow list written as a requirements file with hashes ([`packages::hashed`]); or the
+    /// lines that cannot be used, with why.
+    pub fn from_hashed(text: &str) -> Result<Self, Vec<packages::WrongLine>> {
+        let mut listed: Vec<PackageBody> = Vec::new();
+        let mut wrong = Vec::new();
+        for package in packages::hashed(text)? {
+            let checked = || -> Result<PackageBody, &'static str> {
+                Ok(PackageBody { name: package.name.try_into()?, version: package.version.try_into()?, hashes: package.hashes.try_into()? })
+            };
+            let reason = match checked() {
+                Ok(read) if listed.iter().any(|before| before.name == read.name) => PACKAGE_TWICE,
+                Ok(_) if listed.len() == PACKAGES_MAX => TOO_MANY_PACKAGES,
+                Ok(read) => {
+                    listed.push(read);
+                    continue;
+                }
+                Err(reason) => reason,
+            };
+            wrong.push(packages::WrongLine { line: package.line, reason });
+        }
+        if wrong.is_empty() { Ok(Self { packages: PackageSet(listed) }) } else { Err(wrong) }
+    }
+}
+
 /// A package of the allow list of a tenant.
 #[derive(Debug, Serialize, ToSchema)]
 pub struct PackageInfo {
@@ -1215,13 +1271,13 @@ pub struct PackageInfo {
     pub name: String,
     #[schema(example = "2.32.0")]
     pub version: String,
-    /// 64 lowercase hexadecimal digits.
-    pub sha256: String,
+    /// The SHA-256 of each file that may be installed, 64 lowercase hexadecimal digits, sorted.
+    pub hashes: Vec<String>,
 }
 
 impl From<tenant_packages::Model> for PackageInfo {
     fn from(row: tenant_packages::Model) -> Self {
-        Self { name: row.name, version: row.version, sha256: hex(&row.sha256) }
+        Self { name: row.name, version: row.version, hashes: row.hashes.iter().map(|hash| hex(hash)).collect() }
     }
 }
 
@@ -1322,14 +1378,42 @@ mod tests {
 
         let packages = |list: Value| serde_json::from_value::<PackagesBody>(json!({"packages": list})).map_err(|error| error.to_string());
         let digest = "0f".repeat(32);
-        let read = packages(json!([{"name": "Ruamel_Yaml", "version": "0.18.6", "sha256": digest}])).unwrap().packages.into_inner().remove(0).into_allowed();
-        assert_eq!((read.name.as_str(), read.version.as_str(), read.sha256), ("ruamel-yaml", "0.18.6", [0x0f; 32]));
-        assert!(packages(json!([{"name": "a.b", "version": "1", "sha256": digest}, {"name": "A-B", "version": "2", "sha256": digest}])).unwrap_err().contains("in the list once"));
-        assert!(packages(json!([{"name": "-a", "version": "1", "sha256": digest}])).unwrap_err().contains("A package name"));
-        assert!(packages(json!([{"name": "a", "version": "1.*", "sha256": digest}])).unwrap_err().contains("A version"));
-        assert!(packages(json!([{"name": "a", "version": "1", "sha256": "AB".repeat(32)}])).is_err());
-        let many: Vec<Value> = (0..=PACKAGES_MAX).map(|number| json!({"name": format!("p{number}"), "version": "1", "sha256": digest})).collect();
+        let read = packages(json!([{"name": "Ruamel_Yaml", "version": "0.18.6", "hashes": [digest, "01".repeat(32)]}])).unwrap().packages.into_inner().remove(0).into_allowed();
+        assert_eq!((read.name.as_str(), read.version.as_str(), read.hashes), ("ruamel-yaml", "0.18.6", vec![[0x01; 32], [0x0f; 32]]));
+        assert!(packages(json!([{"name": "a.b", "version": "1", "hashes": [digest]}, {"name": "A-B", "version": "2", "hashes": [digest]}])).unwrap_err().contains("in the list once"));
+        assert!(packages(json!([{"name": "-a", "version": "1", "hashes": [digest]}])).unwrap_err().contains("A package name"));
+        assert!(packages(json!([{"name": "a", "version": "1.*", "hashes": [digest]}])).unwrap_err().contains("A version"));
+        assert!(packages(json!([{"name": "a", "version": "1", "hashes": ["AB".repeat(32)]}])).is_err());
+        // The field of one hash is gone.
+        assert!(packages(json!([{"name": "a", "version": "1", "sha256": digest}])).is_err());
+        let hashes = |count: u16| json!([{"name": "a", "version": "1", "hashes": (0..count).map(|number| format!("{number:064x}")).collect::<Vec<String>>()}]);
+        assert!(packages(hashes(256)).is_ok());
+        for wrong in [hashes(0), hashes(257), json!([{"name": "a", "version": "1", "hashes": [digest, digest]}])] {
+            assert!(packages(wrong).unwrap_err().contains("1 to 256 SHA-256 values, each once"));
+        }
+        let many: Vec<Value> = (0..=PACKAGES_MAX).map(|number| json!({"name": format!("p{number}"), "version": "1", "hashes": [digest]})).collect();
         assert!(packages(json!(many)).unwrap_err().contains("at most 500"));
+
+        // The same rules for a list in the format of the tools, with the line of each package.
+        let read = PackagesBody::from_hashed(&format!("Ruamel_Yaml==0.18.6 \\\n  --hash=sha256:{digest} \\\n  --hash=sha256:{}\n", "01".repeat(32))).unwrap().packages.into_inner().remove(0).into_allowed();
+        assert_eq!((read.name.as_str(), read.version.as_str(), read.hashes), ("ruamel-yaml", "0.18.6", vec![[0x01; 32], [0x0f; 32]]));
+        let wrong = |text: String| PackagesBody::from_hashed(&text).unwrap_err().into_iter().map(|line| (line.line, line.reason)).collect::<Vec<(usize, &str)>>();
+        let text = format!("a.b==1 --hash=sha256:{digest}\nA_B==2 --hash=sha256:{digest}\na_==1 --hash=sha256:{digest}\na==1.* --hash=sha256:{digest}\nb==1 --hash=sha256:{digest} --hash=sha256:{digest}\n");
+        let reasons = wrong(text);
+        assert_eq!(reasons.iter().map(|(line, _)| *line).collect::<Vec<usize>>(), [2, 3, 4, 5]);
+        for ((_, reason), part) in reasons.iter().zip(["in the list once", "A package name", "A version", "each once"]) {
+            assert!(reason.contains(part), "{reason}");
+        }
+        let many: String = (0..=PACKAGES_MAX).map(|number| format!("p{number}==1 --hash=sha256:{digest}\n")).collect();
+        assert_eq!(wrong(many), [(PACKAGES_MAX + 1, TOO_MANY_PACKAGES)]);
+    }
+
+    #[test]
+    fn a_list_written_by_uv_is_taken_as_it_is_with_every_file_of_a_package_with_compiled_code() {
+        // `uv pip compile --generate-hashes` for requests==2.32.3, unchanged.
+        let compiled = PackagesBody::from_hashed(include_str!("fixtures/requests-uv-hashes.txt")).unwrap().packages.into_inner();
+        let read: Vec<(&str, &str, usize)> = compiled.iter().map(|package| (package.name.0.as_str(), package.version.0.as_str(), package.hashes.as_slice().len())).collect();
+        assert_eq!(read, [("certifi", "2026.11.20", 2), ("charset-normalizer", "3.5.3", 172), ("idna", "3.22", 2), ("requests", "2.32.3", 2), ("urllib3", "2.8.0", 2)]);
     }
 
     #[test]

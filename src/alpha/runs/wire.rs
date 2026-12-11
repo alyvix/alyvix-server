@@ -17,8 +17,8 @@
 //!                         orchestrator: send_report    runner: the bytes of the report   (closed)
 //! ```
 //!
-//! Each side treats the other as one that can be taken over: a message is small, is read into
-//! these types, and anything else ends the connection.
+//! Each side treats the other as one that can be taken over: a message has a size limit for each
+//! direction ([`Message`]), is read into these types, and anything else ends the connection.
 
 use alyvix_format::Sha256Digest;
 use serde::de::DeserializeOwned;
@@ -27,17 +27,34 @@ use tokio::io::{AsyncBufRead, AsyncWrite};
 
 use crate::alpha::entities::enums::Platform;
 use crate::alpha::entities::tenant_packages;
-use crate::alpha::schemas::{FileName, PackageName, PackageVersion};
+use crate::alpha::schemas::{FileName, PackageHashes, PackageName, PackageVersion};
 use crate::alpha::session::framing::{self, FramingError};
 
 /// The version of these messages. Another version is refused with a clear message. Version 2
 /// sends the files of a run after the test case file, which a runner of version 1 would take as
-/// bytes of the session.
-pub const PROTOCOL_VERSION: u32 = 2;
-/// The largest message: a certificate or its request is about one kibibyte, and `start` with the
-/// 500 packages that an allow list has at most and the 100 files that a tenant has at most is
-/// under 240 kibibytes.
-const MAX_MESSAGE_BYTES: u64 = 256 * 1024;
+/// bytes of the session. Version 3 sends every hash of a package (`hashes`), which a runner of
+/// version 2 cannot read.
+pub const PROTOCOL_VERSION: u32 = 3;
+
+/// The messages of one direction, with the largest one that the side that reads them takes.
+pub trait Message: DeserializeOwned {
+    const MAX_BYTES: u64;
+}
+
+impl Message for FromRunner {
+    /// The orchestrator reads `enrol` before it knows the runner, so the limit stays small: a
+    /// certificate request is about one kibibyte.
+    const MAX_BYTES: u64 = 256 * 1024;
+}
+
+impl Message for FromOrchestrator {
+    /// The runner reads only from the server that it verified. The largest message is `start`
+    /// with the 500 packages that an allow list has at most, each with 256 hashes, and the 100
+    /// files that a tenant has at most: 500 x (256 x 67 bytes for a quoted hash and its comma +
+    /// about 250 bytes of name and version) is about 8.7 million bytes, and 100 x about 310
+    /// bytes of a file name and its size is 31 thousand: under 9 MiB.
+    const MAX_BYTES: u64 = 16 * 1024 * 1024;
+}
 
 /// It has no `Debug`: `enrol` holds the one-time token.
 #[derive(Serialize, Deserialize)]
@@ -100,21 +117,21 @@ pub enum FromOrchestrator {
     SendReport,
 }
 
-/// One Python package of a run: what `requirements.txt` asks for, with the SHA-256 of its file in
-/// the allow list of the tenant. Checked when it is read.
+/// One Python package of a run: what `requirements.txt` asks for, with the SHA-256 of each of its
+/// files in the allow list of the tenant. Checked when it is read.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Package {
     pub name: PackageName,
     pub version: PackageVersion,
-    pub sha256: Sha256Digest,
+    pub hashes: PackageHashes,
 }
 
 impl TryFrom<&tenant_packages::Model> for Package {
     type Error = &'static str;
 
     fn try_from(row: &tenant_packages::Model) -> Result<Self, Self::Error> {
-        let sha256 = <[u8; 32]>::try_from(row.sha256.as_slice()).map_err(|_| "a SHA-256 value has 32 bytes")?;
-        Ok(Self { name: PackageName::try_from(row.name.clone())?, version: PackageVersion::try_from(row.version.clone())?, sha256: Sha256Digest(sha256) })
+        let hashes = row.hashes.iter().map(|hash| <[u8; 32]>::try_from(hash.as_slice()).map(Sha256Digest).map_err(|_| "a SHA-256 value has 32 bytes")).collect::<Result<Vec<Sha256Digest>, &'static str>>()?;
+        Ok(Self { name: PackageName::try_from(row.name.clone())?, version: PackageVersion::try_from(row.version.clone())?, hashes: PackageHashes::try_from(hashes)? })
     }
 }
 
@@ -159,8 +176,8 @@ pub async fn send(writer: &mut (impl AsyncWrite + Unpin), message: &impl Seriali
     framing::write_message(writer, &body).await
 }
 
-pub async fn receive<T: DeserializeOwned>(reader: &mut (impl AsyncBufRead + Unpin)) -> Result<T, WireError> {
-    let body = framing::read_message_within(reader, MAX_MESSAGE_BYTES).await?.ok_or(WireError::Closed)?;
+pub async fn receive<T: Message>(reader: &mut (impl AsyncBufRead + Unpin)) -> Result<T, WireError> {
+    let body = framing::read_message_within(reader, T::MAX_BYTES).await?.ok_or(WireError::Closed)?;
     Ok(serde_json::from_slice(&body)?)
 }
 
@@ -188,21 +205,43 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_largest_start_is_sent_and_read() {
+        let hashes: Vec<String> = (0..256_u32).map(|number| format!("{number:064x}")).collect();
+        let packages: Vec<serde_json::Value> = (0..500).map(|number| json!({"name": format!("p{number}{}", "x".repeat(95)), "version": "1".repeat(100), "hashes": hashes})).collect();
+        let files: Vec<serde_json::Value> = (0..100).map(|_| json!({"file_name": "é".repeat(127) + "x", "size_bytes": u64::MAX})).collect();
+        let start: FromOrchestrator = serde_json::from_value(json!({"type": "start", "time_limit_ms": u64::MAX, "archive_bytes": u64::MAX, "packages": packages, "files": files})).unwrap();
+        let mut bytes = Vec::new();
+        send(&mut bytes, &start).await.unwrap();
+        assert!(bytes.len() > 8_000_000 && (bytes.len() as u64) < 9 * 1024 * 1024, "{}", bytes.len());
+        let Ok(FromOrchestrator::Start { packages, files, .. }) = receive(&mut BufReader::new(bytes.as_slice())).await else { panic!("the start was not read") };
+        assert_eq!((packages.len(), packages[499].hashes.as_slice().len(), files.len()), (500, 256, 100));
+    }
+
+    #[tokio::test]
     async fn the_packages_of_a_run_are_checked_when_they_are_read() {
         let digest = "0f".repeat(32);
         let start = |package: serde_json::Value| json!({"type": "start", "time_limit_ms": 1, "archive_bytes": 1, "packages": [package]});
         let read = |message: serde_json::Value| serde_json::from_value::<FromOrchestrator>(message);
 
-        let Ok(FromOrchestrator::Start { packages, .. }) = read(start(json!({"name": "Ruamel_Yaml", "version": "0.18.6", "sha256": digest}))) else { panic!("a start with a package") };
-        assert_eq!((packages[0].name.as_str(), packages[0].version.as_str(), packages[0].sha256.0), ("ruamel-yaml", "0.18.6", [0x0f; 32]));
-        for wrong in [json!({"name": "-a", "version": "1", "sha256": digest}), json!({"name": "a", "version": "1 --index-url x", "sha256": digest}), json!({"name": "a", "version": "1", "sha256": "AB".repeat(32)})] {
+        let Ok(FromOrchestrator::Start { packages, .. }) = read(start(json!({"name": "Ruamel_Yaml", "version": "0.18.6", "hashes": [digest, "01".repeat(32)]}))) else { panic!("a start with a package") };
+        assert_eq!((packages[0].name.as_str(), packages[0].version.as_str(), packages[0].hashes.as_slice()), ("ruamel-yaml", "0.18.6", [Sha256Digest([0x01; 32]), Sha256Digest([0x0f; 32])].as_slice()));
+        let wrong = [
+            json!({"name": "-a", "version": "1", "hashes": [digest]}),
+            json!({"name": "a", "version": "1 --index-url x", "hashes": [digest]}),
+            json!({"name": "a", "version": "1", "hashes": ["AB".repeat(32)]}),
+            json!({"name": "a", "version": "1", "hashes": []}),
+            json!({"name": "a", "version": "1", "sha256": digest}),
+        ];
+        for wrong in wrong {
             assert!(read(start(wrong.clone())).is_err(), "{wrong}");
         }
 
         // From the allow list of a tenant; a damaged row is no package.
-        let row = |sha256: Vec<u8>| tenant_packages::Model { tenant_id: 1, name: "requests".to_owned(), version: "2.32.0".to_owned(), sha256 };
-        assert_eq!(Package::try_from(&row(vec![1; 32])).unwrap().sha256, Sha256Digest([1; 32]));
-        assert!(Package::try_from(&row(vec![1; 31])).is_err());
+        let row = |hashes: Vec<Vec<u8>>| tenant_packages::Model { tenant_id: 1, name: "requests".to_owned(), version: "2.32.0".to_owned(), hashes };
+        assert_eq!(Package::try_from(&row(vec![vec![2; 32], vec![1; 32]])).unwrap().hashes.as_slice(), [Sha256Digest([1; 32]), Sha256Digest([2; 32])]);
+        for damaged in [vec![vec![1; 31]], vec![], vec![vec![1; 32], vec![1; 32]]] {
+            assert!(Package::try_from(&row(damaged)).is_err());
+        }
     }
 
     #[test]

@@ -40,6 +40,7 @@ use crate::alpha::runs::local::{self, PACKAGES_VARIABLE, Place, SHUTDOWN_GRACE};
 use crate::alpha::runs::process::{Limits, Pipes, Process, Spec};
 use crate::alpha::runs::run::{RUNNER_ENDED, RunFile, TESTCASE_FILE};
 use crate::alpha::runs::wire::{self, Certificate, Ended, FileHeader, FromOrchestrator, FromRunner, Package};
+use crate::alpha::schemas::PackageHashes;
 use crate::alpha::session::framing;
 use crate::integrations::core_version;
 use crate::pki;
@@ -137,7 +138,7 @@ enum Packages {
     /// The installer failed: no package index, a package that the index does not have as a built
     /// package, or an installer that could not start.
     Unavailable,
-    /// A file does not have the SHA-256 of the allow list.
+    /// A file has none of the SHA-256 values of the allow list.
     HashMismatch,
     /// The installation did not end in time.
     TimeLimit,
@@ -159,7 +160,7 @@ impl Packages {
         let (code, message) = match self {
             Self::Ready => return None,
             Self::Unavailable => ("packages_unavailable", "The runner could not install the Python packages of the test case: its package index cannot be reached, or does not have them as built packages."),
-            Self::HashMismatch => ("packages_hash_mismatch", "A Python package of the test case was not installed: its file from the package index of the runner does not have the SHA-256 of the allow list of the tenant."),
+            Self::HashMismatch => ("packages_hash_mismatch", "A Python package of the test case was not installed: its file from the package index of the runner has none of the SHA-256 values of the allow list of the tenant."),
             Self::TimeLimit => ("packages_time_limit", "The Python packages of the test case were not installed on the runner within the time of the run."),
         };
         Some(FromRunner::Failed { code: code.to_owned(), message: message.to_owned() })
@@ -362,7 +363,8 @@ impl Runner {
         }
         let mut place = self.place.clone();
         if !packages.is_empty() {
-            let list = packages.iter().map(|package| format!("{}=={} {}", package.name.as_str(), package.version.as_str(), package.sha256)).collect::<Vec<String>>().join("\n");
+            let hashes = |package: &Package| package.hashes.as_slice().iter().map(ToString::to_string).collect::<Vec<String>>().join(",");
+            let list = packages.iter().map(|package| format!("{}=={} {}", package.name.as_str(), package.version.as_str(), hashes(package))).collect::<Vec<String>>().join("\n");
             // The folder of the packages is named after the list with its hashes: a run never
             // finds files that were installed for other hashes. Half of the digest keeps the
             // paths of the package files short.
@@ -482,10 +484,8 @@ async fn install(place: &Place, archive: &[u8], packages: &[Package]) -> Package
 /// takes the package index that the account of the runner is set up with. Every process of the
 /// installer is in a job, which is killed at the time limit.
 async fn install_in(place: &Place, folder: &Path, archive: &[u8], packages: &[Package]) -> Result<Packages> {
-    // shortcut: the allow list has one SHA-256 for a package, and a package with compiled code has
-    // another file for each system and Python version, so it can be allowed for one kind of
-    // runner only; upgrade to several hashes for a package when the runners of a tenant differ.
-    let hashes: BTreeMap<String, String> = packages.iter().map(|package| (format!("{}=={}", package.name.as_str(), package.version.as_str()), package.sha256.to_string())).collect();
+    // Every hash of a package: pip installs the file of the index that has one of them.
+    let hashes: BTreeMap<String, &PackageHashes> = packages.iter().map(|package| (format!("{}=={}", package.name.as_str(), package.version.as_str()), &package.hashes)).collect();
     let (testcase_file, hashes_file) = (folder.join(TESTCASE_FILE), folder.join("hashes.json"));
     tokio::fs::create_dir(folder).await.context("create the folder of the installation")?;
     tokio::fs::write(&testcase_file, archive).await.context("write the test case file")?;
@@ -941,7 +941,7 @@ with zipfile.ZipFile(f"{shelf}/alyvix_test_extra-{version}-py3-none-any.whl", "w
 
     #[tokio::test]
     #[ignore = "needs ALYVIX_TEST_DATABASE_URL and ALYVIX_TEST_RUNTIME_HOME"]
-    async fn a_run_gets_its_packages_installed_first_and_a_file_of_another_hash_is_refused() {
+    async fn a_run_gets_its_packages_installed_first_by_any_of_their_hashes_and_a_file_of_another_hash_is_refused() {
         let server = Server::start().await;
         let shelf = server.root.join("shelf");
         std::fs::create_dir(&shelf).unwrap();
@@ -959,9 +959,9 @@ with zipfile.ZipFile(f"{shelf}/alyvix_test_extra-{version}-py3-none-any.whl", "w
         let (runner, shutdown) = start(settings.clone());
         server.free_slots(1).await;
 
-        let run = async |version: &str, sha256: Sha256Digest| {
+        let run = async |version: &str, hashes: &[Sha256Digest]| {
             let archive = testing::archive_requiring(testing::minimal(), &format!("alyvix-test-extra=={version}\n")).await;
-            let package = serde_json::from_value(json!({"name": "alyvix-test-extra", "version": version, "sha256": sha256})).unwrap();
+            let package = serde_json::from_value(json!({"name": "alyvix-test-extra", "version": version, "hashes": hashes})).unwrap();
             let mut slot = server.take(server.tenant);
             let request = Request { packages: vec![package], ..request(archive, Duration::from_secs(300)) };
             let outcome = execute_on(slot.connection.take().unwrap(), request).await;
@@ -970,18 +970,20 @@ with zipfile.ZipFile(f"{shelf}/alyvix_test_extra-{version}-py3-none-any.whl", "w
             outcome
         };
 
-        // The runtime of the run finds the folder that the runner made before it.
-        let executed = run("1.0", digest).await.unwrap();
+        // The allow list has the hash of the file of another kind of runner too: the file of the
+        // index has one of the hashes, and the runtime of the run finds the folder that the runner
+        // made before it.
+        let executed = run("1.0", &[Sha256Digest([0; 32]), digest]).await.unwrap();
         assert_eq!((executed.finished.exit, executed.finished.error_code.as_deref()), (RunExit::Ok, None));
         let installed = settings.state_dir.join("packages");
         assert_eq!(left_in(&installed), 1);
 
-        // The same package with another hash in the allow list: the folder that is there is not
-        // used, and the file is refused. A package that the index does not have. In both cases
+        // The same package with only another hash in the allow list: the folder that is there is
+        // not used, and the file is refused. A package that the index does not have. In both cases
         // the run does not start, and nothing is left of the installation.
-        let failure = run("1.0", Sha256Digest([0; 32])).await.unwrap_err();
+        let failure = run("1.0", &[Sha256Digest([0; 32])]).await.unwrap_err();
         assert_eq!(failure.code(), "packages_hash_mismatch", "{failure:?}");
-        let failure = run("3.0", digest).await.unwrap_err();
+        let failure = run("3.0", &[digest]).await.unwrap_err();
         assert_eq!(failure.code(), "packages_unavailable", "{failure:?}");
         assert_eq!((left_in(&installed), left_in(&settings.work_dir)), (1, 0));
 

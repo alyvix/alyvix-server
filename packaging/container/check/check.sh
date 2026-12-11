@@ -7,7 +7,8 @@
 #  1. PostgreSQL with TLS and the server start; the server runs as compose.yaml says (users,
 #     capabilities, files).
 #  2. An administrator creates a tenant, its OpenTelemetry channel, a secret, a test case and a
-#     runner in the API, and gives the enrolment token to the runner container.
+#     runner in the API, and gives the enrolment token to the runner container. The allow list
+#     of the Python packages of the tenant is sent and read back in the text format.
 #  3. The runner enrols and connects; it runs as compose.yaml says, and the browser starts with
 #     its sandbox under the system call filter of the image.
 #  4. A schedule is created; its run happens on the runner, and its measures reach the
@@ -239,6 +240,21 @@ ok "OpenTelemetry channel of the tenant towards the collector"
 
 json 204 PUT "/alpha/v1/$tenant/secrets/password" "{\"value\": \"$(random)\"}" > /dev/null
 ok "the secret that the test case asks for"
+
+# The allow list of the Python packages as a requirements file with hashes, sent and read back
+# with the curl options of docs/packages.md: written as the server writes it, it comes back the same.
+packages_path="/alpha/v1/super-admin/tenants/$tenant_id/packages"
+repeat64() { printf "$1%.0s" {1..64}; }
+printf 'numpy==2.1.0 \\\n    --hash=sha256:%s \\\n    --hash=sha256:%s\nrequests==2.32.3 \\\n    --hash=sha256:%s\n' \
+    "$(repeat64 0)" "$(repeat64 a)" "$(repeat64 b)" > "$work/requirements.txt"
+expect 200 PUT "$packages_path" --header 'Content-Type: text/plain' --header 'Accept: text/plain' \
+    --data-binary "@$work/requirements.txt" > "$work/sent.txt"
+expect 200 GET "$packages_path" --header 'Accept: text/plain' > "$work/read.txt"
+cmp --silent "$work/requirements.txt" "$work/sent.txt" && cmp --silent "$work/requirements.txt" "$work/read.txt" ||
+    fail "the allow list did not come back as it was sent"
+# The test case of this check asks for no package: the empty list of before is put back.
+expect 200 PUT "$packages_path" --header 'Content-Type: text/plain' --data-binary '' > /dev/null
+ok "the allow list of the tenant, sent and read back as a requirements file with hashes"
 
 testcase_id=$(expect 201 POST "/alpha/v1/$tenant/testcases?name=portal_login" \
     --header 'Content-Type: application/vnd.alyvix.testcase+zip' --data-binary "@$testcase_file" | jq --exit-status --raw-output '.id')
