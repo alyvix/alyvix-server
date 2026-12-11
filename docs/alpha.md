@@ -2241,6 +2241,159 @@ The runner image has these settings in its own `runner.json`, and takes only
 `ALYVIX_RUNNER_ORCHESTRATOR` from the environment (see
 [docs/containers.md](containers.md#configuration)).
 
+### A runner on a host
+
+On a machine that is not a container, a runner is a service that starts with the machine:
+`AlyvixRunner` on Windows, `alyvix-runner.service` on Linux. The runner starts the programs of the
+folder that its settings name (`runtime_home`), so **it never runs as LocalSystem or root**, and
+only an administrator can change `runner.json`. The orchestrator of the server is not involved:
+it never starts a program from a path that a configuration value chooses.
+
+```mermaid
+flowchart LR
+    admin["Administrator / root"]
+    subgraph windows ["Windows"]
+        scm["Service Control Manager"]
+        wrunner["Runner role: service/windows.rs run_runner<br/>NT SERVICE\AlyvixRunner, only SeChangeNotifyPrivilege"]
+        wsettings["%ProgramData%\Alyvix\runner.json<br/>changed only by Administrators and SYSTEM"]
+        wfolders["state_dir, work_dir, logs\runner<br/>AlyvixRunner, Administrators, SYSTEM"]
+        wruntime["python of runtime_home: browsers check,<br/>package installer, runs (job object)"]
+    end
+    subgraph linux ["Linux"]
+        systemd["systemd: alyvix-runner.service"]
+        lrunner["Runner role: alyvix-server --runner<br/>user alyvix-runner, no capability, NoNewPrivileges"]
+        lsettings["/etc/alyvix/runner.json<br/>root"]
+        lfolders["/var/lib/alyvix-runner<br/>alyvix-runner 0700, the only writable folder"]
+        lruntime["python of runtime_home: browsers check,<br/>package installer, runs (process group)"]
+    end
+    admin -->|"--install-runner-service: checks runner.json, protects the folders, registers the service"| scm
+    admin -->|"systemctl enable --now alyvix-runner"| systemd
+    scm -->|"starts alyvix-server.exe; the service name says the role"| wrunner
+    systemd -->|"starts the executable as alyvix-runner"| lrunner
+    wrunner -->|"reads"| wsettings
+    wrunner -->|"identity.json, packages, run folders, log files"| wfolders
+    wrunner -->|"starts with its own account"| wruntime
+    lrunner -->|"reads"| lsettings
+    lrunner -->|"identity.json, packages, run folders"| lfolders
+    lrunner -->|"starts with its own account"| lruntime
+```
+
+_Who starts what, and under which account. Each program that the runner starts has the account
+of the runner; nothing runs with the rights of the administrator who installed it._
+
+**Windows**, from an elevated prompt:
+
+1. Install the executable in a folder that only administrators can change (for example
+   `C:\Program Files\Alyvix\server`), and the runtime with its browsers in such a folder too,
+   from an elevated prompt: whoever can add or change a file there runs code with the account
+   of the runner.
+2. Copy the certificate of the internal authority of the server (`certs\internal\ca.crt`) to
+   `%ProgramData%\Alyvix\ca.crt`.
+3. Write `%ProgramData%\Alyvix\runner.json` with absolute folders, for example:
+
+   ```json
+   {
+     "orchestrator": "alyvix.example.com:7444",
+     "authority_file": "C:\\ProgramData\\Alyvix\\ca.crt",
+     "token_file": "C:\\ProgramData\\AlyvixRunner\\state\\token.txt",
+     "state_dir": "C:\\ProgramData\\AlyvixRunner\\state",
+     "work_dir": "C:\\ProgramData\\AlyvixRunner\\work",
+     "runtime_home": "C:\\Program Files\\Alyvix\\runtime\\Scripts",
+     "browsers": "C:\\Program Files\\Alyvix\\runtime\\browsers"
+   }
+   ```
+
+   The file must be owned by the Administrators and changed only by them and SYSTEM:
+
+   ```powershell
+   $settings = "$env:ProgramData\Alyvix\runner.json"
+   icacls $settings /setowner '*S-1-5-32-544'
+   icacls $settings /inheritance:r /grant:r '*S-1-5-18:(F)' '*S-1-5-32-544:(F)' '*S-1-5-32-545:(R)'
+   ```
+
+4. `& "C:\Program Files\Alyvix\server\alyvix-server.exe" --install-runner-service`
+5. Write the one-time enrolment token into the file of `token_file`, inside `state_dir`, which
+   the installation has just closed to everybody but the runner, the Administrators and SYSTEM.
+6. `Start-Service AlyvixRunner`. The registry of the runners shows it, with `browser_sandbox`.
+
+What `--install-runner-service` does (`commands.rs: install_runner_service`):
+
+- It refuses a `runner.json` that is missing, cannot be read or is not the settings of a runner;
+  one whose `state_dir` or `work_dir` is not absolute (the service does not start in the folder
+  of the prompt) or holds the file; and one that an account other than the Administrators and
+  SYSTEM can change: its owner, who may always change the permissions, and every entry that lets
+  an account write the file, delete it or change its permissions (`acl.rs: writers`).
+- It refuses in the same way, and names the path and the accounts, when somebody else can
+  change what the file names: the certificate of `authority_file`, which says which orchestrator
+  the runner trusts, and the folders `runtime_home` and `browsers`, whose programs the runner
+  starts (in a folder, adding a file counts). Only the folder itself is read, not every file
+  under it: keep the whole installation of the runtime as its folder is. The installer of
+  Windows (`TrustedInstaller`), which owns what is under `Program Files`, is accepted.
+- It creates `state_dir`, `work_dir` and `%ProgramData%\Alyvix\logs\runner` when they are
+  missing, and gives each one a protected permission list: the account of the service may
+  modify, the Administrators and SYSTEM have full control, the owner is the Administrators,
+  and what is inside is reset to inherit this list (`acl.rs: tenant_folder`).
+- It registers `AlyvixRunner` ("Alyvix Runner") with the virtual account
+  `NT SERVICE\AlyvixRunner`: no password exists, and the account has a service SID of its own
+  (`S-1-5-80-...`, computed from the name) and no privilege but `SeChangeNotifyPrivilege`, as the
+  web server. Automatic start, a restart 60 seconds after a crash. The service is not started,
+  and `--install-service` does not install it: a server has no runner unless one is asked for.
+  Run again, it sets everything again.
+- `--uninstall-runner-service` stops and removes the service and keeps its folders, which hold
+  the key and the certificate of the runner.
+
+The service reads the same `runner.json` as `--runner` in a terminal, and the variables
+`ALYVIX_RUNNER_<KEY>` of the machine, not of a user. It logs the events that a terminal shows
+into `%ProgramData%\Alyvix\logs\runner\YYYYMMDD_AlyvixService.log`; when it cannot start, the
+reason goes to the Application log of Windows with the source `AlyvixRunner`, as for the other
+two services. A stop from the Service Control Manager ends the runner as Ctrl+C does: a run that
+is going is killed with every process of its job, and the server stores it as `runner_lost`.
+A runner dials again, with a pause of 30 seconds at most, until the orchestrator answers,
+also when it has no certificate yet and must enrol: a machine may start before its server.
+It ends with an error only when it cannot work at all, for example when the orchestrator
+refuses its token.
+
+**Linux**, as root:
+
+1. Install the executable as `/usr/lib/alyvix/server/alyvix-server`,
+   [alyvix-runner.service](../packaging/linux/alyvix-runner.service) in
+   `/etc/systemd/system`, and [sysusers.d/alyvix.conf](../packaging/linux/sysusers.d/alyvix.conf)
+   in `/etc/sysusers.d`, then `systemd-sysusers` (it creates the user `alyvix-runner`).
+2. Install the runtime with its browsers in a folder that only root can change, for example
+   `/opt/alyvix-runtime`.
+3. Write `/etc/alyvix/runner.json` (owner root, not writable by others) and `/etc/alyvix/ca.crt`,
+   with `state_dir` `/var/lib/alyvix-runner` and `work_dir` `/var/lib/alyvix-runner/work`:
+   the unit lets the runner write nowhere else.
+4. Write the token: `install -d -o alyvix-runner -g alyvix-runner -m 0700 /var/lib/alyvix-runner`,
+   then the token into `/var/lib/alyvix-runner/token`, owner `alyvix-runner`, mode `0600`.
+5. `systemctl enable --now alyvix-runner`; its log is `journalctl -u alyvix-runner`.
+
+The unit runs `alyvix-server --runner` as the system user `alyvix-runner`, with no capability
+(`CapabilityBoundingSet=` empty), `NoNewPrivileges`, a `/tmp` of its own (`PrivateTmp`), a
+system that is read-only (`ProtectSystem=strict`) except `/var/lib/alyvix-runner`
+(`StateDirectory`, mode `0700`), and `UMask=0077`. It is restarted 5 seconds after a failure.
+`RestrictNamespaces` and a system call
+filter are not set: the sandbox of the browser is built with user namespaces. A run on Linux is
+a process group without limits of processes or memory (see "Limits and open items" of
+`SECURITY.md`); `TasksMax=` and `MemoryMax=` in a drop-in of the unit set limits for the whole
+service.
+
+**Checked by the workflow `Alpha`** (job `runner-service`, on hosted machines with an orchestrator
+that nobody answers at, so that the runner keeps trying to enrol):
+
+- Windows: a `runner.json` that the users can change, and then a `runtime_home` that they can
+  change, are refused by name and leave no service; the
+  installation; the owner and the entries of the three folders; the privileges and the SID type
+  of the service; the service running under `NT SERVICE\AlyvixRunner` with automatic start; its
+  log file; a stop with exit code 0 within 60 seconds; the removal.
+- Linux: `systemd-analyze verify` on the unit; the unit running as `alyvix-runner` without
+  restarts, with no effective capability and `NoNewPrivs`; its log in the journal; a stop with
+  the result `success`.
+
+**Not checked yet:** a run, and the browser with its sandbox, from either service (the
+`browser_sandbox` of the registry says it for each runner); the options of the unit with a
+browser; the enrolment of a service.
+
 ### Python packages on a runner
 
 A run installs nothing: the runner installs the Python packages of a test case with the runtime,

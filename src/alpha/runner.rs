@@ -223,7 +223,11 @@ struct Runner {
 
 /// Runs the role until `shutdown`.
 pub async fn run(settings: RunnerSettings, shutdown: CancellationToken) -> Result<()> {
-    let runner = Arc::new(Runner::prepare(settings).await?);
+    // A runner without a certificate waits here for its orchestrator.
+    let runner = tokio::select! {
+        () = shutdown.cancelled() => return Ok(()),
+        prepared = Runner::prepare(settings) => Arc::new(prepared?),
+    };
     let mut wanted = runner.slots.subscribe();
     let mut connections = JoinSet::new();
     let mut started = 0;
@@ -635,12 +639,26 @@ async fn dial(address: &str, authority_pem: &str, identity: Option<&Identity>) -
     Ok((BufReader::new(reader), writer))
 }
 
+/// Dials until the orchestrator answers: a runner that starts with its machine may be up before
+/// its orchestrator, and a service that ended would stay down.
+async fn dial_until_answered(address: &str, authority_pem: &str) -> (Reader, Writer) {
+    let mut pause = Duration::from_secs(1);
+    loop {
+        match dial(address, authority_pem, None).await {
+            Ok(connection) => return connection,
+            Err(error) => tracing::warn!("The runner cannot enrol yet: {error:#}"),
+        }
+        tokio::time::sleep(pause).await;
+        pause = (pause * 2).min(LONGEST_PAUSE);
+    }
+}
+
 /// Makes a key pair and gets a certificate for it with the one-time token.
 async fn enrol(settings: &RunnerSettings, authority_pem: &str) -> Result<Identity> {
     let token_file = settings.token_file.as_ref().context("the runner has no certificate and no token_file to enrol with")?;
     let token = tokio::fs::read_to_string(token_file).await.with_context(|| format!("read the enrolment token, {}", token_file.display()))?;
     let (key_pem, request_pem) = pki::runner_request()?;
-    let (mut reader, mut writer) = dial(&settings.orchestrator, authority_pem, None).await?;
+    let (mut reader, mut writer) = dial_until_answered(&settings.orchestrator, authority_pem).await;
     let enrol = FromRunner::Enrol { protocol_version: wire::PROTOCOL_VERSION, token: token.trim().to_owned(), request_pem };
     wire::send(&mut writer, &enrol).await?;
     match answer(&mut reader).await? {
@@ -652,8 +670,8 @@ async fn enrol(settings: &RunnerSettings, authority_pem: &str) -> Result<Identit
 
 async fn store(file: &Path, identity: &Identity) -> Result<()> {
     let (file, content) = (file.to_owned(), serde_json::to_vec(identity)?);
-    // shortcut: on Windows the file takes the permissions of the state folder, which whoever
-    // installs the runner must make private; upgrade when the runner is installed as a service.
+    // On Windows the file takes the permissions of the state folder, which
+    // `--install-runner-service` gives to the account of the service and the administrators only.
     tokio::task::spawn_blocking(move || {
         if let Some(folder) = file.parent() {
             std::fs::create_dir_all(folder).with_context(|| format!("create {}", folder.display()))?;
@@ -782,6 +800,35 @@ mod tests {
             local::remove_folder(&self.root).await;
             self.database.drop().await;
         }
+    }
+
+    #[tokio::test]
+    async fn a_runner_without_a_certificate_waits_for_an_orchestrator_that_does_not_answer() {
+        let root = std::env::temp_dir().join(format!("alyvix-runner-test-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("ca.crt"), InternalCa::for_tests().certificate_pem()).unwrap();
+        std::fs::write(root.join("token"), "a token").unwrap();
+        // A port that nothing listens on: it was free a moment ago.
+        let nobody = TcpListener::bind("127.0.0.1:0").await.unwrap().local_addr().unwrap().to_string();
+        let settings = RunnerSettings {
+            orchestrator: nobody,
+            authority_file: root.join("ca.crt"),
+            token_file: Some(root.join("token")),
+            state_dir: root.join("state"),
+            runtime_home: root.join("no runtime"),
+            browsers: root.join("browsers"),
+            work_dir: root.join("work"),
+            max_processes: default_processes(),
+            max_memory_mb: default_memory_mb(),
+            max_report_mb: default_report_mb(),
+        };
+        let (runner, shutdown) = start(settings);
+        // Long enough for more than one try.
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        assert!(!runner.is_finished(), "the runner ended instead of trying again");
+        shutdown.cancel();
+        tokio::time::timeout(SOON, runner).await.expect("the runner stops when it is asked to").unwrap().unwrap();
+        local::remove_folder(&root).await;
     }
 
     fn start(settings: RunnerSettings) -> (JoinHandle<Result<()>>, CancellationToken) {

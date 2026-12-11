@@ -1,0 +1,32 @@
+[Unit]
+Description=Alyvix Runner
+Documentation=file:///usr/share/doc/alyvix/SECURITY.md
+# The runner dials the orchestrator of its server; it has no listening port.
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=exec
+# The settings are /etc/alyvix/runner.json; state_dir and work_dir go under /var/lib/alyvix-runner.
+ExecStart=/usr/lib/alyvix/server/alyvix-server --runner
+# Not root: the runner starts the runtime from the folder that runner.json names, and the code of
+# the test cases runs with this account.
+User=alyvix-runner
+Group=alyvix-runner
+# No capability, and nothing that the runner starts can gain one.
+CapabilityBoundingSet=
+AmbientCapabilities=
+NoNewPrivileges=yes
+# Everything read-only but its own folder, and a /tmp of its own.
+ProtectSystem=strict
+StateDirectory=alyvix-runner
+StateDirectoryMode=0700
+PrivateTmp=yes
+UMask=0077
+# The browser of the test cases builds its sandbox with user namespaces. RestrictNamespaces takes
+# them away, as a SystemCallFilter without clone and unshare would, so neither is set here.
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

@@ -42,14 +42,14 @@ use crate::desktop::rdp::{LOCAL_HOST, RdpConnection, RdpTarget};
 use crate::desktop::viewer::{self, KeyboardHookMode};
 
 /// Without a mode the process is a Windows service started by the Service Control Manager: the
-/// service name says whether it is the orchestrator or the web server. On Linux the systemd units
-/// pass `--orchestrator` or `--webserver`.
+/// service name says whether it is the orchestrator, the web server or a runner. On Linux the
+/// systemd units pass `--orchestrator`, `--webserver` or `--runner`.
 #[derive(Parser)]
 #[command(name = "alyvix-server", version, about = "Alyvix Server: the Alyvix Orchestrator and the Alyvix Web Server")]
 #[command(group(ArgGroup::new("mode").args([
     "orchestrator", "webserver", "client_rdp", "rdp_sessions", "license_request", "import_license", "migrate_legacy",
     "install_service", "uninstall_service", "fix_permissions", "db_tls_init", "new_master_key", "export_secrets",
-    "import_secrets", "runner",
+    "import_secrets", "runner", "install_runner_service", "uninstall_runner_service",
 ])))]
 struct Cli {
     /// Run the Alyvix Orchestrator in this terminal (LocalSystem / root: an elevated prompt or sudo).
@@ -89,6 +89,12 @@ struct Cli {
     /// Windows: remove the two services.
     #[arg(long)]
     uninstall_service: bool,
+    /// Windows: install the service of a runner, with the settings of `runner.json`.
+    #[arg(long)]
+    install_runner_service: bool,
+    /// Windows: remove the service of a runner. Its folders are kept.
+    #[arg(long)]
+    uninstall_runner_service: bool,
     /// Apply again the permissions of every file and folder of Alyvix.
     #[arg(long)]
     fix_permissions: bool,
@@ -167,6 +173,8 @@ fn main() -> ExitCode {
         || cli.migrate_legacy
         || cli.install_service
         || cli.uninstall_service
+        || cli.install_runner_service
+        || cli.uninstall_runner_service
         || cli.fix_permissions
         || cli.db_tls_init.is_some()
         || cli.new_master_key
@@ -177,7 +185,7 @@ fn main() -> ExitCode {
         return service::windows::run();
         #[cfg(unix)]
         {
-            eprintln!("Choose a mode: --orchestrator or --webserver (see --help).");
+            eprintln!("Choose a mode: --orchestrator, --webserver or --runner (see --help).");
             return ExitCode::FAILURE;
         }
     }
@@ -294,6 +302,10 @@ async fn dispatch(cli: Cli) -> Result<()> {
         commands::install_services()
     } else if cli.uninstall_service {
         commands::uninstall_services()
+    } else if cli.install_runner_service {
+        commands::install_runner_service()
+    } else if cli.uninstall_runner_service {
+        commands::uninstall_runner_service()
     } else if cli.fix_permissions {
         commands::fix_permissions()
     } else if let Some(dir) = cli.db_tls_init {
@@ -313,7 +325,7 @@ async fn runner() -> Result<()> {
     logging::init_console();
     #[cfg(any(windows, target_os = "linux"))]
     {
-        let file = platform::Paths::resolve()?.config_dir.join("runner.json");
+        let file = platform::Paths::resolve()?.runner_settings_file();
         alpha::runner::run(alpha::runner::RunnerSettings::load(&file)?, shutdown_on_signal()).await
     }
     #[cfg(not(any(windows, target_os = "linux")))]

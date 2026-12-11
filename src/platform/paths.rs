@@ -147,6 +147,18 @@ impl Paths {
         self.log_dir.join("webserver")
     }
 
+    /// Fallback log files of the runner service on Windows. On Linux the runner logs to the
+    /// journal.
+    #[cfg(windows)]
+    pub fn runner_log_dir(&self) -> PathBuf {
+        self.log_dir.join("runner")
+    }
+
+    /// The settings of a runner.
+    pub fn runner_settings_file(&self) -> PathBuf {
+        self.config_dir.join("runner.json")
+    }
+
     pub fn license_dir(&self) -> PathBuf {
         self.state_dir.join("license")
     }

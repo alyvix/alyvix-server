@@ -188,7 +188,8 @@ root.
 8. **Runner.** `docker compose up --detach runner`. It enrols with the token, keeps its key and
    its certificate in its volume, and connects one time for each slot.
    `GET /alpha/v1/super-admin/runners` shows it as `enrolled`, with `open_connections`. A runner
-   that cannot reach the server ends; the restart policy starts it again.
+   that cannot reach the server yet tries again by itself; one whose token is refused ends, and
+   the restart policy starts it again.
 
 ```mermaid
 sequenceDiagram

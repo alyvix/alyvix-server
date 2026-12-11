@@ -1,8 +1,8 @@
 # SPDX-FileCopyrightText: 2026 Alan Pipitone
 # SPDX-License-Identifier: AGPL-3.0-or-later
 
-# The checks of every push to `main`, on Linux and on Windows: lint, tests, and the tests that
-# need a database and the runtime, which start real runs.
+# The checks of every push to `main`, on Linux and on Windows: lint, tests, the tests that need a
+# database and the runtime, which start real runs, and the runner installed as a service.
 #
 # The build needs two things next to the folder of this repository:
 #   alyvix-alpha                 the runtime, from the branch `alpha` of the public repository
@@ -121,3 +121,178 @@ jobs:
         env:
           ALYVIX_TEST_DATABASE_URL: postgres://postgres@127.0.0.1:54329/postgres
         run: cargo test --locked -- --ignored "alpha::"
+
+  # The runner as a service of a host: installed, started under its own account, checked, stopped
+  # and removed. Nobody answers at the address of its orchestrator, so no run is tried here.
+  runner-service:
+    name: Runner service (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-2025]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: alyvix-server
+      - name: Get the runtime
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: alyvix/alyvix
+          ref: alpha
+          path: alyvix-alpha
+      - name: Get the timeperiod crate
+        env:
+          TIMEPERIOD_GIT_TOKEN: ${{ secrets.TIMEPERIOD_GIT_TOKEN }}
+          TIMEPERIOD_GIT_USER: ${{ secrets.TIMEPERIOD_GIT_USER }}
+        run: |
+          if [ -z "$TIMEPERIOD_GIT_TOKEN" ]; then
+            echo "::error::The secret TIMEPERIOD_GIT_TOKEN is not set. See the top of this workflow file."
+            exit 1
+          fi
+          # As in the job above: the credentials never reach a command line or the clone.
+          git -c credential.helper= -c credential.helper='!f() { echo "username=${TIMEPERIOD_GIT_USER:-x-token-auth}"; echo "password=${TIMEPERIOD_GIT_TOKEN}"; }; f' \
+            clone --quiet --depth 1 --branch develop \
+            https://bitbucket.org/siwuerthphoenix/timeperiod.git siwuerthphoenix-timeperiod
+      - name: Install the system libraries the build needs
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends \
+            pkg-config libasound2-dev libopus-dev libwayland-dev libxkbcommon-dev libsqlite3-dev libacl1-dev
+      - name: Install the Rust toolchain
+        run: rustup toolchain install stable --no-self-update --profile minimal && rustup default stable
+      - name: Build
+        working-directory: alyvix-server
+        run: cargo build --locked
+
+      - name: Install, check and remove the service (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $server = "$env:ProgramFiles\Alyvix\server"
+          New-Item -ItemType Directory -Force $server | Out-Null
+          Copy-Item alyvix-server\target\debug\alyvix-server.exe $server
+          $exe = "$server\alyvix-server.exe"
+          $config = "$env:ProgramData\Alyvix"
+          $root = "$env:RUNNER_TEMP\runner"
+          # No runtime is installed: the folders are there for the check of who can change them.
+          $runtime = "$env:ProgramFiles\Alyvix\runtime"
+          New-Item -ItemType Directory -Force $config, $root, "$runtime\Scripts", "$runtime\browsers" | Out-Null
+          # The runner reads the certificate of the authority only to dial.
+          Set-Content -Encoding utf8NoBOM "$config\ca.crt" 'not a certificate'
+          $settings = "$config\runner.json"
+          @{
+            orchestrator = '127.0.0.1:9'
+            authority_file = "$config\ca.crt"
+            token_file = "$root\state\token.txt"
+            state_dir = "$root\state"
+            runtime_home = "$runtime\Scripts"
+            browsers = "$runtime\browsers"
+            work_dir = "$root\work"
+          } | ConvertTo-Json | Set-Content -Encoding utf8NoBOM $settings
+
+          # The installation must refuse, name the path that the users can change, and leave no service.
+          function Assert-Refused([string] $path) {
+            $PSNativeCommandUseErrorActionPreference = $false
+            $said = & $exe --install-runner-service 2>&1 | Out-String
+            if ($LASTEXITCODE -eq 0 -or $said -notlike "*$path can be changed by*") {
+              throw "the installation did not refuse ${path}: exit code $LASTEXITCODE, $said"
+            }
+            if (Get-Service AlyvixRunner -ErrorAction SilentlyContinue) { throw 'the refused installation left a service' }
+          }
+
+          # What the settings name is owned by the administrators, whoever made it.
+          icacls "$config\ca.crt" /setowner '*S-1-5-32-544' | Out-Null
+          icacls $runtime /setowner '*S-1-5-32-544' /T | Out-Null
+          # The settings: owned by the administrators, changed only by them and the system.
+          icacls $settings /grant '*S-1-5-32-545:(M)' | Out-Null
+          Assert-Refused $settings
+          icacls $settings /setowner '*S-1-5-32-544' | Out-Null
+          icacls $settings /inheritance:r /grant:r '*S-1-5-18:(F)' '*S-1-5-32-544:(F)' '*S-1-5-32-545:(R)' | Out-Null
+          # The folder of the programs that the runner starts.
+          icacls "$runtime\Scripts" /grant '*S-1-5-32-545:(M)' | Out-Null
+          Assert-Refused "$runtime\Scripts"
+          icacls "$runtime\Scripts" /remove:g '*S-1-5-32-545' | Out-Null
+          & $exe --install-runner-service
+
+          $expected = @('BUILTIN\Administrators', 'NT AUTHORITY\SYSTEM', 'NT SERVICE\AlyvixRunner')
+          foreach ($folder in "$root\state", "$root\work", "$config\logs\runner") {
+            $acl = Get-Acl $folder
+            $names = @($acl.Access | ForEach-Object { $_.IdentityReference.Value } | Sort-Object -Unique)
+            if (-not $acl.AreAccessRulesProtected -or $acl.Owner -ne 'BUILTIN\Administrators' -or (Compare-Object $expected $names)) {
+              throw "$folder has the owner $($acl.Owner) and the entries $($names -join ', ')"
+            }
+          }
+          $privileges = sc.exe qprivs AlyvixRunner | Out-String
+          if ((([regex]::Matches($privileges, 'Se\w+Privilege')).Value -join ',') -ne 'SeChangeNotifyPrivilege') { throw $privileges }
+          if ((sc.exe qsidtype AlyvixRunner | Out-String) -notmatch 'UNRESTRICTED') { throw 'the service has no SID of its own' }
+
+          # The token goes into the folder that the installation has just closed. Nobody answers
+          # the enrolment, so the runner tries again and again.
+          Set-Content -Encoding utf8NoBOM "$root\state\token.txt" 'no orchestrator reads this token'
+          Start-Service AlyvixRunner
+          Start-Sleep -Seconds 10
+          $service = Get-CimInstance Win32_Service -Filter "Name='AlyvixRunner'"
+          if ($service.State -ne 'Running' -or $service.StartMode -ne 'Auto' -or $service.StartName -ne 'NT SERVICE\AlyvixRunner') {
+            throw "the service is $($service.State), $($service.StartMode), $($service.StartName)"
+          }
+          $process = Get-CimInstance Win32_Process -Filter "ProcessId=$($service.ProcessId)"
+          $owner = Invoke-CimMethod -InputObject $process -MethodName GetOwner
+          if ("$($owner.Domain)\$($owner.User)" -ne 'NT SERVICE\AlyvixRunner') { throw "the process runs as $($owner.Domain)\$($owner.User)" }
+          $log = Get-ChildItem "$config\logs\runner" -Filter '*_AlyvixService.log'
+          if (-not (Select-String -Path $log.FullName -Pattern 'The runner cannot enrol yet' -Quiet)) { throw 'the service wrote no log' }
+
+          $stop = Measure-Command { Stop-Service AlyvixRunner }
+          $service = Get-CimInstance Win32_Service -Filter "Name='AlyvixRunner'"
+          if ($service.State -ne 'Stopped' -or $service.ExitCode -ne 0 -or $stop.TotalSeconds -gt 60) {
+            throw "the service stopped in $($stop.TotalSeconds) s with $($service.State), exit code $($service.ExitCode)"
+          }
+
+          & $exe --uninstall-runner-service
+          # The Service Control Manager removes the service when the last handle to it is closed.
+          for ($wait = 0; (Get-Service AlyvixRunner -ErrorAction SilentlyContinue) -and $wait -lt 30; $wait++) { Start-Sleep -Seconds 1 }
+          if (Get-Service AlyvixRunner -ErrorAction SilentlyContinue) { throw 'the service is still there' }
+
+      - name: Install, check and remove the service (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo install -D --mode=0755 alyvix-server/target/debug/alyvix-server /usr/lib/alyvix/server/alyvix-server
+          sudo install -D --mode=0644 alyvix-server/packaging/linux/sysusers.d/alyvix.conf /etc/sysusers.d/alyvix.conf
+          sudo install -D --mode=0644 alyvix-server/packaging/linux/alyvix-runner.service /etc/systemd/system/alyvix-runner.service
+          sudo systemd-sysusers
+          sudo systemd-analyze verify /etc/systemd/system/alyvix-runner.service
+
+          sudo install -d --mode=0755 /etc/alyvix
+          echo 'not a certificate' | sudo tee /etc/alyvix/ca.crt > /dev/null
+          sudo tee /etc/alyvix/runner.json > /dev/null <<'JSON'
+          {
+            "orchestrator": "127.0.0.1:9",
+            "authority_file": "/etc/alyvix/ca.crt",
+            "token_file": "/var/lib/alyvix-runner/token",
+            "state_dir": "/var/lib/alyvix-runner",
+            "runtime_home": "/opt/alyvix-runtime/bin",
+            "browsers": "/opt/alyvix-runtime/browsers",
+            "work_dir": "/var/lib/alyvix-runner/work"
+          }
+          JSON
+          # As on Windows: nobody answers the enrolment, so the runner tries again and again.
+          sudo install -d --mode=0700 --owner=alyvix-runner --group=alyvix-runner /var/lib/alyvix-runner
+          echo 'no orchestrator reads this token' | sudo tee /var/lib/alyvix-runner/token > /dev/null
+          sudo chown alyvix-runner:alyvix-runner /var/lib/alyvix-runner/token
+          sudo chmod 0600 /var/lib/alyvix-runner/token
+
+          sudo systemctl daemon-reload
+          sudo systemctl start alyvix-runner
+          sleep 10
+          systemctl is-active alyvix-runner
+          test "$(systemctl show --property=NRestarts --value alyvix-runner)" = 0
+          pid="$(systemctl show --property=MainPID --value alyvix-runner)"
+          test "$(stat --format=%U "/proc/$pid")" = alyvix-runner
+          grep -E '^CapEff:\s+0+$' "/proc/$pid/status"
+          grep -E '^NoNewPrivs:\s+1$' "/proc/$pid/status"
+          sudo journalctl --unit=alyvix-runner --no-pager | grep 'The runner cannot enrol yet'
+          sudo systemctl stop alyvix-runner
+          test "$(systemctl show --property=Result --value alyvix-runner)" = success

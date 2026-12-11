@@ -164,11 +164,12 @@ Details: [docs/desktop.md](docs/desktop.md#status-written-to-the-database) and
 
 | Command | What it does |
 | --- | --- |
-| `alyvix-server` | A Windows service, started by the Service Control Manager; the service name says the role. |
+| `alyvix-server` | A Windows service, started by the Service Control Manager; the service name says the role (orchestrator, web server or runner). |
 | `alyvix-server --orchestrator` | The orchestrator in this terminal, until Ctrl+C. Elevated prompt / root only. On Linux the systemd unit runs it this way. |
 | `alyvix-server --webserver` | The web server in this terminal, until Ctrl+C. Elevated prompt / root (or, on Linux, the `alyvix-web` user of the unit). The orchestrator must be running. |
-| `alyvix-server --runner` | A runner of the new test cases in this terminal, until Ctrl+C: a place on another machine that executes the runs a server gives it. It needs no elevated prompt, no database and no `config.json`; its settings are in `runner.json`. On Windows and on Linux. See [Runners](docs/alpha.md#runners). |
+| `alyvix-server --runner` | A runner of the new test cases in this terminal, until Ctrl+C: a place on another machine that executes the runs a server gives it. It needs no elevated prompt, no database and no `config.json`; its settings are in `runner.json`. On Windows and on Linux. See [Runners](docs/alpha.md#runners). The systemd unit of a runner runs it this way. |
 | `alyvix-server --install-service` / `--uninstall-service` | Windows: installs / removes the two services (and removes the service of the previous version). |
+| `alyvix-server --install-runner-service` / `--uninstall-runner-service` | Windows, elevated: installs / removes the service `AlyvixRunner`, a runner under its own virtual account. The installation checks `runner.json` and protects the folders it names; the removal keeps them. Not part of `--install-service`. See [A runner on a host](docs/alpha.md#a-runner-on-a-host). |
 | `alyvix-server --fix-permissions` | Applies again the permissions of every file and folder of Alyvix. |
 | `alyvix-server --db-tls-init DIR` | Certificates and configuration lines to turn TLS on in a local PostgreSQL. In the printed `pg_hba.conf` lines (`hostssl` for `<alyvix_server_db_name>`, `postgres` and, only until `--migrate-legacy` is done, `<alyvix_service_old_db_name>`, on `127.0.0.1/32` and `::1/128`), `<db_username>` is `server.database.username` of `config.json`, `<alyvix_server_db_name>` is `server.database.name` (default `alyvix_server`) and `<alyvix_service_old_db_name>` is `alyvix_service`. Details: [SECURITY.md](SECURITY.md#9-database). |
 | `alyvix-server --new-master-key` | Encrypts every secret again under a new master key (orchestrator stopped). |
@@ -295,6 +296,10 @@ Linux: the package installs [alyvix-orchestrator.service](packaging/linux/alyvix
 
 Before the first start: enable TLS on PostgreSQL and fill `config.json` (see the
 [installation checklist](SECURITY.md#17-installation-checklist)).
+
+A runner of the new test cases on a host that is not a container is a service of its own:
+`--install-runner-service` on Windows, [alyvix-runner.service](packaging/linux/alyvix-runner.service)
+on Linux. The steps are in [A runner on a host](docs/alpha.md#a-runner-on-a-host).
 
 ## Containers
 

@@ -4,8 +4,8 @@
 //! Windows services: the Service Control Manager starts the process without arguments.
 //!
 //! `run` hands the main thread to the SCM dispatcher. The SCM then calls `service_main` on another
-//! thread with the name of the service, which says the role: `AlyvixOrchestrator` or
-//! `AlyvixWebServer` (one executable). The role runs on a tokio runtime
+//! thread with the name of the service, which says the role: `AlyvixOrchestrator`,
+//! `AlyvixWebServer` or `AlyvixRunner` (one executable). The role runs on a tokio runtime
 //! until a stop request cancels the token.
 
 use std::ffi::c_void;
@@ -26,9 +26,11 @@ use windows::Win32::System::Services::{
 };
 use windows::core::{HSTRING, PCWSTR, PWSTR, w};
 
-use crate::config::Overrides;
-use crate::platform::identity::{ORCHESTRATOR_SERVICE_NAME, WEB_SERVICE_NAME};
-use crate::{orchestrator, webserver};
+use crate::alpha::runner::{self, RunnerSettings};
+use crate::config::{LogLevel, Overrides};
+use crate::platform::Paths;
+use crate::platform::identity::{ORCHESTRATOR_SERVICE_NAME, RUNNER_SERVICE_NAME, WEB_SERVICE_NAME};
+use crate::{logging, orchestrator, webserver};
 
 /// For an own-process service the SCM ignores this name: the real one arrives in `service_main`.
 const DISPATCH_NAME: PCWSTR = w!("Alyvix");
@@ -54,8 +56,8 @@ pub fn run() -> ExitCode {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) if err.code() == ERROR_FAILED_SERVICE_CONTROLLER_CONNECT.to_hresult() => {
             eprintln!(
-                "Not started by the Service Control Manager. Use --orchestrator or --webserver to run a role in \
-                 this terminal, or --install-service to install the services."
+                "Not started by the Service Control Manager. Use --orchestrator, --webserver or --runner to run a \
+                 role in this terminal, or --install-service to install the services."
             );
             ExitCode::FAILURE
         }
@@ -140,6 +142,8 @@ unsafe extern "system" fn service_main(argc: u32, argv: *mut PWSTR) {
         runtime.block_on(orchestrator::run(Overrides::default(), None, stop))
     } else if name.eq_ignore_ascii_case(WEB_SERVICE_NAME) {
         runtime.block_on(webserver::run(Overrides::default(), None, stop))
+    } else if name.eq_ignore_ascii_case(RUNNER_SERVICE_NAME) {
+        runtime.block_on(run_runner(stop))
     } else {
         Err(anyhow::anyhow!(
             "unknown service name {name:?}: install the services again with --install-service"
@@ -153,6 +157,14 @@ unsafe extern "system" fn service_main(argc: u32, argv: *mut PWSTR) {
             set_status(SERVICE_STOPPED, 0, 1);
         }
     }
+}
+
+/// The runner role. Its log goes to files of its own folder, as the logs of the other two
+/// services do while they have no database, with the events that it shows in a terminal.
+async fn run_runner(stop: CancellationToken) -> anyhow::Result<()> {
+    let paths = Paths::resolve()?;
+    logging::init(LogLevel::Debug, false, paths.runner_log_dir());
+    runner::run(RunnerSettings::load(&paths.runner_settings_file())?, stop).await
 }
 
 unsafe extern "system" fn control_handler(control: u32, _event_type: u32, _event_data: *mut c_void, _context: *mut c_void) -> u32 {

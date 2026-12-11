@@ -268,7 +268,7 @@ pub async fn import_secrets(overrides: &Overrides, file: &Path) -> Result<()> {
 }
 
 #[cfg(windows)]
-pub use windows_services::{install_services, uninstall_services};
+pub use windows_services::{install_runner_service, install_services, uninstall_runner_service, uninstall_services};
 
 #[cfg(unix)]
 pub fn install_services() -> Result<()> {
@@ -285,9 +285,23 @@ pub fn uninstall_services() -> Result<()> {
     Ok(())
 }
 
+#[cfg(unix)]
+pub fn install_runner_service() -> Result<()> {
+    println!("On Linux the runner is the systemd unit alyvix-runner of the package: systemctl enable --now alyvix-runner");
+    Ok(())
+}
+
+#[cfg(unix)]
+pub fn uninstall_runner_service() -> Result<()> {
+    println!("On Linux: systemctl disable --now alyvix-runner");
+    Ok(())
+}
+
 #[cfg(windows)]
 mod windows_services {
-    use anyhow::{Context, Result};
+    use std::path::Path;
+
+    use anyhow::{Context, Result, bail};
     use windows::Win32::Foundation::{ERROR_SERVICE_DOES_NOT_EXIST, ERROR_SERVICE_EXISTS};
     use windows::Win32::System::Services::{
         ChangeServiceConfig2W, ChangeServiceConfigW, CloseServiceHandle, ControlService, CreateServiceW, DeleteService,
@@ -300,7 +314,15 @@ mod windows_services {
     use windows::core::{HSTRING, PCWSTR, PWSTR};
 
     use super::require_admin;
-    use crate::platform::identity::{ORCHESTRATOR_SERVICE_NAME, WEB_SERVICE_NAME};
+    use crate::alpha::runner::RunnerSettings;
+    use crate::platform::identity::{
+        self, ADMINISTRATORS_SID, ORCHESTRATOR_SERVICE_NAME, RUNNER_SERVICE_NAME, SYSTEM_SID, WEB_SERVICE_NAME,
+    };
+    use crate::platform::{Paths, acl};
+
+    /// `NT SERVICE\TrustedInstaller`, the installer of Windows: it owns what is under
+    /// `Program Files`.
+    const TRUSTED_INSTALLER_SID: &str = "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464";
 
     /// Names of the single service of the previous versions.
     const OLD_SERVICES: [&str; 2] = ["AlyvixServer", "Alyvix Server"];
@@ -424,8 +446,9 @@ mod windows_services {
             .context("set the restart on failure")
     }
 
-    /// The web server: its own service SID, and no privilege but "Bypass traverse checking".
-    fn restrict_web_server(service: &Handle) -> Result<()> {
+    /// A service of a virtual account (the web server, a runner): its own service SID, and no
+    /// privilege but "Bypass traverse checking".
+    fn restrict(service: &Handle) -> Result<()> {
         let sid = SERVICE_SID_INFO { dwServiceSidType: SERVICE_SID_TYPE_UNRESTRICTED };
         // SAFETY: plain structure, alive during the call.
         unsafe { ChangeServiceConfig2W(service.0, SERVICE_CONFIG_SERVICE_SID_INFO, Some((&raw const sid).cast())) }
@@ -444,10 +467,19 @@ mod windows_services {
         Ok(Handle(unsafe { OpenSCManagerW(PCWSTR::null(), PCWSTR::null(), SC_MANAGER_ALL_ACCESS) }.context("open the Service Control Manager")?))
     }
 
+    /// The command line of every service: the executable alone, because the service name says
+    /// the role.
+    fn command_line(executable: &Path) -> String {
+        format!("\"{}\"", executable.display())
+    }
+
+    fn service_command() -> Result<String> {
+        Ok(command_line(&std::env::current_exe().context("resolve the path of the executable")?))
+    }
+
     pub fn install_services() -> anyhow::Result<()> {
         require_admin("--install-service")?;
-        let executable = std::env::current_exe().context("resolve the path of the executable")?;
-        let command = format!("\"{}\"", executable.display());
+        let command = service_command()?;
         let manager = manager()?;
         for old in OLD_SERVICES {
             if stop_and_delete(&manager, old)? {
@@ -478,7 +510,7 @@ mod windows_services {
             },
             &command,
         )?;
-        restrict_web_server(&web)?;
+        restrict(&web)?;
         println!("Installed the services {ORCHESTRATOR_SERVICE_NAME} (LocalSystem) and {WEB_SERVICE_NAME} (NT SERVICE\\{WEB_SERVICE_NAME}).");
         super::fix_permissions()
     }
@@ -492,5 +524,176 @@ mod windows_services {
             }
         }
         Ok(())
+    }
+
+    /// The accounts that can change `path`, without the ones that own the machine anyway.
+    fn others_who_can_change(path: &Path) -> Result<Vec<String>> {
+        let mut others: Vec<String> = acl::writers(path)?
+            .iter()
+            .filter(|account| ![SYSTEM_SID, ADMINISTRATORS_SID, TRUSTED_INSTALLER_SID].contains(&account.0.as_str()))
+            .map(identity::account_name)
+            .collect();
+        others.sort();
+        others.dedup();
+        Ok(others)
+    }
+
+    /// `runner.json` as the runner service will read it. The runner starts the programs of the
+    /// folders that the file names and trusts the orchestrator that its authority file names, so
+    /// only the administrators and the system may change the file and what it names. The folders
+    /// that the runner writes get permissions of their own: they cannot be relative or hold the
+    /// file.
+    fn runner_settings(file: &Path) -> Result<RunnerSettings> {
+        let text = std::fs::read_to_string(file)
+            .with_context(|| format!("cannot read {}: write the settings of the runner there first", file.display()))?;
+        let settings: RunnerSettings = serde_json::from_str(&text)
+            .with_context(|| format!("{} does not hold the settings of a runner", file.display()))?;
+        for (key, folder) in [("state_dir", &settings.state_dir), ("work_dir", &settings.work_dir)] {
+            if !folder.is_absolute() {
+                bail!("{key} of {} must be an absolute path: the service does not start in the folder of this prompt", file.display());
+            }
+            if file.starts_with(folder) {
+                bail!("{key} of {} holds the settings file: the account of the runner would be able to change it", file.display());
+            }
+        }
+        // Only the folder itself is read, not what it holds: the guide asks for a whole
+        // installation that only the administrators can change.
+        for path in [file, &settings.authority_file, &settings.runtime_home, &settings.browsers] {
+            let others = others_who_can_change(path).with_context(|| format!("check who can change {}", path.display()))?;
+            if !others.is_empty() {
+                bail!(
+                    "{} can be changed by {}: let only the Administrators own and change the settings of the runner, \
+                     the certificate of the authority and the folders of the runtime and of its browsers, because the \
+                     runner starts the programs that they hold",
+                    path.display(),
+                    others.join(", ")
+                );
+            }
+        }
+        Ok(settings)
+    }
+
+    pub fn install_runner_service() -> Result<()> {
+        require_admin("--install-runner-service")?;
+        let paths = Paths::resolve()?;
+        let settings = runner_settings(&paths.runner_settings_file())?;
+        let account = identity::runner_service_account();
+        for folder in [&settings.state_dir, &settings.work_dir, &paths.runner_log_dir()] {
+            std::fs::create_dir_all(folder).with_context(|| format!("create {}", folder.display()))?;
+            acl::tenant_folder(folder, std::slice::from_ref(&account)).with_context(|| format!("protect {}", folder.display()))?;
+        }
+        let manager = manager()?;
+        let runner = create_or_update(
+            &manager,
+            &Spec {
+                name: RUNNER_SERVICE_NAME,
+                display: "Alyvix Runner",
+                description: "Executes the runs that the orchestrator of an Alyvix server gives it. Runs without administrator rights.",
+                account: Some(format!("NT SERVICE\\{RUNNER_SERVICE_NAME}")),
+                dependencies: None,
+            },
+            &service_command()?,
+        )?;
+        restrict(&runner)?;
+        println!(
+            "Installed the service {RUNNER_SERVICE_NAME} (NT SERVICE\\{RUNNER_SERVICE_NAME}); its folders are {}, {} and {}. \
+             Start it with: sc.exe start {RUNNER_SERVICE_NAME}",
+            settings.state_dir.display(),
+            settings.work_dir.display(),
+            paths.runner_log_dir().display()
+        );
+        Ok(())
+    }
+
+    pub fn uninstall_runner_service() -> Result<()> {
+        require_admin("--uninstall-runner-service")?;
+        if stop_and_delete(&manager()?, RUNNER_SERVICE_NAME)? {
+            println!("Removed the service {RUNNER_SERVICE_NAME}. Its folders are kept: they hold its key and certificate.");
+        } else {
+            println!("The service {RUNNER_SERVICE_NAME} is not installed.");
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use std::path::{Path, PathBuf};
+
+        use super::{command_line, others_who_can_change, runner_settings};
+
+        #[test]
+        fn a_service_starts_the_executable_without_arguments() {
+            assert_eq!(
+                command_line(Path::new(r"C:\Program Files\Alyvix\server\alyvix-server.exe")),
+                r#""C:\Program Files\Alyvix\server\alyvix-server.exe""#
+            );
+        }
+
+        /// A settings file in a new folder of the temporary folder, which this user can change.
+        fn settings_file(content: &str) -> (PathBuf, PathBuf) {
+            let folder = std::env::temp_dir().join(format!("alyvix-runner-settings-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir(&folder).unwrap();
+            let file = folder.join("runner.json");
+            std::fs::write(&file, content).unwrap();
+            (folder, file)
+        }
+
+        fn refusal(content: &str) -> String {
+            let (folder, file) = settings_file(content);
+            let error = runner_settings(&file).err().map(|error| format!("{error:#}"));
+            std::fs::remove_dir_all(&folder).unwrap();
+            error.expect("the settings were taken")
+        }
+
+        fn settings(state_dir: &str, work_dir: &str) -> String {
+            serde_json::json!({
+                "orchestrator": "server.example:7444",
+                "authority_file": r"C:\Alyvix\ca.crt",
+                "state_dir": state_dir,
+                "runtime_home": r"C:\Alyvix\runtime\Scripts",
+                "browsers": r"C:\Alyvix\browsers",
+                "work_dir": work_dir,
+            })
+            .to_string()
+        }
+
+        #[test]
+        fn missing_or_broken_settings_are_refused() {
+            let missing = std::env::temp_dir().join(format!("alyvix-missing-{}", uuid::Uuid::new_v4())).join("runner.json");
+            assert!(format!("{:#}", runner_settings(&missing).unwrap_err()).contains("write the settings of the runner there first"));
+            assert!(refusal("{").contains("does not hold the settings of a runner"));
+            assert!(refusal("{}").contains("does not hold the settings of a runner"));
+        }
+
+        #[test]
+        fn folders_that_are_relative_or_hold_the_settings_are_refused() {
+            assert!(refusal(&settings("state", r"C:\Alyvix\work")).contains("state_dir of"));
+            assert!(refusal(&settings(r"C:\Alyvix\state", "work")).contains("work_dir of"));
+            let (folder, file) = settings_file("");
+            std::fs::write(&file, settings(&folder.to_string_lossy(), r"C:\Alyvix\work")).unwrap();
+            let error = format!("{:#}", runner_settings(&file).unwrap_err());
+            std::fs::remove_dir_all(&folder).unwrap();
+            assert!(error.contains("holds the settings file"), "{error}");
+        }
+
+        #[test]
+        fn a_folder_of_windows_is_changed_by_nobody_else_and_one_of_a_user_is() {
+            let windows = PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32");
+            assert_eq!(others_who_can_change(&windows).unwrap(), Vec::<String>::new());
+            // Every user may add a file here, which a program started from here would load.
+            let shared = PathBuf::from(std::env::var_os("ProgramData").unwrap());
+            assert!(!others_who_can_change(&shared).unwrap().is_empty());
+            let (folder, _) = settings_file("");
+            let others = others_who_can_change(&folder);
+            std::fs::remove_dir_all(&folder).unwrap();
+            assert!(!others.unwrap().is_empty());
+        }
+
+        #[test]
+        fn settings_that_another_account_can_change_are_refused() {
+            // The file belongs to the user of the test, as one written outside an elevated prompt.
+            let error = refusal(&settings(r"C:\Alyvix\state", r"C:\Alyvix\work"));
+            assert!(error.contains("can be changed by"), "{error}");
+        }
     }
 }

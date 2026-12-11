@@ -100,8 +100,18 @@ Trust boundaries, from the most to the least exposed:
 | Orchestrator (by hand) | Elevated prompt: `alyvix-server --orchestrator` | `sudo alyvix-server --orchestrator` | It refuses to start without Administrators / root. |
 | Web server (service) | Virtual account `NT SERVICE\AlyvixWebServer`, not in Administrators, only `SeChangeNotifyPrivilege` | User `alyvix-web`, only `CAP_NET_BIND_SERVICE` | Read its configuration, write its log folder, listen on its port. |
 | Web server (by hand) | Elevated prompt: `alyvix-server --webserver` | `sudo` (or as `alyvix-web`) | The orchestrator accepts it only from an administrator or the service account. |
+| Runner (service, on its own host) | Virtual account `NT SERVICE\AlyvixRunner`, not in Administrators, only `SeChangeNotifyPrivilege` | User `alyvix-runner`, no capability, `NoNewPrivileges` | Read its settings and the runtime, write its state, work and log folders, start the runtime. |
 | Agent | The OS account of the agent (local or domain) | The OS account of the agent (local or SSSD) | Its desktop, its private folder, its tenant folder. |
 | Admin commands | Elevated prompt | root | See [section 16](#16-admin-commands). |
+
+**Why the runner has an account of its own.** A runner starts the programs of the folder that
+`runtime_home` of its `runner.json` names, and the code of the test cases runs with its account.
+As LocalSystem or root, whoever could change that file or that folder, or take a run over, would
+own the machine. So the runner never runs with those rights: its service has an account that is
+not an administrator and has no privilege, and `--install-runner-service` refuses a `runner.json`
+that an account other than the Administrators and SYSTEM can change (see
+[A runner on a host](docs/alpha.md#a-runner-on-a-host)). The orchestrator, which is LocalSystem or
+root, still never starts a program from a path that a configuration value chooses.
 
 An account is compared by its **SID** on Windows and its **uid** on Linux, never by its name:
 `.\bot` and `HOST\bot` are the same account, a domain account and a local account with the same
@@ -572,6 +582,22 @@ Other hardening:
 Both services run the same executable; the name the Service Control Manager passes says the role.
 The default service DACL already lets only SYSTEM and Administrators change, start and stop them.
 
+A runner on its own host is a third service of the same executable, installed apart with
+`alyvix-server --install-runner-service` (elevated), never by `--install-service`:
+
+- it checks `%ProgramData%\Alyvix\runner.json`: refused when missing or not valid, when its
+  `state_dir` or `work_dir` is relative or holds the file, and when an account other than the
+  Administrators and SYSTEM can change it (owner included), or can change what it names: the
+  certificate of `authority_file` and the folders `runtime_home` and `browsers` (adding a file
+  to a folder counts; only the folder itself is read, not every file under it);
+- it gives `state_dir`, `work_dir` and `logs\runner` a protected DACL: `NT SERVICE\AlyvixRunner`
+  modify, SYSTEM and Administrators full, owner Administrators;
+- it registers **`AlyvixRunner`** ("Alyvix Runner"), virtual account `NT SERVICE\AlyvixRunner`,
+  unrestricted service SID, required privileges limited to `SeChangeNotifyPrivilege`, automatic
+  start, restart after 60 seconds on failure.
+
+`--uninstall-runner-service` removes it and keeps its folders.
+
 ### Linux
 
 The package installs:
@@ -585,7 +611,11 @@ The package installs:
   `CapabilityBoundingSet` limited to `CAP_NET_BIND_SERVICE`, `NoNewPrivileges`,
   `ProtectSystem=strict`, `ProtectHome`, `PrivateTmp`, `PrivateDevices`, writable only
   `/var/log/alyvix/webserver`, `Requires=` and `After=alyvix-orchestrator.service`;
-- `sysusers.d/alyvix.conf`: the system user `alyvix-web` (no login, no home);
+- `alyvix-runner.service`, for a runner on its own host: `User=alyvix-runner`, an empty
+  `CapabilityBoundingSet`, `NoNewPrivileges`, `PrivateTmp`, `ProtectSystem=strict` with only
+  `/var/lib/alyvix-runner` writable (`StateDirectory`, `0700`), `UMask=0077`. `RestrictNamespaces`
+  and a system call filter are left out: the browser builds its sandbox with user namespaces;
+- `sysusers.d/alyvix.conf`: the system users `alyvix-web` and `alyvix-runner` (no login, no home);
 - `tmpfiles.d/alyvix.conf`: the folders and their owners.
 
 Recommended: mount `/proc` with `hidepid=invisible`, so agents cannot see each other's processes
@@ -620,7 +650,9 @@ The images, `compose.yaml` and the Helm chart are described in
 ## 13. Logging
 
 - Each service writes its errors to the `log` table and, while the database cannot be reached, to
-  its own files: `logs/orchestrator/` and `logs/webserver/` (Linux `/var/log/alyvix/...`).
+  its own files: `logs/orchestrator/` and `logs/webserver/` (Linux `/var/log/alyvix/...`). A
+  runner has no database: its Windows service writes to `logs/runner/`, its Linux unit to the
+  journal.
 - No secret appears in a log line: secrets are `SecretString`s that print `********`, and the
   database connection has no URL.
 - Users of the API see only stable error codes and safe messages; details stay in the logs.
@@ -703,6 +735,7 @@ Passphrases are read with a hidden prompt, never from the command line.
 | `--webserver` | Runs the web server in this terminal. |
 | `--install-service` | Windows: installs the two services (see [section 12](#12-services)). |
 | `--uninstall-service` | Windows: removes the two services. |
+| `--install-runner-service` / `--uninstall-runner-service` | Windows: installs / removes the service of a runner (see [section 12](#12-services)). |
 | `--fix-permissions` | Applies the permissions of [section 11](#11-file-and-folder-permissions) now. |
 | `--db-tls-init DIR` | Certificates and configuration lines for PostgreSQL TLS. |
 | `--new-master-key` | Encrypts every secret and `encrypted_password` again under a new master key. It writes the new key as `master.key.next` first, so an interrupted run can simply be repeated. The orchestrator must be stopped. |

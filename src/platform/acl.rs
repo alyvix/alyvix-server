@@ -66,10 +66,19 @@ pub fn data_root(path: &Path) -> Result<()> {
 }
 
 /// Admins, plus read and write for the given accounts, on the folder and everything inside: the
-/// folder of one tenant.
+/// folder of one tenant, and the folders of the runner service on Windows.
 pub fn tenant_folder(path: &Path, accounts: &[AccountId]) -> Result<()> {
     let entries: Vec<(AccountId, Right)> = accounts.iter().map(|account| (account.clone(), Right::Modify)).collect();
     imp::apply(path, &entries, Mode::Tenant)
+}
+
+/// The accounts that can change a file, or what a folder holds: its owner, who may always
+/// rewrite the permissions, and every account that an entry of the permission list lets write
+/// the file (in a folder: add a file or delete one), delete it or change its permissions. A file
+/// without a permission list is open to everyone.
+#[cfg(windows)]
+pub fn writers(path: &Path) -> Result<Vec<AccountId>> {
+    imp::writers(path)
 }
 
 /// How the owner and the mode are chosen on Linux; on Windows the entries, and whether the
@@ -87,22 +96,28 @@ enum Mode {
 
 #[cfg(windows)]
 mod imp {
+    use std::ffi::c_void;
     use std::path::Path;
 
     use anyhow::{Context, Result, bail};
-    use windows::Win32::Foundation::{HLOCAL, LocalFree, WIN32_ERROR};
+    use windows::Win32::Foundation::{GENERIC_ALL, GENERIC_WRITE, HLOCAL, LocalFree, WIN32_ERROR};
     use windows::Win32::Security::Authorization::{
-        EXPLICIT_ACCESS_W, NO_MULTIPLE_TRUSTEE, ProgressInvokeNever, SE_FILE_OBJECT, SET_ACCESS, SetEntriesInAclW,
-        SetNamedSecurityInfoW, TRUSTEE_IS_SID, TRUSTEE_IS_UNKNOWN, TRUSTEE_W, TreeResetNamedSecurityInfoW,
+        EXPLICIT_ACCESS_W, GetNamedSecurityInfoW, NO_MULTIPLE_TRUSTEE, ProgressInvokeNever, SE_FILE_OBJECT, SET_ACCESS,
+        SetEntriesInAclW, SetNamedSecurityInfoW, TRUSTEE_IS_SID, TRUSTEE_IS_UNKNOWN, TRUSTEE_W,
+        TreeResetNamedSecurityInfoW,
     };
     use windows::Win32::Security::{
-        ACE_FLAGS, ACL, DACL_SECURITY_INFORMATION, NO_INHERITANCE, OBJECT_SECURITY_INFORMATION,
-        OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION, SUB_CONTAINERS_AND_OBJECTS_INHERIT,
+        ACCESS_ALLOWED_ACE, ACE_FLAGS, ACE_HEADER, ACL, DACL_SECURITY_INFORMATION, GetAce, INHERIT_ONLY_ACE,
+        NO_INHERITANCE, OBJECT_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION,
+        PSECURITY_DESCRIPTOR, PSID, SUB_CONTAINERS_AND_OBJECTS_INHERIT,
+    };
+    use windows::Win32::Storage::FileSystem::{
+        DELETE, FILE_APPEND_DATA, FILE_DELETE_CHILD, FILE_WRITE_DATA, WRITE_DAC, WRITE_OWNER,
     };
     use windows::core::{HSTRING, PWSTR};
 
     use super::{Mode, Right};
-    use crate::platform::identity::{ADMINISTRATORS_SID, AccountId, OwnedSid, SYSTEM_SID, USERS_SID};
+    use crate::platform::identity::{ADMINISTRATORS_SID, AccountId, OwnedSid, SYSTEM_SID, USERS_SID, sid_to_string};
 
     const FULL_CONTROL: u32 = 0x001F_01FF;
     const MODIFY: u32 = 0x0013_01BF;
@@ -192,6 +207,115 @@ mod imp {
             let _ = LocalFree(Some(HLOCAL(acl.cast())));
         }
         check(status, "setting the permissions", path).context("permissions not applied")
+    }
+
+    /// Writing the content, deleting the file or changing its permissions or its owner. On a
+    /// folder the first two add a file and a folder, and the third deletes what it holds.
+    const WRITE_RIGHTS: u32 = FILE_WRITE_DATA.0
+        | FILE_APPEND_DATA.0
+        | FILE_DELETE_CHILD.0
+        | DELETE.0
+        | WRITE_DAC.0
+        | WRITE_OWNER.0
+        | GENERIC_WRITE.0
+        | GENERIC_ALL.0;
+    /// The entry types that allow, and that start with the mask and the SID.
+    const ACCESS_ALLOWED_ACE_TYPE: u8 = 0;
+    const ACCESS_ALLOWED_CALLBACK_ACE_TYPE: u8 = 9;
+    const EVERYONE_SID: &str = "S-1-1-0";
+
+    fn grants_write(mask: u32) -> bool {
+        mask & WRITE_RIGHTS != 0
+    }
+
+    /// The security descriptor of `GetNamedSecurityInfoW`, freed on drop.
+    struct Descriptor(PSECURITY_DESCRIPTOR);
+
+    impl Drop for Descriptor {
+        fn drop(&mut self) {
+            // SAFETY: allocated by GetNamedSecurityInfoW with LocalAlloc, freed once.
+            unsafe {
+                let _ = LocalFree(Some(HLOCAL(self.0.0)));
+            }
+        }
+    }
+
+    pub fn writers(path: &Path) -> Result<Vec<AccountId>> {
+        let wide = HSTRING::from(path.as_os_str());
+        let mut owner = PSID::default();
+        let mut dacl: *mut ACL = std::ptr::null_mut();
+        let mut descriptor = PSECURITY_DESCRIPTOR::default();
+        // SAFETY: `wide` is a NUL-terminated path; the owner and the list point into the
+        // descriptor, which lives until the end of this function.
+        let status = unsafe {
+            GetNamedSecurityInfoW(
+                &wide,
+                SE_FILE_OBJECT,
+                OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+                Some(&raw mut owner),
+                None,
+                Some(&raw mut dacl),
+                None,
+                &raw mut descriptor,
+            )
+        };
+        check(status, "reading the permissions", path)?;
+        let _descriptor = Descriptor(descriptor);
+        // SAFETY: the owner SID of the descriptor above.
+        let mut accounts = vec![AccountId(unsafe { sid_to_string(owner)? })];
+        if dacl.is_null() {
+            accounts.push(AccountId(EVERYONE_SID.to_owned()));
+            return Ok(accounts);
+        }
+        // SAFETY: a valid list of the descriptor above.
+        let count = unsafe { (*dacl).AceCount };
+        for index in 0..u32::from(count) {
+            let mut ace: *mut c_void = std::ptr::null_mut();
+            // SAFETY: the index is below the count of the list; the entry stays in the descriptor.
+            unsafe { GetAce(dacl, index, &raw mut ace) }.with_context(|| format!("read the permissions of {}", path.display()))?;
+            // SAFETY: every entry starts with its header.
+            let header = unsafe { *ace.cast::<ACE_HEADER>() };
+            let applies = u32::from(header.AceFlags) & INHERIT_ONLY_ACE.0 == 0;
+            if !applies || !matches!(header.AceType, ACCESS_ALLOWED_ACE_TYPE | ACCESS_ALLOWED_CALLBACK_ACE_TYPE) {
+                continue;
+            }
+            // SAFETY: both allowing types have the layout of ACCESS_ALLOWED_ACE, the SID starts at
+            // `SidStart`.
+            let (mask, sid) = unsafe {
+                let allowed = ace.cast::<ACCESS_ALLOWED_ACE>();
+                ((*allowed).Mask, PSID((&raw mut (*allowed).SidStart).cast()))
+            };
+            if grants_write(mask) {
+                // SAFETY: the SID of the entry above.
+                accounts.push(AccountId(unsafe { sid_to_string(sid)? }));
+            }
+        }
+        Ok(accounts)
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::{FULL_CONTROL, MODIFY, READ_AND_EXECUTE, grants_write, writers};
+        use crate::platform::identity::{ADMINISTRATORS_SID, SYSTEM_SID};
+
+        #[test]
+        fn reading_is_not_writing() {
+            assert!(!grants_write(READ_AND_EXECUTE));
+            assert!(grants_write(MODIFY));
+            assert!(grants_write(FULL_CONTROL));
+            // Changing the permissions or the owner is as good as writing.
+            assert!(grants_write(0x0004_0000));
+            assert!(grants_write(0x0008_0000));
+        }
+
+        #[test]
+        fn the_writers_of_a_file_of_a_user_include_that_user() {
+            let file = std::env::temp_dir().join(format!("alyvix-writers-{}", uuid::Uuid::new_v4()));
+            std::fs::write(&file, "{}").unwrap();
+            let accounts = writers(&file).unwrap();
+            std::fs::remove_file(&file).unwrap();
+            assert!(accounts.iter().any(|account| account.0 != SYSTEM_SID && account.0 != ADMINISTRATORS_SID));
+        }
     }
 }
 
