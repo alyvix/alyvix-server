@@ -286,7 +286,7 @@ mod tests {
     async fn runner(db: &DatabaseConnection, name: &str, tenant_id: i32, location: &str, capabilities: &[&str]) -> i64 {
         let (runner, _) = runners::create(db, NewRunner { name, tenant_id, location, slots: 1, created_by: None }).await.unwrap();
         let capabilities: Vec<String> = capabilities.iter().map(|capability| (*capability).to_owned()).collect();
-        runners::seen(db, runner.id, "2.9.1", None, &capabilities).await.unwrap();
+        runners::seen(db, runner.id, "2.9.1", None, &capabilities, None).await.unwrap();
         runner.id
     }
 

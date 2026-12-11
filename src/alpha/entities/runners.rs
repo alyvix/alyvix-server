@@ -27,6 +27,9 @@ pub struct Model {
     pub executable_version: Option<String>,
     pub runtime_version: Option<String>,
     pub capabilities: Vec<String>,
+    /// `true`: the browser starts with its sandbox there; `false`: only without it; `None`: it
+    /// does not start, or the runner has not said it yet.
+    pub browser_sandbox: Option<bool>,
     pub last_seen_at: Option<DateTimeUtc>,
     pub created_by: Option<String>,
     pub created_at: DateTimeUtc,

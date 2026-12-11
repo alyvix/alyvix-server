@@ -130,7 +130,7 @@ mod system {
 
 /// The environment of a run: what Python, the browser library and the browser need to start, and
 /// folders of the run in place of the profile of an account. Nothing of the server is in it.
-fn environment(place: &Place, folder: &Path) -> io::Result<Vec<(String, String)>> {
+pub fn environment(place: &Place, folder: &Path) -> io::Result<Vec<(String, String)>> {
     let text = |path: &Path| path.to_str().map(str::to_owned).ok_or_else(|| io::Error::other("a path of the run is not text"));
     let mut variables = system::environment(&text(&folder.join("home"))?, &text(&folder.join("tmp"))?)?;
     variables.push(("PLAYWRIGHT_BROWSERS_PATH".to_owned(), text(&place.browsers)?));

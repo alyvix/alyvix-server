@@ -185,7 +185,7 @@ pub(crate) mod tests {
         assert!(schema_is_current(db).await.unwrap());
         // A second start changes nothing.
         migrate(db).await.unwrap();
-        assert_eq!(count(db, "SELECT count(*) FROM alpha.seaql_migrations", vec![]).await, 5);
+        assert_eq!(count(db, "SELECT count(*) FROM alpha.seaql_migrations", vec![]).await, 6);
         // The list of the public schema did not see the new migrations, and is still current.
         assert_eq!(count(db, public, vec![]).await, applied);
         assert!(bootstrap::schema_is_current(db).await.unwrap());

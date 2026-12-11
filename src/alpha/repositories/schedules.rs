@@ -107,6 +107,20 @@ pub async fn due(db: &impl ConnectionTrait, now: DateTime<Utc>, limit: u64) -> R
         .await
 }
 
+/// The test case and the fixed revision (`None`: the head) of each enabled schedule of the
+/// tenant, the oldest schedule first.
+pub async fn enabled_of_tenant(db: &impl ConnectionTrait, tenant_id: i32) -> Result<Vec<(Uuid, Option<Uuid>)>, DbErr> {
+    schedules::Entity::find()
+        .filter(schedules::Column::TenantId.eq(tenant_id))
+        .filter(schedules::Column::Enabled.eq(true))
+        .order_by_asc(schedules::Column::Id)
+        .select_only()
+        .columns([schedules::Column::TestcaseId, schedules::Column::RevisionId])
+        .into_tuple()
+        .all(db)
+        .await
+}
+
 /// Moves a schedule one interval after `now`: a server that was down does not run what it
 /// missed. `queued`: a run of the schedule was put in the queue.
 pub async fn advance(db: &impl ConnectionTrait, schedule: &schedules::Model, now: DateTime<Utc>, queued: bool) -> Result<(), DbErr> {

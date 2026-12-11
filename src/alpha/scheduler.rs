@@ -299,6 +299,35 @@ fn arguments(declared: &[Declared], mut tenant: Map<String, Value>, given: Map<S
     tenant
 }
 
+/// The packages that `requirements.txt` of a revision asks for, each with every SHA-256 of the
+/// allow list of the tenant; or why the tenant may not use them.
+fn allowed_packages(requirements: Option<&str>, allowed: &[tenant_packages::Model]) -> Result<Vec<Package>, Refused> {
+    // A row that cannot be read is a package that the list does not allow.
+    let damaged = |row: &tenant_packages::Model| Refused::PackageNotAllowed(vec![Pin { name: row.name.clone(), version: row.version.clone() }]);
+    check(requirements, allowed).and_then(|rows| rows.into_iter().map(|row| Package::try_from(row).map_err(|_| damaged(row))).collect())
+}
+
+/// The package lists that the enabled schedules of a tenant need now, checked against the allow
+/// list of the tenant as it is now, as [`Scheduler::admit`] checks a run: for a runner of the
+/// tenant, which installs them when it connects. A list that the allow list refuses is left out:
+/// its runs are refused when they are due. Each list comes once, in the order of the schedules.
+pub async fn package_lists(db: &impl ConnectionTrait, tenant_id: i32) -> Result<Vec<Vec<Package>>, DbErr> {
+    let allowed = packages::of_tenant(db, tenant_id).await?;
+    let mut lists: Vec<Vec<Package>> = Vec::new();
+    for (testcase_id, revision_id) in schedules::enabled_of_tenant(db, tenant_id).await? {
+        let Some(definition) = schedules::definition(db, tenant_id, testcase_id, revision_id).await? else {
+            continue;
+        };
+        if let Ok(list) = allowed_packages(definition.requirements.as_deref(), &allowed)
+            && !list.is_empty()
+            && !lists.contains(&list)
+        {
+            lists.push(list);
+        }
+    }
+    Ok(lists)
+}
+
 /// The file of the tenant that each file parameter of the revision gets: the one named by the text
 /// that the schedule or "run now" gives for the parameter, or else the one with the name of the
 /// parameter. A value that is not a text names no file, and the runtime refuses the run.
@@ -391,10 +420,7 @@ impl Scheduler {
         run.arguments = arguments(declared, tenant, std::mem::take(&mut run.arguments));
         run.secrets = declared.iter().filter(|parameter| parameter.given == Given::Secret).map(|parameter| parameter.name.clone()).collect();
         let allowed = packages::of_tenant(&self.db, run.tenant_id).await?;
-        // A row that cannot be read is a package that the list does not allow.
-        let damaged = |row: &tenant_packages::Model| Refused::PackageNotAllowed(vec![Pin { name: row.name.clone(), version: row.version.clone() }]);
-        let asked = check(requirements, &allowed).and_then(|rows| rows.into_iter().map(|row| Package::try_from(row).map_err(|_| damaged(row))).collect());
-        match asked {
+        match allowed_packages(requirements, &allowed) {
             Ok(packages) => run.packages = packages,
             Err(refused) => {
                 tracing::warn!("A run of the test case \"{}\" was not started: {refused}", run.testcase_name);
@@ -993,6 +1019,47 @@ mod tests {
         let sent: Vec<(&str, &str, Vec<[u8; 32]>)> = request.packages.iter().map(|package| (package.name.as_str(), package.version.as_str(), package.hashes.as_slice().iter().map(|hash| hash.0).collect())).collect();
         assert_eq!(sent, [("numpy", "2.0.0", vec![[7; 32], [9; 32]])]);
         fixture.next_ended().await;
+        fixture.database.drop().await;
+    }
+
+    #[tokio::test]
+    #[ignore = "needs ALYVIX_TEST_DATABASE_URL"]
+    async fn a_runner_gets_each_allowed_package_list_of_the_enabled_schedules_of_its_tenant_once() {
+        let fixture = Fixture::new(5).await;
+        let db = fixture.db();
+        let (ours, others, lone) = (fixture.tenant("ours").await, fixture.tenant("others").await, fixture.tenant("lone").await);
+        let allowed = |name: &str, version: &str| packages::Allowed { name: name.to_owned(), version: version.to_owned(), hashes: vec![[7; 32], [9; 32]] };
+        packages::replace(db, ours, vec![allowed("numpy", "2.0.0"), allowed("requests", "2.32.3")]).await.unwrap();
+        packages::replace(db, others, vec![allowed("pandas", "2.2.0")]).await.unwrap();
+        let scheduled = async |tenant: i32, name: &str, requirements: Option<&str>| {
+            let testcase = fixture.testcase(tenant, name).await;
+            if let Some(requirements) = requirements {
+                fixture.require(testcase, requirements).await;
+            }
+            fixture.schedule(tenant, testcase, None).await
+        };
+
+        // Two schedules of one test case and one of another, with the same list: one list, with
+        // every hash of the allow list.
+        let login = scheduled(ours, "login", Some("NumPy==2.0.0\n")).await;
+        let login = fixture.stored(login).await.testcase_id;
+        fixture.schedule(ours, login, None).await;
+        scheduled(ours, "search", Some("# the same\nnumpy==2.0.0\n")).await;
+        // A list that the allow list refuses, a disabled schedule, a test case without packages,
+        // and the schedule of another tenant give nothing.
+        scheduled(ours, "refused", Some("numpy==1.0.0\n")).await;
+        let disabled = scheduled(ours, "disabled", Some("requests==2.32.3\n")).await;
+        schedule_rows::Entity::update_many().col_expr(schedule_rows::Column::Enabled, Expr::value(false)).filter(schedule_rows::Column::Id.eq(disabled)).exec(db).await.unwrap();
+        scheduled(ours, "plain", None).await;
+        scheduled(others, "theirs", Some("pandas==2.2.0\n")).await;
+
+        let named = |lists: Vec<Vec<Package>>| lists.iter().map(|list| list.iter().map(|package| format!("{}=={} {}", package.name.as_str(), package.version.as_str(), package.hashes.as_slice().len())).collect::<Vec<String>>()).collect::<Vec<Vec<String>>>();
+        assert_eq!(named(package_lists(db, ours).await.unwrap()), [["numpy==2.0.0 2"]]);
+        assert_eq!(named(package_lists(db, others).await.unwrap()), [["pandas==2.2.0 2"]]);
+        assert!(package_lists(db, lone).await.unwrap().is_empty());
+        // Enabled again, the schedule gives its list, after the lists of the older schedules.
+        schedule_rows::Entity::update_many().col_expr(schedule_rows::Column::Enabled, Expr::value(true)).filter(schedule_rows::Column::Id.eq(disabled)).exec(db).await.unwrap();
+        assert_eq!(named(package_lists(db, ours).await.unwrap()), [["numpy==2.0.0 2"], ["requests==2.32.3 2"]]);
         fixture.database.drop().await;
     }
 

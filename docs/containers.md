@@ -203,8 +203,9 @@ sequenceDiagram
     A->>R: token file (user 10001, mode 0400) and authority file, then docker compose up runner
     R->>O: TLS 1.3 to server:7444 without a certificate, enrol (token, certificate request)
     O-->>R: enrolled (client certificate, 30 days), kept in /var/lib/alyvix-runner
-    R->>O: TLS 1.3 with the client certificate, hello (versions, capabilities)
-    O-->>R: welcome (name, slots, heartbeat)
+    R->>C: alyvix browsers check, once when the runner starts
+    R->>O: TLS 1.3 with the client certificate, hello (versions, capabilities, browser_sandbox)
+    O-->>R: welcome (name, slots, heartbeat), then prepare for each package list of the tenant
     A->>W: POST /alpha/v1/{tenant}/schedules
     Note over O: the scheduler finds the run due, the license gives a seat
     O->>R: start (time limit), then the test case file
@@ -275,6 +276,15 @@ On an Ubuntu host from 23.10 on, AppArmor may also restrict unprivileged user na
 (`kernel.apparmor_restrict_unprivileged_userns`). On the Ubuntu 24.04 machines of the workflow
 the sandbox starts with the filter of the runner and does not start with the default filter of
 Docker; another host may differ, and the check script shows it.
+
+**What a runner says.** A runner checks once, when it starts, whether the browser starts with its
+sandbox (`alyvix browsers check`, the same start as a run). It writes a warning when the browser
+starts only without it, and says the result in every `hello`: the registry keeps it as
+`browser_sandbox`, which `GET /alpha/v1/super-admin/runners` shows (`true`; `false` for a browser
+without its sandbox; `null` when the browser does not start or the runtime is missing), and the
+orchestrator writes a warning when a runner connects with `false`. A runner container that says
+`false` was started without `runner-seccomp.json`, or on a host whose AppArmor stops the user
+namespaces: start it again with the filter of the runner.
 
 When the filter is updated, take the new default filter of Docker and add the same rule again.
 

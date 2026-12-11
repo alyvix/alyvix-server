@@ -7,6 +7,8 @@
 //! ```text
 //! without a certificate:  runner: enrol            orchestrator: enrolled | refused   (closed)
 //! with a certificate:     runner: hello            orchestrator: welcome | refused
+//!   before the first run: orchestrator: prepare    runner: prepared   (once for each package
+//!                         list that the schedules of the tenant need now)
 //!   while idle:           orchestrator: ping       runner: pong (it may ask a new certificate)
 //!   one run:              orchestrator: start (with the packages and the files of the run),
 //!                         then the bytes of the test case file, then the bytes of each file
@@ -19,6 +21,8 @@
 //!
 //! Each side treats the other as one that can be taken over: a message has a size limit for each
 //! direction ([`Message`]), is read into these types, and anything else ends the connection.
+
+use std::time::Duration;
 
 use alyvix_format::Sha256Digest;
 use serde::de::DeserializeOwned;
@@ -33,8 +37,14 @@ use crate::alpha::session::framing::{self, FramingError};
 /// The version of these messages. Another version is refused with a clear message. Version 2
 /// sends the files of a run after the test case file, which a runner of version 1 would take as
 /// bytes of the session. Version 3 sends every hash of a package (`hashes`), which a runner of
-/// version 2 cannot read.
-pub const PROTOCOL_VERSION: u32 = 3;
+/// version 2 cannot read. Version 4 prepares the package lists of the tenant when a runner
+/// connects (`prepare`, `prepared`), and `hello` says whether the browser starts with its
+/// sandbox.
+pub const PROTOCOL_VERSION: u32 = 4;
+
+/// How long a runner gives the installation of a package list: the runtime gives its installer
+/// 30 minutes, and the runner has a second timer a minute later.
+pub const INSTALL_TIME_LIMIT: Duration = Duration::from_secs(31 * 60);
 
 /// The messages of one direction, with the largest one that the side that reads them takes.
 pub trait Message: DeserializeOwned {
@@ -72,6 +82,13 @@ pub enum FromRunner {
         runtime_version: Option<String>,
         platform: Platform,
         capabilities: Vec<String>,
+        /// `true`: the browser of the test cases starts with its sandbox; `false`: only without
+        /// it; `None`: it does not start, or the runtime is not installed.
+        browser_sandbox: Option<bool>,
+    },
+    /// The answer to `prepare`. `code`: `None` when the list is installed.
+    Prepared {
+        code: Option<NotPrepared>,
     },
     Pong {
         /// A certificate request, when the certificate of the runner is near its end.
@@ -98,6 +115,10 @@ pub enum FromOrchestrator {
         /// How many connections the runner keeps open: one for each run at the same time.
         slots: u32,
         heartbeat_seconds: u32,
+    },
+    /// A package list that the runner installs before the connection takes a run.
+    Prepare {
+        packages: Vec<Package>,
     },
     Ping,
     Renewed(Certificate),
@@ -132,6 +153,28 @@ impl TryFrom<&tenant_packages::Model> for Package {
     fn try_from(row: &tenant_packages::Model) -> Result<Self, Self::Error> {
         let hashes = row.hashes.iter().map(|hash| <[u8; 32]>::try_from(hash.as_slice()).map(Sha256Digest).map_err(|_| "a SHA-256 value has 32 bytes")).collect::<Result<Vec<Sha256Digest>, &'static str>>()?;
         Ok(Self { name: PackageName::try_from(row.name.clone())?, version: PackageVersion::try_from(row.version.clone())?, hashes: PackageHashes::try_from(hashes)? })
+    }
+}
+
+/// Why a runner did not install a package list: the code with which a run of the list fails.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum NotPrepared {
+    #[serde(rename = "packages_unavailable")]
+    Unavailable,
+    #[serde(rename = "packages_hash_mismatch")]
+    HashMismatch,
+    #[serde(rename = "packages_time_limit")]
+    TimeLimit,
+}
+
+impl NotPrepared {
+    /// The code of a run that fails for it.
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::Unavailable => "packages_unavailable",
+            Self::HashMismatch => "packages_hash_mismatch",
+            Self::TimeLimit => "packages_time_limit",
+        }
     }
 }
 
@@ -242,6 +285,19 @@ mod tests {
         for damaged in [vec![vec![1; 31]], vec![], vec![vec![1; 32], vec![1; 32]]] {
             assert!(Package::try_from(&row(damaged)).is_err());
         }
+    }
+
+    #[test]
+    fn a_prepared_list_answers_with_one_of_the_codes_of_a_run_or_with_none() {
+        let read = |message: serde_json::Value| serde_json::from_value::<FromRunner>(message);
+        assert!(matches!(read(json!({"type": "prepared", "code": null})), Ok(FromRunner::Prepared { code: None })));
+        assert!(matches!(read(json!({"type": "prepared", "code": "packages_hash_mismatch"})), Ok(FromRunner::Prepared { code: Some(NotPrepared::HashMismatch) })));
+        assert!(read(json!({"type": "prepared", "code": "run_time_limit"})).is_err());
+        for code in [NotPrepared::Unavailable, NotPrepared::HashMismatch, NotPrepared::TimeLimit] {
+            assert_eq!(serde_json::to_value(code).unwrap(), json!(code.code()));
+        }
+        let Ok(FromOrchestrator::Prepare { packages }) = serde_json::from_value(json!({"type": "prepare", "packages": [{"name": "a", "version": "1", "hashes": ["0f".repeat(32)]}]})) else { panic!("a prepare") };
+        assert_eq!(packages[0].name.as_str(), "a");
     }
 
     #[test]

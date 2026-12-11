@@ -11,7 +11,9 @@
 //! they are read, starts the runtime there with a clean
 //! environment and copies the bytes of the session both ways; it has its own time limit for the
 //! run, kills every process of the run at the end and removes the folder. Before a run whose test
-//! case asks for Python packages, it has the runtime install them, checked by their hashes.
+//! case asks for Python packages, it has the runtime install them, checked by their hashes; the
+//! lists that the schedules of its tenant need are installed already when it connects. When it
+//! starts it checks once whether the browser starts with its sandbox, and says it in `hello`.
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
@@ -38,8 +40,8 @@ use crate::alpha::entities::enums::Platform;
 use crate::alpha::repositories::files::{COUNT_MAX, FILE_MAX_BYTES, TOTAL_MAX_BYTES};
 use crate::alpha::runs::local::{self, PACKAGES_VARIABLE, Place, SHUTDOWN_GRACE};
 use crate::alpha::runs::process::{Limits, Pipes, Process, Spec};
-use crate::alpha::runs::run::{RUNNER_ENDED, RunFile, TESTCASE_FILE};
-use crate::alpha::runs::wire::{self, Certificate, Ended, FileHeader, FromOrchestrator, FromRunner, Package};
+use crate::alpha::runs::run::{RUNNER_ENDED, RunFile};
+use crate::alpha::runs::wire::{self, Certificate, Ended, FileHeader, FromOrchestrator, FromRunner, INSTALL_TIME_LIMIT, NotPrepared, Package};
 use crate::alpha::schemas::PackageHashes;
 use crate::alpha::session::framing;
 use crate::integrations::core_version;
@@ -65,9 +67,8 @@ const PLATFORM: Platform = if cfg!(windows) {
 };
 /// The largest test case file that a runner takes.
 const MAX_ARCHIVE_BYTES: u64 = framing::MAX_MESSAGE_BYTES;
-/// The second timer of an installation of Python packages: the runtime gives its installer 30
-/// minutes.
-const INSTALL_TIME_LIMIT: Duration = Duration::from_secs(31 * 60);
+/// How long `alyvix browsers check` may take: the start of a browser and its end.
+const BROWSER_CHECK_TIME_LIMIT: Duration = Duration::from_secs(120);
 
 fn default_processes() -> u32 {
     200
@@ -155,15 +156,25 @@ impl Packages {
         }
     }
 
+    /// Why the list was not installed; `None`: it is.
+    fn not_prepared(self) -> Option<NotPrepared> {
+        match self {
+            Self::Ready => None,
+            Self::Unavailable => Some(NotPrepared::Unavailable),
+            Self::HashMismatch => Some(NotPrepared::HashMismatch),
+            Self::TimeLimit => Some(NotPrepared::TimeLimit),
+        }
+    }
+
     /// The answer to the orchestrator for a run that cannot start without its packages.
     fn refusal(self) -> Option<FromRunner> {
-        let (code, message) = match self {
-            Self::Ready => return None,
-            Self::Unavailable => ("packages_unavailable", "The runner could not install the Python packages of the test case: its package index cannot be reached, or does not have them as built packages."),
-            Self::HashMismatch => ("packages_hash_mismatch", "A Python package of the test case was not installed: its file from the package index of the runner has none of the SHA-256 values of the allow list of the tenant."),
-            Self::TimeLimit => ("packages_time_limit", "The Python packages of the test case were not installed on the runner within the time of the run."),
+        let code = self.not_prepared()?;
+        let message = match code {
+            NotPrepared::Unavailable => "The runner could not install the Python packages of the test case: its package index cannot be reached, or does not have them as built packages.",
+            NotPrepared::HashMismatch => "A Python package of the test case was not installed: its file from the package index of the runner has none of the SHA-256 values of the allow list of the tenant.",
+            NotPrepared::TimeLimit => "The Python packages of the test case were not installed on the runner within the time of the run.",
         };
-        Some(FromRunner::Failed { code: code.to_owned(), message: message.to_owned() })
+        Some(FromRunner::Failed { code: code.code().to_owned(), message: message.to_owned() })
     }
 }
 
@@ -199,6 +210,8 @@ struct Runner {
     place: Place,
     authority_pem: String,
     runtime_version: Option<String>,
+    /// What `alyvix browsers check` said when the runner started.
+    browser_sandbox: Option<bool>,
     identity: Mutex<Identity>,
     /// One connection at a time asks a new certificate.
     renewing: tokio::sync::Mutex<()>,
@@ -241,6 +254,8 @@ impl Runner {
         }
         tokio::fs::create_dir_all(&settings.work_dir).await.with_context(|| format!("create {}", settings.work_dir.display()))?;
         remove_leftovers(&settings.work_dir).await;
+        let place = settings.place()?;
+        let browser_sandbox = if runtime_version.is_some() { check_browser(&place).await } else { None };
 
         let identity_file = settings.state_dir.join("identity.json");
         let identity = match tokio::fs::read(&identity_file).await {
@@ -253,10 +268,11 @@ impl Runner {
             }
         };
         Ok(Self {
-            place: settings.place()?,
+            place,
             settings,
             authority_pem,
             runtime_version,
+            browser_sandbox,
             identity: Mutex::new(identity),
             renewing: tokio::sync::Mutex::new(()),
             slots: watch::Sender::new(0),
@@ -287,7 +303,8 @@ impl Runner {
         }
     }
 
-    /// One connection: `hello`, the wait for a run, and the run.
+    /// One connection: `hello`, the package lists that the orchestrator sends, the wait for a run,
+    /// and the run.
     async fn one_connection(&self) -> Result<()> {
         let identity = self.identity();
         let (mut reader, mut writer) = dial(&self.settings.orchestrator, &self.authority_pem, Some(&identity)).await?;
@@ -297,6 +314,7 @@ impl Runner {
             runtime_version: self.runtime_version.clone(),
             platform: PLATFORM,
             capabilities: CAPABILITIES.map(str::to_owned).to_vec(),
+            browser_sandbox: self.browser_sandbox,
         };
         wire::send(&mut writer, &hello).await?;
         let heartbeat = match answer(&mut reader).await? {
@@ -316,6 +334,7 @@ impl Runner {
                 .map_err(|_| anyhow!("the orchestrator is silent"))??;
             match message {
                 FromOrchestrator::Ping => self.pong(&mut reader, &mut writer).await?,
+                FromOrchestrator::Prepare { packages } => self.prepare_packages(&mut writer, packages).await?,
                 FromOrchestrator::Start { time_limit_ms, archive_bytes, packages, files } => {
                     return self.one_run(reader, writer, Duration::from_millis(time_limit_ms), archive_bytes, packages, files).await;
                 }
@@ -361,21 +380,17 @@ impl Runner {
             let content = read_exactly(&mut reader, file.size_bytes).await.context("the connection ended inside a file of the run")?;
             run_files.push(RunFile { file_name: file.file_name, content });
         }
-        let mut place = self.place.clone();
-        if !packages.is_empty() {
-            let hashes = |package: &Package| package.hashes.as_slice().iter().map(ToString::to_string).collect::<Vec<String>>().join(",");
-            let list = packages.iter().map(|package| format!("{}=={} {}", package.name.as_str(), package.version.as_str(), hashes(package))).collect::<Vec<String>>().join("\n");
-            // The folder of the packages is named after the list with its hashes: a run never
-            // finds files that were installed for other hashes. Half of the digest keeps the
-            // paths of the package files short.
-            let named = Sha256Digest(Sha256::digest(&list).into()).to_string();
-            place.packages = place.packages.map(|root| root.join(&named[..32]));
-            if let Some(refusal) = self.packages_ready(&place, list, &archive, packages, time_limit).await.refusal() {
+        let place = if packages.is_empty() {
+            self.place.clone()
+        } else {
+            let (place, list) = self.with_packages(&packages);
+            if let Some(refusal) = self.packages_ready(&place, list, packages, time_limit).await.refusal() {
                 wire::send(&mut writer, &refusal).await?;
                 let _ = writer.shutdown().await;
                 return Ok(());
             }
-        }
+            place
+        };
         let time_limit = time_limit.saturating_sub(begun.elapsed());
         let folder = place.new_folder();
         let outcome = match local::start(&place, &folder, &archive, &run_files).await {
@@ -438,10 +453,32 @@ impl Runner {
         Ok(())
     }
 
-    /// Makes sure that the folder of the packages of a run is there. `list` names the packages
-    /// with their hashes: a run whose list is being installed already waits for that
+    /// The place of a run with the folder of its package list, and the list with its hashes as the
+    /// map of the installations knows it.
+    fn with_packages(&self, packages: &[Package]) -> (Place, String) {
+        let hashes = |package: &Package| package.hashes.as_slice().iter().map(ToString::to_string).collect::<Vec<String>>().join(",");
+        let list = packages.iter().map(|package| format!("{}=={} {}", package.name.as_str(), package.version.as_str(), hashes(package))).collect::<Vec<String>>().join("\n");
+        // The folder of the packages is named after the list with its hashes: a run never finds
+        // files that were installed for other hashes. Half of the digest keeps the paths of the
+        // package files short.
+        let named = Sha256Digest(Sha256::digest(&list).into()).to_string();
+        let mut place = self.place.clone();
+        place.packages = place.packages.map(|root| root.join(&named[..32]));
+        (place, list)
+    }
+
+    /// Installs a package list that the orchestrator sends before the connection takes a run, as
+    /// for a run, and says how it went.
+    async fn prepare_packages(&self, writer: &mut Writer, packages: Vec<Package>) -> Result<()> {
+        let (place, list) = self.with_packages(&packages);
+        let outcome = self.packages_ready(&place, list, packages, INSTALL_TIME_LIMIT).await;
+        Ok(wire::send(writer, &FromRunner::Prepared { code: outcome.not_prepared() }).await?)
+    }
+
+    /// Makes sure that the folder of a package list is there. `list` names the packages with
+    /// their hashes: a run or a preparation whose list is being installed already waits for that
     /// installation. It waits at most `wait`; the installation goes on after it, for the next run.
-    async fn packages_ready(&self, place: &Place, list: String, archive: &[u8], packages: Vec<Package>, wait: Duration) -> Packages {
+    async fn packages_ready(&self, place: &Place, list: String, packages: Vec<Package>, wait: Duration) -> Packages {
         let mut ended = {
             let mut installing = self.installing.lock().unwrap_or_else(PoisonError::into_inner);
             if let Some(ended) = installing.get(&list) {
@@ -449,9 +486,9 @@ impl Runner {
             } else {
                 let (done, ended) = watch::channel(None);
                 installing.insert(list.clone(), ended.clone());
-                let (place, archive, installing) = (place.clone(), archive.to_vec(), Arc::clone(&self.installing));
+                let (place, installing) = (place.clone(), Arc::clone(&self.installing));
                 tokio::spawn(async move {
-                    let outcome = install(&place, &archive, &packages).await;
+                    let outcome = install(&place, &packages).await;
                     // The next run with this list installs again: the runtime finds the folder at once.
                     installing.lock().unwrap_or_else(PoisonError::into_inner).remove(&list);
                     done.send_replace(Some(outcome));
@@ -468,27 +505,28 @@ impl Runner {
     }
 }
 
-/// Installs the packages of a run with the runtime of the runner, in a folder of the runner that
-/// no run sees. The details of a failure go to the log.
-async fn install(place: &Place, archive: &[u8], packages: &[Package]) -> Packages {
+/// Installs a package list with the runtime of the runner, in a folder of the runner that no run
+/// sees. The details of a failure go to the log.
+async fn install(place: &Place, packages: &[Package]) -> Packages {
     let folder = place.new_folder();
-    let outcome = install_in(place, &folder, archive, packages).await;
+    let outcome = install_in(place, &folder, packages).await;
     local::remove_folder(&folder).await;
     outcome.unwrap_or_else(|error| {
-        tracing::error!("The Python packages of a run could not be installed: {error:#}");
+        tracing::error!("A list of Python packages could not be installed: {error:#}");
         Packages::Unavailable
     })
 }
 
-/// `python -m alyvix packages install` with the hashes, in the environment of the runner, so pip
-/// takes the package index that the account of the runner is set up with. Every process of the
-/// installer is in a job, which is killed at the time limit.
-async fn install_in(place: &Place, folder: &Path, archive: &[u8], packages: &[Package]) -> Result<Packages> {
+/// `python -m alyvix packages install --hashes` with the list, in the environment of the runner,
+/// so pip takes the package index that the account of the runner is set up with. The runtime
+/// installs the packages that the file of the hashes names, into the folder that a run of a test
+/// case with that list finds. Every process of the installer is in a job, which is killed at the
+/// time limit.
+async fn install_in(place: &Place, folder: &Path, packages: &[Package]) -> Result<Packages> {
     // Every hash of a package: pip installs the file of the index that has one of them.
     let hashes: BTreeMap<String, &PackageHashes> = packages.iter().map(|package| (format!("{}=={}", package.name.as_str(), package.version.as_str()), &package.hashes)).collect();
-    let (testcase_file, hashes_file) = (folder.join(TESTCASE_FILE), folder.join("hashes.json"));
+    let hashes_file = folder.join("hashes.json");
     tokio::fs::create_dir(folder).await.context("create the folder of the installation")?;
-    tokio::fs::write(&testcase_file, archive).await.context("write the test case file")?;
     tokio::fs::write(&hashes_file, serde_json::to_vec(&hashes)?).await.context("write the file of the hashes")?;
 
     let text = |path: &Path| path.to_str().map(str::to_owned).context("a path of the installation is not text");
@@ -498,7 +536,7 @@ async fn install_in(place: &Place, folder: &Path, archive: &[u8], packages: &[Pa
         .filter(|(name, _)| !name.eq_ignore_ascii_case(PACKAGES_VARIABLE))
         .collect();
     environment.push((PACKAGES_VARIABLE.to_owned(), text(target)?));
-    let arguments = vec!["-I".to_owned(), "-m".to_owned(), "alyvix".to_owned(), "packages".to_owned(), "install".to_owned(), text(&testcase_file)?, "--hashes".to_owned(), text(&hashes_file)?];
+    let arguments = vec!["-I".to_owned(), "-m".to_owned(), "alyvix".to_owned(), "packages".to_owned(), "install".to_owned(), "--hashes".to_owned(), text(&hashes_file)?];
     let spec = Spec { program: place.runtime_home.join(local::PYTHON), arguments, folder: folder.to_owned(), environment, limits: place.limits };
     let (process, Pipes { stdin, mut stdout }) = Process::spawn(spec).await.context("start the installer")?;
     drop(stdin);
@@ -512,9 +550,49 @@ async fn install_in(place: &Place, folder: &Path, archive: &[u8], packages: &[Pa
         // The runtime made the folder of the list for its work: it stays only with packages in it.
         let _ = tokio::fs::remove_dir(target).await;
         let names: Vec<&String> = hashes.keys().collect();
-        tracing::warn!("The Python packages {names:?} of a run were not installed ({outcome:?}): {}", ended.stderr.trim());
+        tracing::warn!("The Python packages {names:?} were not installed ({outcome:?}): {}", ended.stderr.trim());
     }
     Ok(outcome)
+}
+
+/// Whether the browser of the test cases starts with its sandbox on this runner, as `alyvix
+/// browsers check` finds it in a folder like the one of a run, with the limits of a run. `None`:
+/// it does not start. A warning says when it starts only without its sandbox, or not at all.
+async fn check_browser(place: &Place) -> Option<bool> {
+    let folder = place.new_folder();
+    let checked = check_browser_in(place, &folder).await;
+    local::remove_folder(&folder).await;
+    match checked {
+        Ok((Some(0), _)) => Some(true),
+        Ok((Some(3), _)) => {
+            tracing::warn!("The browser of the test cases starts only without its sandbox on this runner, so a page that takes the browser over reaches the account of the runner. In a container, give the runner the system call filter of its image.");
+            Some(false)
+        }
+        Ok((_, stderr)) => {
+            tracing::warn!("The browser of the test cases does not start on this runner: {}", stderr.trim());
+            None
+        }
+        Err(error) => {
+            tracing::warn!("The browser of the test cases could not be checked on this runner: {error:#}");
+            None
+        }
+    }
+}
+
+/// `python -m alyvix browsers check` in a new folder with the environment of a run. The exit code
+/// of the check, and its standard error.
+async fn check_browser_in(place: &Place, folder: &Path) -> Result<(Option<u32>, String)> {
+    for made in [folder, &folder.join("tmp"), &folder.join("home")] {
+        tokio::fs::create_dir(made).await.context("create the folder of the check")?;
+    }
+    let arguments = ["-I", "-m", "alyvix", "browsers", "check"].map(str::to_owned).to_vec();
+    let spec = Spec { program: place.runtime_home.join(local::PYTHON), arguments, folder: folder.to_owned(), environment: local::environment(place, folder)?, limits: place.limits };
+    let (process, Pipes { stdin, mut stdout }) = Process::spawn(spec).await.context("start the check")?;
+    drop(stdin);
+    let drained = tokio::time::timeout(BROWSER_CHECK_TIME_LIMIT, tokio::io::copy(&mut stdout, &mut tokio::io::sink())).await;
+    drop(stdout);
+    let ended = process.end(if drained.is_err() { Duration::ZERO } else { SHUTDOWN_GRACE }).await.context("end the check")?;
+    Ok((ended.exit_code, ended.stderr))
 }
 
 /// Whether the files of a run are within the limits of a run. They are checked before they are
@@ -599,7 +677,8 @@ async fn remove_leftovers(work_dir: &Path) {
 
 #[cfg(test)]
 mod tests {
-    use sea_orm::{ActiveModelTrait, ActiveValue, DatabaseConnection, EntityTrait};
+    use sea_orm::sea_query::Expr;
+    use sea_orm::{ActiveModelTrait, ActiveValue, ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter};
     use serde_json::Value;
     use tokio::net::TcpListener;
     use tokio::task::JoinHandle;
@@ -607,12 +686,14 @@ mod tests {
     use super::*;
     use crate::alpha::db::testing::TestDatabase;
     use crate::alpha::entities::enums::RunExit;
-    use crate::alpha::entities::runners;
-    use crate::alpha::repositories::runners::{Change, NewRunner, change, create, revoke};
+    use crate::alpha::entities::{runners, schedules, testcase_revisions};
+    use crate::alpha::repositories::packages;
+    use crate::alpha::repositories::runners::{Change, NewRunner, by_id, change, create, id_by_name, revoke};
     use crate::alpha::runs::endpoint::{Endpoint, Places, execute_on};
     use crate::alpha::runs::local::tests::{data_file, left_in, request};
     use crate::alpha::runs::pool::{ConnectedRunner, Need, RunnerPool, Slot};
     use crate::alpha::runs::run::{Executed, Failure, REPORT_MAX_BYTES, Request};
+    use crate::alpha::schemas::RunnerInfo;
     use crate::alpha::session::testing;
     use crate::entities::tenants;
     use crate::pki::InternalCa;
@@ -734,6 +815,8 @@ mod tests {
         assert_eq!(known.certificate_sha256, Some(fingerprint(&stored_identity(&settings).certificate_pem)));
         assert_eq!((known.executable_version.as_deref(), known.capabilities.len()), (Some(SERVER_VERSION), 3));
         assert!(known.enrolment_used_at.is_some() && known.last_seen_at.is_some() && known.runtime_version.is_some());
+        // The browser starts there: with its sandbox, or without it where the sandbox cannot start.
+        assert!(known.browser_sandbox.is_some());
 
         // A run of another tenant never goes to this runner.
         let refused = server.pool.take(Need { tenant: others, capabilities: &[], location: None }).err().unwrap();
@@ -823,7 +906,7 @@ mod tests {
         // Its certificate is of the authority, so the handshake passes, and nothing more.
         let identity = stored_identity(&settings);
         let (mut reader, mut writer) = dial(&server.address, server.ca.certificate_pem(), Some(&identity)).await.unwrap();
-        let hello = FromRunner::Hello { protocol_version: wire::PROTOCOL_VERSION, executable_version: "1".to_owned(), runtime_version: Some("1".to_owned()), platform: PLATFORM, capabilities: Vec::new() };
+        let hello = FromRunner::Hello { protocol_version: wire::PROTOCOL_VERSION, executable_version: "1".to_owned(), runtime_version: Some("1".to_owned()), platform: PLATFORM, capabilities: Vec::new(), browser_sandbox: Some(true) };
         let _ = wire::send(&mut writer, &hello).await;
         assert!(wire::receive::<FromOrchestrator>(&mut reader).await.is_err());
         // The runner keeps dialling and is never a place again.
@@ -941,7 +1024,12 @@ with zipfile.ZipFile(f"{shelf}/alyvix_test_extra-{version}-py3-none-any.whl", "w
 
     #[tokio::test]
     #[ignore = "needs ALYVIX_TEST_DATABASE_URL and ALYVIX_TEST_RUNTIME_HOME"]
-    async fn a_run_gets_its_packages_installed_first_by_any_of_their_hashes_and_a_file_of_another_hash_is_refused() {
+    async fn a_runner_installs_the_packages_of_its_tenant_when_it_connects_and_a_run_gets_them_by_any_of_their_hashes() {
+        let logged = Logged::default();
+        let writer = logged.clone();
+        let subscriber = tracing_subscriber::fmt().with_max_level(tracing::Level::WARN).with_ansi(false).with_writer(move || writer.clone()).finish();
+        // The test runs on one thread, with the endpoint and the runner.
+        let _logging = tracing::subscriber::set_default(subscriber);
         let server = Server::start().await;
         let shelf = server.root.join("shelf");
         std::fs::create_dir(&shelf).unwrap();
@@ -955,9 +1043,28 @@ with zipfile.ZipFile(f"{shelf}/alyvix_test_extra-{version}-py3-none-any.whl", "w
             std::env::set_var("PIP_FIND_LINKS", &shelf);
             std::env::set_var("PIP_CONFIG_FILE", server.root.join("no-settings.ini"));
         }
+        // Two schedules of the tenant need packages: a list that the shelf has, by the second of
+        // its two hashes (the first is of the file of another kind of runner), and one that it
+        // does not have.
+        let allowed = |name: &str| packages::Allowed { name: name.to_owned(), version: "1.0".to_owned(), hashes: vec![[0; 32], digest.0] };
+        packages::replace(server.db(), server.tenant, vec![allowed("alyvix-test-extra"), allowed("alyvix-test-missing")]).await.unwrap();
+        for name in ["alyvix-test-extra", "alyvix-test-missing"] {
+            let (testcase_id, _) = crate::alpha::db::tests::testcase(server.db(), server.tenant, name).await;
+            let requirements = Expr::value(Some(format!("{name}==1.0\n")));
+            testcase_revisions::Entity::update_many().col_expr(testcase_revisions::Column::Requirements, requirements).filter(testcase_revisions::Column::TestcaseId.eq(testcase_id)).exec(server.db()).await.unwrap();
+            let schedule = schedules::ActiveModel { tenant_id: ActiveValue::Set(server.tenant), testcase_id: ActiveValue::Set(testcase_id), interval_minutes: ActiveValue::Set(5), parameters: ActiveValue::Set(json!({})), ..Default::default() };
+            schedule.insert(server.db()).await.unwrap();
+        }
         let (_, settings) = server.runner("packaged", server.tenant, 1).await;
         let (runner, shutdown) = start(settings.clone());
+
+        // The first list is installed before the connection can take a run. The second one gives
+        // a warning, and the connection still takes runs.
         server.free_slots(1).await;
+        let installed = settings.state_dir.join("packages");
+        assert_eq!(left_in(&installed), 1);
+        let said = String::from_utf8_lossy(&logged.0.lock().unwrap()).into_owned();
+        assert!(said.contains("The runner \"packaged\" could not install the Python packages alyvix-test-missing==1.0 (packages_unavailable)"), "{said}");
 
         let run = async |version: &str, hashes: &[Sha256Digest]| {
             let archive = testing::archive_requiring(testing::minimal(), &format!("alyvix-test-extra=={version}\n")).await;
@@ -970,13 +1077,16 @@ with zipfile.ZipFile(f"{shelf}/alyvix_test_extra-{version}-py3-none-any.whl", "w
             outcome
         };
 
-        // The allow list has the hash of the file of another kind of runner too: the file of the
-        // index has one of the hashes, and the runtime of the run finds the folder that the runner
-        // made before it.
+        // A run of the first list finds it installed: the shelf does not have its package any more.
+        let built = shelf.join("alyvix_test_extra-1.0-py3-none-any.whl");
+        std::fs::rename(&built, server.root.join("away.whl")).unwrap();
         let executed = run("1.0", &[Sha256Digest([0; 32]), digest]).await.unwrap();
         assert_eq!((executed.finished.exit, executed.finished.error_code.as_deref()), (RunExit::Ok, None));
-        let installed = settings.state_dir.join("packages");
+        std::fs::rename(server.root.join("away.whl"), &built).unwrap();
         assert_eq!(left_in(&installed), 1);
+        let executed = server.execute(server.tenant, testing::archive(testing::minimal()).await, Duration::from_secs(120)).await.unwrap();
+        assert_eq!((executed.finished.exit, executed.finished.error_code.as_deref()), (RunExit::Ok, None));
+        server.free_slots(1).await;
 
         // The same package with only another hash in the allow list: the folder that is there is
         // not used, and the file is refused. A package that the index does not have. In both cases
@@ -992,12 +1102,27 @@ with zipfile.ZipFile(f"{shelf}/alyvix_test_extra-{version}-py3-none-any.whl", "w
         server.stop().await;
     }
 
+    /// The lines of the log, for a test that looks for a warning.
+    #[derive(Clone, Default)]
+    struct Logged(Arc<Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Logged {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
     /// A runner that is enrolled and says hello, for a test that plays its part by hand.
     async fn by_hand(server: &Server, name: &str) -> (Reader, Writer) {
         let (_, settings) = server.runner(name, server.tenant, 1).await;
         let identity = Runner::prepare(settings).await.unwrap().identity();
         let (mut reader, mut writer) = dial(&server.address, server.ca.certificate_pem(), Some(&identity)).await.unwrap();
-        let hello = FromRunner::Hello { protocol_version: wire::PROTOCOL_VERSION, executable_version: "1".to_owned(), runtime_version: Some("1".to_owned()), platform: PLATFORM, capabilities: CAPABILITIES.map(str::to_owned).to_vec() };
+        let hello = FromRunner::Hello { protocol_version: wire::PROTOCOL_VERSION, executable_version: "1".to_owned(), runtime_version: Some("1".to_owned()), platform: PLATFORM, capabilities: CAPABILITIES.map(str::to_owned).to_vec(), browser_sandbox: Some(false) };
         wire::send(&mut writer, &hello).await.unwrap();
         assert!(matches!(answer(&mut reader).await.unwrap(), FromOrchestrator::Welcome { slots: 1, .. }));
         (reader, writer)
@@ -1020,6 +1145,9 @@ with zipfile.ZipFile(f"{shelf}/alyvix_test_extra-{version}-py3-none-any.whl", "w
         // heartbeat the orchestrator closes the connection, and nothing is stored.
         let (mut reader, mut writer) = by_hand(&server, "eager").await;
         server.free_slots(1).await;
+        // What it said of the browser is stored, and the routes of the runners show it.
+        let eager = by_id(server.db(), id_by_name(server.db(), "eager").await.unwrap().unwrap()).await.unwrap().unwrap();
+        assert_eq!(serde_json::to_value(RunnerInfo::from(eager)).unwrap()["browser_sandbox"], json!(false));
         say(&mut writer, json!({"jsonrpc": "2.0", "method": RUNNER_ENDED, "params": {"timed_out": false, "report_bytes": 4}})).await;
         let _ = writer.write_all(b"fake").await;
         let _ = writer.flush().await;
@@ -1062,7 +1190,7 @@ with zipfile.ZipFile(f"{shelf}/alyvix_test_extra-{version}-py3-none-any.whl", "w
     #[ignore = "needs ALYVIX_TEST_DATABASE_URL and ALYVIX_TEST_RUNTIME_HOME"]
     async fn a_caller_that_is_not_a_runner_gets_nothing() {
         let server = Server::start().await;
-        let hello = FromRunner::Hello { protocol_version: wire::PROTOCOL_VERSION, executable_version: "1".to_owned(), runtime_version: None, platform: PLATFORM, capabilities: Vec::new() };
+        let hello = FromRunner::Hello { protocol_version: wire::PROTOCOL_VERSION, executable_version: "1".to_owned(), runtime_version: None, platform: PLATFORM, capabilities: Vec::new(), browser_sandbox: None };
 
         // Without a certificate only an enrolment is read, and a wrong token gets a refusal.
         let (mut reader, mut writer) = dial(&server.address, server.ca.certificate_pem(), None).await.unwrap();

@@ -16,6 +16,7 @@ mod m0002_parameters_and_requirements;
 mod m0003_tenant_files;
 mod m0004_runner_of_one_tenant;
 mod m0005_package_hashes;
+mod m0006_runner_browser_sandbox;
 
 /// Name of the schema; the server creates it before it runs the migrations.
 pub const SCHEMA: &str = "alpha";
@@ -31,6 +32,7 @@ impl MigratorTrait for Migrator {
             Box::new(m0003_tenant_files::Migration),
             Box::new(m0004_runner_of_one_tenant::Migration),
             Box::new(m0005_package_hashes::Migration),
+            Box::new(m0006_runner_browser_sandbox::Migration),
         ]
     }
 }

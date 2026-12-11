@@ -206,6 +206,10 @@ pub struct RunnerInfo {
     pub executable_version: Option<String>,
     pub runtime_version: Option<String>,
     pub capabilities: Vec<String>,
+    /// Whether the browser of the test cases starts with its sandbox on the runner: `false`
+    /// when it starts only without it, `null` when it does not start or the runner has no
+    /// runtime.
+    pub browser_sandbox: Option<bool>,
     pub last_seen_at: Option<DateTime<Utc>>,
     /// `null`: the runner is not revoked.
     pub revoked_at: Option<DateTime<Utc>>,
@@ -224,6 +228,7 @@ impl From<runners::Model> for RunnerInfo {
             executable_version: runner.executable_version,
             runtime_version: runner.runtime_version,
             capabilities: runner.capabilities,
+            browser_sandbox: runner.browser_sandbox,
             last_seen_at: runner.last_seen_at,
             revoked_at: runner.revoked_at,
         }

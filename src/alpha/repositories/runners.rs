@@ -196,11 +196,13 @@ pub async fn seen(
     executable_version: &str,
     runtime_version: Option<&str>,
     capabilities: &[String],
+    browser_sandbox: Option<bool>,
 ) -> Result<(), DbErr> {
     Entity::update_many()
         .col_expr(Column::ExecutableVersion, Expr::value(executable_version))
         .col_expr(Column::RuntimeVersion, Expr::value(runtime_version.map(str::to_owned)))
         .col_expr(Column::Capabilities, Expr::value(capabilities.to_vec()))
+        .col_expr(Column::BrowserSandbox, Expr::value(browser_sandbox))
         .col_expr(Column::LastSeenAt, Expr::current_timestamp())
         .filter(Column::Id.eq(runner_id))
         .exec(db)
@@ -265,9 +267,9 @@ mod tests {
         assert_eq!((promoted.certificate_sha256.as_deref(), promoted.next_certificate_sha256), (Some(renewed.sha256.as_slice()), None));
         assert!(with_certificate(db, &certificate.sha256).await.unwrap().is_none());
 
-        seen(db, created.id, "2.9.1", Some("0.1.0"), &["browser".to_owned()]).await.unwrap();
+        seen(db, created.id, "2.9.1", Some("0.1.0"), &["browser".to_owned()], Some(false)).await.unwrap();
         let known = with_certificate(db, &renewed.sha256).await.unwrap().unwrap();
-        assert_eq!((known.executable_version.as_deref(), known.capabilities.as_slice()), (Some("2.9.1"), ["browser".to_owned()].as_slice()));
+        assert_eq!((known.executable_version.as_deref(), known.capabilities.as_slice(), known.browser_sandbox), (Some("2.9.1"), ["browser".to_owned()].as_slice(), Some(false)));
         assert!(known.last_seen_at.is_some());
 
         assert!(revoke(db, created.id).await.unwrap());

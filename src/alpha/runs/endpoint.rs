@@ -9,8 +9,9 @@
 //!   one-time token, and the connection is closed after the answer.
 //! - A caller with a certificate is looked up in the registry by the fingerprint of the
 //!   certificate. When it is unknown or revoked the connection is closed and nothing is read.
-//! - A runner that is known says who it is (`hello`) and then waits. Its connection is a free
-//!   slot of the pool until a run takes it or it ends.
+//! - A runner that is known says who it is (`hello`), installs the package lists that the
+//!   schedules of its tenant need now (`prepare`), and then waits. Its connection is a free slot
+//!   of the pool until a run takes it or it ends.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -31,9 +32,10 @@ use tokio_util::sync::CancellationToken;
 use super::pool::{Capacity, Runner, RunnerPool};
 use super::remote;
 use super::run::{Executed, Failure, Request};
-use super::wire::{self, Certificate, FromOrchestrator, FromRunner};
+use super::wire::{self, Certificate, FromOrchestrator, FromRunner, INSTALL_TIME_LIMIT};
 use crate::alpha::entities::runners::Model;
 use crate::alpha::repositories::runners;
+use crate::alpha::scheduler::package_lists;
 use crate::pki::{InternalCa, RunnerCertificate};
 
 /// How often the orchestrator asks an idle runner whether it is there.
@@ -47,6 +49,9 @@ const PENDING_CALLERS: usize = 64;
 const ACCEPT_PAUSE: Duration = Duration::from_millis(100);
 /// How often the log gets the count of the callers that were turned away.
 const REFUSALS_PERIOD: Duration = Duration::from_secs(600);
+/// How long a runner may take to answer `prepare`: the time limit of its installation, and the
+/// wait for an answer.
+const PREPARE_WAIT: Duration = INSTALL_TIME_LIMIT.saturating_add(ANSWER_WAIT);
 
 /// A run for the runner of a connection, and where its result goes.
 pub type Job = (Request, oneshot::Sender<Result<Executed, Failure>>);
@@ -257,7 +262,7 @@ impl Endpoint {
                 return None;
             }
         };
-        let Ok(FromRunner::Hello { protocol_version, executable_version, runtime_version, platform: _, capabilities }) = wire::receive(reader).await else {
+        let Ok(FromRunner::Hello { protocol_version, executable_version, runtime_version, platform: _, capabilities, browser_sandbox }) = wire::receive(reader).await else {
             self.refuse(format_args!("The runner \"{}\" did not say who it is: {address}", runner.name));
             return None;
         };
@@ -266,16 +271,20 @@ impl Endpoint {
             let _ = wire::send(writer, &refused("protocol_version", &format!("This server speaks version {} of the runner protocol.", wire::PROTOCOL_VERSION))).await;
             return None;
         }
-        if let Err(error) = runners::seen(&self.db, runner.id, &executable_version, runtime_version.as_deref(), &capabilities).await {
+        if let Err(error) = runners::seen(&self.db, runner.id, &executable_version, runtime_version.as_deref(), &capabilities, browser_sandbox).await {
             tracing::error!("The registry of the runners cannot be written: {error}");
             return None;
+        }
+        if browser_sandbox == Some(false) {
+            tracing::warn!("The runner \"{}\" starts the browser of the test cases only without its sandbox: see the system call filter of its container", runner.name);
         }
         // A runner without the runtime can execute nothing, whatever it says it can.
         Some((runner, if runtime_version.is_some() { capabilities } else { Vec::new() }))
     }
 
-    /// The connection is a free slot of the pool until a run takes it, the runner goes away, or
-    /// it is revoked.
+    /// The connection counts against the slots of the runner while its package lists are
+    /// prepared, then it is a free slot of the pool until a run takes it, the runner goes away,
+    /// or it is revoked.
     async fn wait_for_a_run<R, W>(&self, runner: Model, capabilities: Vec<String>, mut reader: R, mut writer: W)
     where
         R: AsyncBufRead + Unpin,
@@ -287,15 +296,26 @@ impl Endpoint {
             return;
         };
         let slots = u32::try_from(runner.slots).unwrap_or(0);
-        let (assign, mut assigned) = oneshot::channel::<Job>();
         let place = Runner { name: runner.name.clone(), tenant: runner.tenant_id, location: runner.location.clone(), capabilities, slots };
-        let Ok(number) = self.pool.connected(place, assign) else {
+        let Some(reserved) = self.pool.reserve(place) else {
             self.refuse(format_args!("The runner \"{}\" opened more connections than its {slots} slots", runner.name));
             let _ = wire::send(&mut writer, &refused("too_many_connections", "The runner has a connection for each of its slots already.")).await;
             return;
         };
         let heartbeat_seconds = u32::try_from(self.heartbeat.as_secs()).unwrap_or(u32::MAX);
-        let mut alive = wire::send(&mut writer, &FromOrchestrator::Welcome { name: runner.name.clone(), slots, heartbeat_seconds }).await.is_ok();
+        if wire::send(&mut writer, &FromOrchestrator::Welcome { name: runner.name.clone(), slots, heartbeat_seconds }).await.is_err() {
+            return;
+        }
+        let prepared = tokio::select! {
+            prepared = self.prepare(&runner, &mut reader, &mut writer) => prepared,
+            () = revoked.cancelled() => false,
+        };
+        if !prepared {
+            return;
+        }
+        let (assign, mut assigned) = oneshot::channel::<Job>();
+        let number = reserved.ready(assign);
+        let mut alive = true;
         while alive {
             tokio::select! {
                 job = &mut assigned => {
@@ -320,6 +340,40 @@ impl Endpoint {
         {
             let _ = reply.send(Err(Failure::RunnerLost));
         }
+    }
+
+    /// Has the runner install, one at a time, the package lists that the schedules of its tenant
+    /// need now, so that their runs find them installed. A list that could not be installed is a
+    /// line of the log, and a run of it tries again. `false`: the runner did not answer in time,
+    /// and the connection is of no use any more.
+    // shortcut: a schedule, a revision or an allow list that changes while the runner is
+    // connected is prepared at the first run that needs it; send `prepare` to the connected
+    // runners of the tenant when one of them changes, if the first runs take too long.
+    async fn prepare(&self, runner: &Model, reader: &mut (impl AsyncBufRead + Unpin), writer: &mut (impl AsyncWrite + Unpin)) -> bool {
+        let lists = match package_lists(&self.db, runner.tenant_id).await {
+            Ok(lists) => lists,
+            Err(error) => {
+                tracing::error!("The package lists of the runner \"{}\" cannot be read, and are installed at the first run that needs them: {error}", runner.name);
+                return true;
+            }
+        };
+        for packages in lists {
+            let names = packages.iter().map(|package| format!("{}=={}", package.name.as_str(), package.version.as_str())).collect::<Vec<String>>().join(", ");
+            if wire::send(writer, &FromOrchestrator::Prepare { packages }).await.is_err() {
+                return false;
+            }
+            match tokio::time::timeout(PREPARE_WAIT, wire::receive(reader)).await {
+                Ok(Ok(FromRunner::Prepared { code: None })) => {}
+                Ok(Ok(FromRunner::Prepared { code: Some(code) })) => {
+                    tracing::warn!("The runner \"{}\" could not install the Python packages {names} ({}): a run that needs them tries again", runner.name, code.code());
+                }
+                _ => {
+                    tracing::warn!("The runner \"{}\" did not answer the preparation of the Python packages {names}: its connection is closed", runner.name);
+                    return false;
+                }
+            }
+        }
+        true
     }
 
     /// One question to an idle runner. With its answer the runner may ask a new certificate.

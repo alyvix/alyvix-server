@@ -14,7 +14,8 @@ were written for a Linux or macOS shell; on Windows the programs of a virtual en
 
 A run of a test case installs nothing by itself. The runner installs the packages of a test case
 before the run, and only the packages of the allow list of its tenant, each file checked by its
-SHA-256. The list is two things at the same time:
+SHA-256 (see [When the packages are installed](#when-the-packages-are-installed)). The list is
+two things at the same time:
 
 - **A permission.** The author of a test case cannot bring any code from the internet to a runner.
   A runner holds the secrets of the runs of its tenant and reaches the systems under test, so the
@@ -36,6 +37,7 @@ flowchart LR
         route["PUT .../tenants/{tenant_id}/packages"]
         table["alpha.tenant_packages"]
         scheduler["scheduler: a run of a test case"]
+        endpoint["runner endpoint: a runner connects"]
     end
     subgraph runner["Runner"]
         install["alyvix packages install, pip in hash-checking mode"]
@@ -47,13 +49,36 @@ flowchart LR
     list -- "curl, Content-Type: text/plain" --> route
     route -- "replaces the whole list" --> table
     table -- "name, version and every hash of each package" --> scheduler
-    scheduler -- "start message" --> install
+    table -- "the lists of the enabled schedules of the tenant" --> endpoint
+    endpoint -- "prepare message, before the first run" --> install
+    scheduler -- "start message, when the list is not installed yet" --> install
     index -- "the package files" --> install
     install -- "a file with one of the hashes" --> run
 ```
 
-_The way of a list: the tool writes it, the server stores it, every run takes the hashes of its
-packages to the runner, and the runner installs only files that have one of them._
+_The way of a list: the tool writes it, the server stores it, a runner gets the lists of the
+schedules of its tenant when it connects and every run takes the hashes of its packages with it,
+and the runner installs only files that have one of them._
+
+## When the packages are installed
+
+- **When a runner connects.** Before a connection of a runner takes a run, the server sends it
+  the package lists that the enabled schedules of its tenant need now: for each schedule the
+  `requirements.txt` of the revision that it runs (its fixed revision, or the head of its test
+  case), checked against the allow list as it is at that moment. A list that the allow list
+  refuses is left out; equal lists are sent once. The runner installs them one at a time, so the
+  first runs do not pay for the installation. A list that is installed already costs only a
+  check.
+- **When a list cannot be installed** there, the server writes a warning with the name of the
+  runner and the packages, and the runner takes runs all the same. A run of that list tries
+  again, and fails with its code (see below) when it cannot install either.
+- **At the first run that needs a list** that was not installed when the runner connected: a
+  schedule, a test case or an allow list that changed while the runner was connected. The time of
+  that installation is part of the time of the run.
+
+A new list therefore reaches a runner that is connected only with its first run. To have it
+installed before, connect the runner again: restart it, or change it with
+`PUT /alpha/v1/super-admin/runners/{runner_id}`, which closes its connections.
 
 ## What you need
 
@@ -270,7 +295,7 @@ The test case asks for name and version; the hashes count only on the runner.
 | `requirements_invalid` | Saving a test case (422, with `"details": [{"line": 2}]`), or a run: a line of its `requirements.txt` is not `name==version`. | Write one package with one exact version on each line, without hashes or options. |
 | `packages_hash_mismatch` | A run on a runner: the file that the package index of the runner gave has none of the hashes of the list. | The file changed on the index, or the index (a mirror) built its own files. Compile again from the index that the runners use and send the list; if the file changed for no clear reason, find out why first. |
 | `packages_unavailable` | A run on a runner: the runner could not install the packages: its package index cannot be reached, or it has no built file of a package for the system and Python of the runner. | Check the index settings of the account of the runner (`pip.conf` or `pip.ini`, `PIP_INDEX_URL`). The runner installs built files only. |
-| `packages_time_limit` | A run on a runner: the installation did not end within the time of the run. | The first run after a change installs; the installation goes on after the run fails, and the next runs find the packages. Run it again, or raise `alpha.run_time_limit_minutes` of the server. |
+| `packages_time_limit` | A run on a runner: the installation did not end within the time of the run. | A list that a runner did not have when it connected is installed at the first run that needs it; the installation goes on after the run fails, and the next runs find the packages. Run it again, connect the runner again so that it installs the list before its runs, or raise `alpha.run_time_limit_minutes` of the server. |
 | `packages_missing` | A run on the machine of the server. | Only runners install packages: run test cases with packages on a runner. |
 
 The code and a message of a failed run are in `error_code` and `error_message` of

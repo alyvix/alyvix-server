@@ -69,6 +69,8 @@ struct Place<C> {
     busy: u32,
     /// The connections of a runner that wait for a run, each with its number.
     idle: Vec<(u64, C)>,
+    /// The connections of a runner that are counted against its slots and take no run yet.
+    reserved: u32,
 }
 
 impl<C> Place<C> {
@@ -77,6 +79,11 @@ impl<C> Place<C> {
             None => self.slots.saturating_sub(self.busy),
             Some(_) => u32::try_from(self.idle.len()).unwrap_or(u32::MAX),
         }
+    }
+
+    /// A runner with no connection left is no place: it comes back when it connects again.
+    fn is_gone(&self) -> bool {
+        self.runner.is_some() && self.idle.is_empty() && self.busy == 0 && self.reserved == 0
     }
 }
 
@@ -158,6 +165,47 @@ impl<C> Clone for RunnerPool<C> {
     }
 }
 
+/// A connection of a runner that counts against its slots and takes no run yet. Dropping it
+/// gives the slot back.
+pub struct Reserved<C> {
+    inner: Arc<Mutex<Places<C>>>,
+    /// The name of the runner; `None` once the connection is ready.
+    runner: Option<String>,
+}
+
+impl<C> Reserved<C> {
+    /// The connection waits for a run from now on. The answer is its number, for
+    /// [`RunnerPool::gone`].
+    pub fn ready(mut self, connection: C) -> u64 {
+        let runner = self.runner.take();
+        let mut inner = locked(&self.inner);
+        inner.last_connection += 1;
+        let number = inner.last_connection;
+        // A runner with a reserved connection keeps its place.
+        if let Some(place) = inner.places.iter_mut().find(|place| place.runner == runner) {
+            place.reserved = place.reserved.saturating_sub(1);
+            place.idle.push((number, connection));
+        }
+        number
+    }
+}
+
+impl<C> Drop for Reserved<C> {
+    fn drop(&mut self) {
+        let Some(runner) = self.runner.take() else {
+            return;
+        };
+        let mut inner = locked(&self.inner);
+        let Some(index) = inner.places.iter().position(|place| place.runner.as_deref() == Some(runner.as_str())) else {
+            return;
+        };
+        inner.places[index].reserved = inner.places[index].reserved.saturating_sub(1);
+        if inner.places[index].is_gone() {
+            inner.places.remove(index);
+        }
+    }
+}
+
 /// One taken slot. Dropping it gives the slot back.
 pub struct Slot<C> {
     inner: Arc<Mutex<Places<C>>>,
@@ -178,7 +226,7 @@ impl<C> RunnerPool<C> {
     /// A pool with the local slots of the host. They serve every tenant, each with the identity
     /// of that tenant. A container has none.
     pub fn new(local_slots: u32, local_capabilities: Vec<String>) -> Self {
-        let local = Place { runner: None, tenant: None, location: LOCAL.to_owned(), capabilities: local_capabilities, slots: local_slots, busy: 0, idle: Vec::new() };
+        let local = Place { runner: None, tenant: None, location: LOCAL.to_owned(), capabilities: local_capabilities, slots: local_slots, busy: 0, idle: Vec::new(), reserved: 0 };
         let places = if local_slots > 0 { vec![local] } else { Vec::new() };
         Self { inner: Arc::new(Mutex::new(Places { places, last_connection: 0 })) }
     }
@@ -187,25 +235,33 @@ impl<C> RunnerPool<C> {
     /// connection, for [`RunnerPool::gone`]. The connection comes back when the runner already
     /// has as many as its slots: a runner cannot give itself more work than it was allowed.
     pub fn connected(&self, runner: Runner, connection: C) -> Result<u64, C> {
+        match self.reserve(runner) {
+            Some(reserved) => Ok(reserved.ready(connection)),
+            None => Err(connection),
+        }
+    }
+
+    /// A runner opened a connection that counts against its slots from now on, and takes a run
+    /// only after [`Reserved::ready`]. `None`: the runner already has as many connections as its
+    /// slots.
+    pub fn reserve(&self, runner: Runner) -> Option<Reserved<C>> {
         let mut inner = locked(&self.inner);
-        inner.last_connection += 1;
-        let number = inner.last_connection;
         let known = inner.places.iter().position(|place| place.runner.as_deref() == Some(runner.name.as_str()));
         let index = known.unwrap_or_else(|| {
-            inner.places.push(Place { runner: Some(runner.name.clone()), tenant: None, location: String::new(), capabilities: Vec::new(), slots: 0, busy: 0, idle: Vec::new() });
+            inner.places.push(Place { runner: Some(runner.name.clone()), tenant: None, location: String::new(), capabilities: Vec::new(), slots: 0, busy: 0, idle: Vec::new(), reserved: 0 });
             inner.places.len() - 1
         });
         let place = &mut inner.places[index];
         // What the registry says now holds for the runs that follow.
         (place.tenant, place.location, place.capabilities, place.slots) = (Some(runner.tenant), runner.location, runner.capabilities, runner.slots);
-        if place.free() + place.busy >= place.slots {
-            if place.idle.is_empty() && place.busy == 0 {
+        if place.free() + place.busy + place.reserved >= place.slots {
+            if place.is_gone() {
                 inner.places.remove(index);
             }
-            return Err(connection);
+            return None;
         }
-        place.idle.push((number, connection));
-        Ok(number)
+        place.reserved += 1;
+        Some(Reserved { inner: Arc::clone(&self.inner), runner: Some(runner.name) })
     }
 
     /// An idle connection ended. `None`: a run took it in the meantime.
@@ -213,7 +269,7 @@ impl<C> RunnerPool<C> {
         let mut inner = locked(&self.inner);
         let (index, at) = inner.places.iter().enumerate().find_map(|(index, place)| Some((index, place.idle.iter().position(|(idle, _)| *idle == number)?)))?;
         let (_, connection) = inner.places[index].idle.remove(at);
-        if inner.places[index].idle.is_empty() && inner.places[index].busy == 0 {
+        if inner.places[index].is_gone() {
             inner.places.remove(index);
         }
         Some(connection)
@@ -263,8 +319,7 @@ impl<C> Drop for Slot<C> {
         };
         let place = &mut inner.places[index];
         place.busy = place.busy.saturating_sub(1);
-        // A runner with no connection left is no place: it comes back when it connects again.
-        if place.runner.is_some() && place.idle.is_empty() && place.busy == 0 {
+        if place.is_gone() {
             inner.places.remove(index);
         }
     }
@@ -377,6 +432,33 @@ mod tests {
         let again = pool.connected(runner("r", 1, "rome", 1), "again").unwrap();
         assert_eq!(pool.gone(again), Some("again"));
         assert_eq!(pool.take(ANY).err().unwrap().code(), "no_runner_available");
+    }
+
+    #[test]
+    fn a_reserved_connection_counts_against_the_slots_and_takes_a_run_only_when_it_is_ready() {
+        let pool: RunnerPool<&str> = RunnerPool::new(0, browser());
+        let reserved = pool.reserve(runner("r", 1, "default", 2)).unwrap();
+        pool.connected(runner("r", 1, "default", 2), "first").unwrap();
+        assert!(pool.reserve(runner("r", 1, "default", 2)).is_none());
+        assert_eq!(pool.connected(runner("r", 1, "default", 2), "third"), Err("third"));
+
+        // The reserved connection is no free slot: the second run waits for it.
+        let first = pool.take(ANY).unwrap().unwrap();
+        assert_eq!(first.connection, Some("first"));
+        assert!(pool.take(ANY).unwrap().is_none());
+        let number = reserved.ready("second");
+        assert_eq!(pool.take(ANY).unwrap().unwrap().connection, Some("second"));
+        assert_eq!(pool.gone(number), None);
+        drop(first);
+
+        // A reservation that is given up gives its slot back, and a runner with nothing else is
+        // no place.
+        let given_up = pool.reserve(runner("r", 1, "default", 1)).unwrap();
+        assert!(pool.reserve(runner("r", 1, "default", 1)).is_none());
+        assert_eq!(pool.capacity().runners.len(), 1);
+        drop(given_up);
+        assert_eq!(pool.capacity(), Capacity::default());
+        assert!(pool.reserve(runner("r", 1, "default", 1)).is_some());
     }
 
     #[test]

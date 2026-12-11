@@ -659,7 +659,8 @@ does not touch the stored revisions: their runs fail until the list has their pa
 - **A run that is allowed takes its packages with it**: each one with every SHA-256 of the allow
   list as it was when the run was put in the queue (`scheduler.rs: Wanted::packages`). The
   runner installs them, each file checked against the hashes of its package, before it starts
-  the run (see [Python packages on a runner](#python-packages-on-a-runner)).
+  the run, unless it installed the list when it connected (see
+  [Python packages on a runner](#python-packages-on-a-runner)).
 - **Only runners prepare the packages today.** A run on the machine of the server gets none, so
   the runtime refuses a test case with packages there (`packages_missing`).
 - **Every package that the code imports is in the list,** also the ones that the listed packages
@@ -1092,8 +1093,9 @@ tables of the public schema. The table `sync_state` (one row for a peer server a
 left out: nothing uses it yet. The columns are in `migration/src/alpha/m0001_schema.sql`, and
 `m0002_parameters_and_requirements.sql` adds `tenant_parameters` and the column `requirements` of
 `testcase_revisions`, `m0003_tenant_files.sql` adds `tenant_files`,
-`m0004_runner_of_one_tenant.sql` makes the tenant of a runner required, and
-`m0005_package_hashes.sql` gives a package of `tenant_packages` several hashes._
+`m0004_runner_of_one_tenant.sql` makes the tenant of a runner required,
+`m0005_package_hashes.sql` gives a package of `tenant_packages` several hashes, and
+`m0006_runner_browser_sandbox.sql` adds the column `browser_sandbox` of `runners`._
 
 - **Made only with the switch on.** The orchestrator makes the schema and applies its migrations
   at its start (`alpha::db::migrate`), after the ones of the public schema. The web server waits
@@ -1999,14 +2001,19 @@ sequenceDiagram
     R->>O: TLS 1.3 without a certificate: enrol (token, certificate request)
     O-->>R: enrolled (client certificate, 30 days)
     loop one connection for each slot
-        R->>O: TLS 1.3 with the client certificate: hello (versions, capabilities)
+        R->>O: TLS 1.3 with the client certificate: hello (versions, capabilities, browser_sandbox)
         O-->>R: welcome (name, slots, heartbeat)
+        loop each package list that the enabled schedules of the tenant need now
+            O->>R: prepare (packages with name, version, hashes)
+            R->>R: installs the list, or finds it installed
+            R-->>O: prepared (null, or the code of a run that would fail)
+        end
         loop while idle
             O->>R: ping
             R-->>O: pong (with a certificate request when the certificate is near its end)
         end
         O->>R: start (time limit, Python packages with their hashes, file names and sizes), then the test case file and the files
-        R->>R: installs the packages when the run has some
+        R->>R: installs the packages when the run has some that are not installed yet
         R->>C: new folder with the files, starts the runtime in it
         R-->>O: started
         O->>C: the session of the run, relayed by the runner (initialize, load, run, shutdown)
@@ -2019,14 +2026,30 @@ sequenceDiagram
 
 _From the token to the report of a run. The messages around the session are in `runs/wire.rs`;
 the session itself is the one of the section above, so `run.rs: converse` serves a local run and a
-run on a runner._
+run on a runner. No heartbeat travels while the lists are prepared: the connection takes no run
+until the last `prepared`._
 
 The messages have a version (`wire.rs: PROTOCOL_VERSION`), which `enrol` and `hello` say. The
 orchestrator refuses a runner of another version (`protocol_version`), so a runner and its server
 are upgraded together. Version 2 added the files of a run after the test case file: a runner of
 version 1 would have read them as bytes of the session. Version 3 gives each package of `start`
 every hash of the allow list (`hashes` in the place of `sha256`), which a runner of version 2
-cannot read.
+cannot read. Version 4 adds `prepare` and `prepared`, and `browser_sandbox` in `hello`.
+
+| Message | From | Holds |
+| --- | --- | --- |
+| `enrol` | runner | protocol version, one-time token, certificate request |
+| `enrolled` | orchestrator | client certificate and its end |
+| `refused` | orchestrator | code and message, then the connection is closed |
+| `hello` | runner | protocol version, versions of the executable and of the runtime, platform, capabilities, `browser_sandbox` (`true`, `false`, or `null` when the browser does not start or there is no runtime) |
+| `welcome` | orchestrator | name, slots, heartbeat |
+| `prepare` | orchestrator | one package list: name, version and hashes of each package, as in `start` |
+| `prepared` | runner | `code`: `null` when the list is installed, else `packages_unavailable`, `packages_hash_mismatch` or `packages_time_limit` |
+| `ping` / `pong` | orchestrator / runner | a heartbeat; `pong` may hold a certificate request |
+| `renewed` | orchestrator | the new client certificate |
+| `start` | orchestrator | time limit, sizes, packages and file headers of a run; the files follow |
+| `started` / `failed` | runner | the run started, or could not (code and message) |
+| `send_report` | orchestrator | asks for the report file, which follows |
 
 A message has a size limit for each direction (`wire.rs: Message`). A message of a runner is at
 most 256 KiB: the orchestrator reads `enrol` before it knows who sent it. A message of the
@@ -2041,7 +2064,7 @@ body of [Errors of `/alpha/v1`](#errors-of-alphav1) (`name_taken`, `runner_revok
 
 | Route | Does |
 | --- | --- |
-| `GET /alpha/v1/super-admin/runners` | Every runner, revoked ones too, by name: id, name, `tenant_id`, location, slots, `enrolled`, `certificate_expires_at`, the versions and capabilities it said at its last connection, `last_seen_at`, `revoked_at`, and `open_connections` now (`null` when the orchestrator could not be asked). Never a token or a hash. |
+| `GET /alpha/v1/super-admin/runners` | Every runner, revoked ones too, by name: id, name, `tenant_id`, location, slots, `enrolled`, `certificate_expires_at`, the versions, capabilities and `browser_sandbox` it said at its last connection, `last_seen_at`, `revoked_at`, and `open_connections` now (`null` when the orchestrator could not be asked). Never a token or a hash. The other routes answer with the same fields of the runner, without `open_connections`. |
 | `POST /alpha/v1/super-admin/runners` | Creates a runner: `name`, `tenant_id`, `location` (default `default`), `slots`. The answer (201) holds the one-time enrolment token, shown once. |
 | `PUT /alpha/v1/super-admin/runners/{runner_id}` | Sets `location` and `slots`, both, then closes the open connections of the runner. The tenant of a runner cannot be changed. 409 for a revoked runner. |
 | `POST /alpha/v1/super-admin/runners/{runner_id}/enrolment-token` | A new one-time token, for a runner that lost its state folder. The token before it stops working; the certificate in use keeps working until the runner enrols with the new token. 409 for a revoked runner. |
@@ -2113,10 +2136,11 @@ flowchart TB
     certificate{"Client certificate?"}
     registry{"Fingerprint in alpha.runners, not revoked"}
     enrol["One message is read: enrol with a one-time token"]
-    hello{"hello: same protocol version, a free slot of the runner"}
+    hello{"hello: same protocol version, a slot of the runner left"}
     closed["Closed, nothing is read"]
     refused["refused (code and message), closed"]
     signed["enrolled: the certificate, closed"]
+    prepare["welcome, then prepare and prepared for each package list: the slot is reserved, no run"]
     idle["A free slot of the RunnerPool, with a heartbeat"]
 
     caller --> handshake
@@ -2129,11 +2153,15 @@ flowchart TB
     registry -->|"unknown or revoked"| closed
     registry -->|"known"| hello
     hello -->|"no"| refused
-    hello -->|"yes"| idle
+    hello -->|"yes: RunnerPool::reserve"| prepare
+    prepare -->|"no answer in time, or revoked"| closed
+    prepare -->|"every list answered: Reserved::ready"| idle
 ```
 
-_`Endpoint::serve` and `Endpoint::caller`. Everything before `idle` must happen in ten seconds, and
-at most 64 callers can be in that part at the same time._
+_`Endpoint::serve`, `Endpoint::caller` and `Endpoint::prepare`. Everything up to `hello` must
+happen in ten seconds, and at most 64 callers can be in that part at the same time.
+The preparation has no such limit: each list may take the time limit of an installation (31
+minutes) and ten seconds more._
 
 - **A runner is known by the fingerprint of its certificate**, which the registry keeps. The name
   in the certificate (`alyvix-runner-<id>`) is for people. The tenant of a runner is a column of
@@ -2163,6 +2191,13 @@ at most 64 callers can be in that part at the same time._
   only then.
 - **A runner that goes away during a run** gives a run that failed with `runner_lost`. The run is
   not repeated.
+- **The state of the browser sandbox.** A runner checks once, when it starts, whether the browser
+  of the test cases starts with its sandbox (`alyvix browsers check`), and says it in every
+  `hello`. The orchestrator stores it in `runners.browser_sandbox` with the versions, and writes a
+  warning when a runner says `false`: its runs start the browser without the sandbox, so a page
+  that takes the browser over reaches the account of the runner. For a container this means a
+  missing system call filter (see
+  [docs/containers.md](containers.md#the-browser-sandbox-and-the-system-call-filter)).
 - **The callers that are turned away are counted.** A caller that fails the TLS handshake, has a
   certificate that no runner has, uses a wrong token or opens too many connections is a line of
   the log at the level `debug` only, so that many callers cannot fill the log. At the default
@@ -2178,8 +2213,11 @@ instead of speaking it. The files of a run come after the test case file; the ru
 their count and sizes against the limits of a run before it reads them (at most 100, each at most
 10 MiB, 64 MiB together), and ends the connection otherwise, as for a test case file that is too
 large (see [Files of a tenant](#files-of-a-tenant)). When it starts it removes the folders of runs
-that a runner which was stopped left behind. The role runs on Windows and on Linux, as the
-process of a run.
+that a runner which was stopped left behind, and runs `python -I -m alyvix browsers check` once
+in a folder like the one of a run, with its environment and its limits (`runner.rs:
+check_browser`): exit code 0 says that the browser starts with its sandbox, 3 that it starts only
+without it, 1 that it does not start. For 3 and 1 the runner writes a warning, and `hello` says
+`false` or `null`. The role runs on Windows and on Linux, as the process of a run.
 
 Its settings are the file `runner.json` of the configuration folder, and variables
 `ALYVIX_RUNNER_<KEY>` over it (for example `ALYVIX_RUNNER_ORCHESTRATOR`):
@@ -2205,22 +2243,29 @@ The runner image has these settings in its own `runner.json`, and takes only
 
 ### Python packages on a runner
 
-A run installs nothing: the runner installs the Python packages of a test case before the run,
-with the runtime, and checks every file against the SHA-256 values of its package in the allow
-list of the tenant.
+A run installs nothing: the runner installs the Python packages of a test case with the runtime,
+and checks every file against the SHA-256 values of its package in the allow list of the tenant.
+It installs the lists that the schedules of its tenant need when it connects, and a list that it
+does not have yet before the run that needs it.
 
 ```mermaid
 sequenceDiagram
-    participant O as Orchestrator (scheduler.rs, runs/remote.rs)
+    participant O as Orchestrator (runs/endpoint.rs, scheduler.rs, runs/remote.rs)
     participant R as Runner (runner.rs: Runner)
-    participant I as Installer (python -I -m alyvix packages install)
+    participant I as Installer (python -I -m alyvix packages install --hashes)
     participant X as Package index of the runner
     participant C as Runtime of the run (alyvix session --stdio)
+    O->>O: Endpoint::prepare, scheduler.rs: package_lists, the lists of the enabled schedules of the tenant, checked as Scheduler::admit checks a run
+    loop each list, before the connection takes a run
+        O->>R: prepare (packages with name, version, hashes)
+        R->>R: packages_ready, one installation for each list, the same as for a run
+        R-->>O: prepared (null, or the code of the failure)
+    end
     O->>O: Scheduler::admit, the packages of the revision with every SHA-256 of the allow list
     O->>R: start (time limit, packages with name, version, hashes), then the test case file
-    R->>R: packages_ready, one installation for each list, other runs with that list wait for it
-    R->>I: Process::spawn in a job, testcase.alyvix and hashes.json in a folder of the runner, ALYVIX_PACKAGES_DIR set to the folder of the list with its hashes in state_dir/packages
-    I->>X: pip install in hash-checking mode, without dependencies, built packages only
+    R->>R: packages_ready, other runs and preparations with that list wait for its installation
+    R->>I: Process::spawn in a job, hashes.json in a folder of the runner, ALYVIX_PACKAGES_DIR set to the folder of the list with its hashes in state_dir/packages
+    I->>X: pip install in hash-checking mode, without dependencies, built packages only, unless the folder is there
     X-->>I: the package files, each one checked against the SHA-256 values of its package
     I-->>R: exit code, 0 installed, 1 not installed, 3 none of the hashes, 4 time limit
     alt the folder of the list is there
@@ -2231,17 +2276,33 @@ sequenceDiagram
     end
 ```
 
-_A run with packages on a runner. The installer is `install_in` of `runner.rs`; the folder of a
-list is `alyvix.packages.folder` of the runtime, the same for the installer and for the run._
+_The packages on a runner: prepared when it connects, and checked again before each run with
+packages. The installer is `install_in` of `runner.rs`; the folder of a list is
+`alyvix.packages.folder` of the runtime, the same for the installer and for the run._
 
-- **The packages travel with `start`** (`wire.rs: Package`): a name, a version and 1 to 256
+- **The lists are prepared when a runner connects** (`Endpoint::prepare`). After `welcome`, and
+  before the connection takes a run, the orchestrator sends one `prepare` for each package list
+  that the tenant needs now: for each enabled schedule the `requirements.txt` of the revision that
+  it runs (its fixed revision, or the head of its test case), checked against the allow list with
+  `packages.rs: check`, as `Scheduler::admit` checks a run (`scheduler.rs: package_lists`). A list
+  that the allow list refuses is left out, equal lists are sent once, in the order of the
+  schedules, and a tenant without such a list gets no `prepare`. Every connection gets the lists;
+  only the first installs, the others find the folder.
+- **The orchestrator waits** for each `prepared` as long as an installation may take (31 minutes)
+  and ten seconds more; a runner that does not answer is disconnected. A list that could not be
+  installed is one warning with the name of the runner and the packages, and the connection goes
+  on: a run of that list tries again and fails with its code. The connection counts against the
+  slots of the runner meanwhile (`RunnerPool::reserve`), so one connection more than the slots is
+  still refused at once, and a run that the runner could take waits.
+- **The packages travel with `start`** too (`wire.rs: Package`): a name, a version and 1 to 256
   SHA-256 values (`hashes`), checked when they are read. A run without packages sends no field,
   and the runner starts no installer.
 - **The installer is the runtime of the runner** (`runtime_home`), never a program that a
-  message names. The runner writes the test case file and `hashes.json` (`{"name==version":
-  ["sha256", ...]}`) into a new folder of `work_dir`, starts `python -I -m alyvix packages install
-  testcase.alyvix --hashes hashes.json` with its own account, as it starts the process of a run,
-  and removes the folder after it.
+  message names. The runner writes `hashes.json` (`{"name==version": ["sha256", ...]}`) into a
+  new folder of `work_dir`, starts `python -I -m alyvix packages install --hashes hashes.json`
+  with its own account, as it starts the process of a run, and removes the folder after it. The
+  runtime installs the packages that the file names, into the folder that a run of a test case
+  with the same list looks for.
 - **The package index is the one of the runner.** The installer has the environment of the
   runner, so `pip` takes the index, the proxy and the certificates that the account of the
   runner is set up with (`pip.ini` or `pip.conf`, `PIP_INDEX_URL`, `PIP_EXTRA_INDEX_URL`). No
@@ -2254,16 +2315,17 @@ list is `alyvix.packages.folder` of the runtime, the same for the installer and 
   of the runtime, so every listed package is fetched and checked.
 - **The folder** is `state_dir/packages/<hash of the list with its SHA-256 values>/<hash of the
   list and of the interpreter>`. The runner makes the first name from the names, the versions
-  and the hashes that came with `start` (`runner.rs: one_run`), and gives that folder to the
+  and the hashes that came with `prepare` or `start` (`runner.rs: with_packages`), and gives that folder to the
   installer and to the run as `ALYVIX_PACKAGES_DIR`: a run never uses files that were installed
   for other hashes, and when the allow list gets another hash for a package the next run
   installs again. The runtime makes the second name, and gives it only when the installer ended
   well, so a run never finds half a list. The other per-user folders of a run stay inside the
   folder of the run.
-- **One installation for each list at a time.** A run waits for it at most its time limit; the
-  installation goes on after that for the next run, for 30 minutes at most (the limit of the
-  runtime, and a second timer of the runner a minute later). The time of the installation is
-  part of the time of the run: the run gets what is left.
+- **One installation for each list at a time.** A run waits for it at most its time limit, a
+  preparation at most the time limit of an installation; the installation goes on after that for
+  the next run, for 30 minutes at most (the limit of the runtime, and a second timer of the runner
+  a minute later). The time of an installation before a run is part of the time of the run: the
+  run gets what is left.
 - **A failure** ends the run before it starts, with a code of the table in
   [A run on the machine of the server](#a-run-on-the-machine-of-the-server) and a message that
   says which of the three it was. What `pip` said is in the log of the runner only.
@@ -2275,7 +2337,9 @@ list is `alyvix.packages.folder` of the runtime, the same for the installer and 
     the same reason the code of a run can read the key of the runner: see "Limits and open
     items" of `SECURITY.md` for what follows from it and what to do until each tenant has an
     account of its own.
-  - The packages are installed at the first run that needs them, not when the runner connects.
+  - A schedule, a revision or an allow list that changes while a runner is connected is
+    prepared at the first run that needs it, not at once (marked as a shortcut in
+    `Endpoint::prepare`).
 
 ### Tests that need a database and the runtime
 
@@ -2289,10 +2353,13 @@ The tests of `alpha::runner` start the endpoint on a free port of the loopback a
 runner in the same process: enrolment, a run with a browser, a run with the file of a file
 parameter that the test case gives to a page, the time limit, a revoked runner, a
 changed runner that connects again with its new values, a runner that is killed during a run, the
-renewal of a certificate, callers that are not runners, and a run whose packages the runner
-installs first from a folder of built packages made by the test (`PIP_NO_INDEX`,
-`PIP_FIND_LINKS`: no network) by the second of its two hashes, then a file of another hash and a
-package that the folder does not have. The time limit of an installation, and two runs that wait for the same installation,
+renewal of a certificate, callers that are not runners, the state of the browser sandbox that a
+runner says and the routes show, and the packages: a runner that connects installs the list of a
+schedule of its tenant from a folder of built packages made by the test (`PIP_NO_INDEX`,
+`PIP_FIND_LINKS`: no network) by the second of its two hashes before the connection takes a run,
+warns about a list that the folder does not have and still takes runs, and the run of the first
+list finds it installed (its file is taken from the folder first); then a file of another hash
+and a package that the folder does not have. The time limit of an installation, and two runs that wait for the same installation,
 are not tried. The tests of `alpha::api::runners`
 need the database only: they check the answers of the registry routes (unknown tenant, a name
 that is taken, a revoked runner) without the web server and the orchestrator.

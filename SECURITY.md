@@ -645,7 +645,9 @@ The images, `compose.yaml` and the Helm chart are described in
   the few milliseconds of the start, the ends of the pipes of that run: Windows gives the handles
   that can be inherited to every process that is started with inheritance, and the standard way
   of starting a process does so. The process of a run itself gets only its three pipes. On a
-  runner the only other program that is started is the installer of the Python packages.
+  runner the only other programs that are started are the installer of the Python packages and
+  the check of the browser when the runner starts (`alyvix browsers check`), both with the
+  runtime of the runner.
 
 ## 14. Upgrade from the previous version
 
