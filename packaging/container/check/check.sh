@@ -288,10 +288,14 @@ runner_connected() {
             '.[] | select(.name == $name) | .enrolled and (.open_connections // 0) >= 1' "$work/body" > /dev/null
 }
 wait_until 180 "the runner enrolled and connected" runner_connected
-jq --arg name "$runner_name" '.[] | select(.name == $name) | {executable_version, runtime_version, capabilities}' "$work/body"
+jq --arg name "$runner_name" '.[] | select(.name == $name) | {executable_version, runtime_version, capabilities, browser_sandbox}' "$work/body"
 jq --exit-status --arg name "$runner_name" '.[] | select(.name == $name) | .runtime_version != null and (.capabilities | index("browser") != null)' \
     "$work/body" > /dev/null || fail "the runner reported no runtime or no browser"
 ok "the runner reported its runtime and the capability browser"
+# What the runner found when it started, with the check of the runtime.
+jq --exit-status --arg name "$runner_name" '.[] | select(.name == $name) | .browser_sandbox == true' "$work/body" > /dev/null ||
+    fail "the runner did not report a browser that starts with its sandbox"
+ok "the runner reported that the browser starts with its sandbox"
 
 runner_facts=$(compose exec -T runner bash -s <<'SCRIPT'
 set -u
