@@ -363,7 +363,7 @@ Every password, key and token of the check is made at run time. It also runs `he
 | The password file is root's with mode `0600`; `config.json` holds no password | Tried |
 | `/var/lib/alyvix` holds the raw master key (`secrets/master.key`, root `0600`): the volume to protect | Tried |
 | An administrator token made from a key and a mapping given at run time; tenant, OpenTelemetry channel, secret, test case and runner created in the API | Tried |
-| The allow list of the Python packages of the tenant is sent and read back as a requirements file with hashes, with the `curl` options of [docs/packages.md](packages.md), and comes back the same; the empty list is put back after | Tried |
+| The allow list of the Python packages of the tenant is sent and read back as a requirements file with hashes, with the `curl` options of [docs/packages.md](packages.md), and comes back the same; it is read as JSON too, and a list with a wrong line is refused with the number of the line; the empty list is put back after | Tried |
 | The runner enrols with its one-time token and connects; it reports its runtime and the capability `browser` | Tried |
 | The runner runs as 10001 with no capability, `no-new-privileges`, a system call filter, a read-only root, no listening port; its key is in its volume, mode `0600` | Tried |
 | The wheel built on Ubuntu 24.04 loads its native module in the image | Tried |

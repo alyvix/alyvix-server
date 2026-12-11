@@ -252,6 +252,11 @@ expect 200 PUT "$packages_path" --header 'Content-Type: text/plain' --header 'Ac
 expect 200 GET "$packages_path" --header 'Accept: text/plain' > "$work/read.txt"
 cmp --silent "$work/requirements.txt" "$work/sent.txt" && cmp --silent "$work/requirements.txt" "$work/read.txt" ||
     fail "the allow list did not come back as it was sent"
+# Without Accept the list is JSON, and a line that is not name==version is refused with its number.
+expect 200 GET "$packages_path" | jq --exit-status '[.packages[] | .hashes | length] == [2, 1]' > /dev/null
+printf 'numpy==2.1.0 --hash=sha256:%s\nrequests>=2\n' "$(repeat64 0)" > "$work/refused.txt"
+expect 422 PUT "$packages_path" --header 'Content-Type: text/plain' --data-binary "@$work/refused.txt" |
+    jq --exit-status '.code == "invalid_request" and .details[0].line == 2' > /dev/null
 # The test case of this check asks for no package: the empty list of before is put back.
 expect 200 PUT "$packages_path" --header 'Content-Type: text/plain' --data-binary '' > /dev/null
 ok "the allow list of the tenant, sent and read back as a requirements file with hashes"
