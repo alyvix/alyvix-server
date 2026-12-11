@@ -1710,6 +1710,34 @@ protocol and as the start of its span in the trace. The server makes the OTLP re
 (`otel.rs: send_metric`) for this reason: a meter of the OpenTelemetry SDK gives every point the
 time of the sending. Two runs that end together keep a point each.
 
+### From a point in Grafana to its run
+
+No signal holds a whole link to a run: the server does not know the address that its readers
+use for it, and no setting holds one. The dashboard knows that address, so the dashboard builds
+the link, from what the signals carry:
+
+| From | Carries | A link built by the dashboard |
+| --- | --- | --- |
+| A point of `alyvix.measure.duration` | The labels `tenant` and `testcase_id`, and the time of the measure | The runs of that test case in the time range of the dashboard |
+| The root span of a trace | `run_id` and `run_path` | The run itself |
+
+For the gauge, a data link of the panel (panel editor, "Data links") with the address of the
+server in front:
+
+```text
+https://alyvix.example.com/alpha/v1/${__field.labels.tenant}/runs?testcase_id=${__field.labels.testcase_id}&from=${__from:date:iso}&to=${__to:date:iso}
+```
+
+`${__field.labels.<name>}` is the label of the series of the point, and `${__from:date:iso}` and
+`${__to:date:iso}` are the ends of the time range of the dashboard, written as the filters `from`
+and `to` of [the list of the runs](#runs-in-the-api) read them. For a trace, a correlation of
+the trace data source does the same with `${__span.tags.run_path}` after the address of the
+server.
+
+The link opens a route of the API, which asks for a token: a program follows it, and a person
+follows it once a page shows a run. These links were written from the documentation of Grafana
+and were not tried with a Grafana server.
+
 ### NATS: line protocol version 2
 
 One line for each measure of the run, on the subject of the channel followed by `.v2` (for a

@@ -229,9 +229,11 @@ ok "tenant $tenant ($tenant_id)"
 # The collector speaks plain HTTP inside the Compose network; the channel still needs a CA.
 openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -keyout /dev/null -subj /CN=check-collector \
     -days 2 -out "$work/collector-ca.crt" 2> /dev/null
+# A channel is sent to only when its three credentials are stored.
 channel=$(jq --null-input --arg tenant "$tenant" --rawfile ca "$work/collector-ca.crt" --arg authorization "Bearer $(random)" \
+    --arg secret "$(random)" \
     '{tenant_name: $tenant, ca_certificate: $ca, endpoint: "http://otel-collector:4318", service_name: "alyvix-check",
-      deployment_environment: "check", authorization_header: $authorization}')
+      deployment_environment: "check", authorization_header: $authorization, tenant_secret: $secret}')
 json 200 POST /v6/super-admin/otel "$channel" > /dev/null
 ok "OpenTelemetry channel of the tenant towards the collector"
 
