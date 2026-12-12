@@ -437,6 +437,16 @@ mod tests {
         let pieces = "SELECT concat_ws('|', a.kind, a.content_type, a.size_bytes, count(c.seq), sum(octet_length(c.data)), a.sha256 = sha256(string_agg(c.data, ''::bytea ORDER BY c.seq)))             FROM alpha.run_artifacts a JOIN alpha.run_artifact_chunks c ON c.artifact_id = a.id GROUP BY a.kind, a.content_type, a.size_bytes, a.sha256";
         let artifact: String = one(db, pieces).await;
         assert_eq!(artifact, format!("network_log|application/json|{0}|2|{0}|t", CHUNK_BYTES + 10));
+
+        // A run whose report says when its video began: the start is stored with the video.
+        let mut filmed = archive(Some(Uuid::new_v4()));
+        let mut run: serde_json::Value = serde_json::from_slice(filmed.get("run.json").unwrap()).unwrap();
+        run["videos"] = serde_json::json!([{"file": "video.webm", "start_us": 1_500_000}]);
+        filmed.insert("run.json", run.to_string().into_bytes()).unwrap();
+        filmed.insert("artifacts/video.webm", vec![1, 2, 3]).unwrap();
+        store(db, &origin(ours), None, read(&filmed.to_bytes().unwrap(), &Limits::default()).unwrap(), any_time()).await.unwrap();
+        let start: i64 = one(db, "SELECT start_offset_us FROM alpha.run_artifacts WHERE kind = 'video'").await;
+        assert_eq!(start, 1_500_000);
         database.drop().await;
     }
 
