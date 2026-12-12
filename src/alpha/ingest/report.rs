@@ -533,6 +533,15 @@ mod tests {
         read(bytes, &Limits::default()).expect_err("the report is refused").to_string()
     }
 
+    /// A runtime that keeps the way of a run writes one more entry. The server stores nothing of
+    /// it, and reads the report as before.
+    #[test]
+    fn a_report_with_the_way_of_its_run_is_read() {
+        let step = r#"{"ref":{"graph":"main","node":"n1"},"iteration":[],"start_offset_us":310000,"wall_us":100,"status":"ok"}"#;
+        let report = read(&with_entry("flow.jsonl", step), &Limits::default()).unwrap();
+        assert_eq!(report.spans.len(), 7);
+    }
+
     #[test]
     fn the_report_of_the_fixtures_becomes_rows() {
         let report = read(&fixture(), &Limits::default()).unwrap();
