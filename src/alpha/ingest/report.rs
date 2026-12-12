@@ -35,6 +35,8 @@ const LOG: &str = "log.jsonl";
 const FLOW: &str = "flow.jsonl";
 const SCREENSHOTS: &str = "screenshots/run.axs";
 const TESTCASE: &str = "testcase/";
+/// Where a report keeps the files that `run.json` names as its videos.
+const VIDEOS: &str = "artifacts/";
 /// The artifacts that are stored. The videos of the pages after the first one are not: a run
 /// has one artifact of each kind. The way of the run is one of them: the nodes that the flow
 /// reached, in order, which a replay of the run on its graph follows.
@@ -111,6 +113,16 @@ pub struct Browser {
     pub device_scale_factor: f32,
 }
 
+/// A video that the report holds under `artifacts/`, and when it began.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Video {
+    pub file: String,
+    /// On the clock of the machine, in microseconds from the start of the run.
+    #[serde(deserialize_with = "natural")]
+    pub start_us: i64,
+}
+
 /// `run.json`.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -134,6 +146,8 @@ pub struct Run {
     pub error_code: Option<String>,
     pub error_message: Option<String>,
     pub browser: Option<Browser>,
+    #[serde(default)]
+    pub videos: Vec<Video>,
 }
 
 /// The item of the definition that a span belongs to.
@@ -255,6 +269,9 @@ struct FlowLine {
     start_offset_us: i64,
     #[serde(default, deserialize_with = "optional_natural")]
     wall_us: Option<i64>,
+    /// For how long the clock of the measures had stood still when the node began.
+    #[serde(default, deserialize_with = "optional_natural")]
+    unmeasured_us: Option<i64>,
     status: Option<FlowStatus>,
     #[serde(default, deserialize_with = "optional_span_number")]
     span_id: Option<i32>,
@@ -319,6 +336,9 @@ pub struct Frame {
 pub struct Artifact {
     pub kind: ArtifactKind,
     pub content_type: &'static str,
+    /// When a video began, in microseconds from the start of the run on the clock of the
+    /// machine; `None` for the other artifacts and for a video of an older runtime.
+    pub start_offset_us: Option<i64>,
     pub sha256: [u8; 32],
     pub data: Vec<u8>,
 }
@@ -528,10 +548,14 @@ pub fn read(bytes: &[u8], limits: &Limits) -> Result<Report, Invalid> {
     check(&run, &mut spans, &values, frames.len())?;
     let definition = definition(&archive)?;
     lines::<FlowLine>(&archive, FLOW)?;
+    if let Some(video) = run.videos.iter().find(|video| archive.get(&format!("{VIDEOS}{}", video.file)).is_none()) {
+        return rule(format!("run.json names the video {:?}, which the report does not hold", video.file));
+    }
     let mut artifacts = Vec::new();
     for (path, kind, content_type) in ARTIFACTS {
         if let Some(data) = archive.remove(path) {
-            artifacts.push(Artifact { kind, content_type, sha256: Sha256::digest(&data).into(), data });
+            let start_offset_us = run.videos.iter().find(|video| path.strip_prefix(VIDEOS) == Some(video.file.as_str())).map(|video| video.start_us);
+            artifacts.push(Artifact { kind, content_type, start_offset_us, sha256: Sha256::digest(&data).into(), data });
         }
     }
     Ok(Report { manifest, run, spans, values, definition, frames, artifacts })
@@ -578,7 +602,7 @@ mod tests {
     /// of the flow refuses the report.
     #[test]
     fn the_way_of_a_run_is_an_artifact_and_its_lines_are_checked() {
-        let first = r#"{"ref":{"graph":"main","node":"n1"},"iteration":[],"start_offset_us":310000,"wall_us":100,"status":"ok"}"#;
+        let first = r#"{"ref":{"graph":"main","node":"n1"},"iteration":[],"start_offset_us":310000,"unmeasured_us":1500000,"wall_us":100,"status":"ok"}"#;
         let inside = r#"{"ref":{"graph":"f","node":"a"},"call_stack":[{"graph":"main","node":"n2"}],"iteration":[2,"b"],"start_offset_us":312000,"span_id":4}"#;
         let flow = format!("{first}\n{inside}\n");
         let report = read(&with_entry("flow.jsonl", &flow), &Limits::default()).unwrap();
@@ -597,6 +621,31 @@ mod tests {
         ] {
             let refusal = refused(&with_entry("flow.jsonl", &line));
             assert!(refusal.contains("flow.jsonl") && refusal.contains(why), "{refusal}");
+        }
+    }
+
+    /// The start of the stored video comes from `run.json`; a video that `run.json` names and
+    /// the report does not hold refuses the report.
+    #[test]
+    fn the_start_of_a_video_is_kept_with_the_video() {
+        let run_with = |videos: &str| {
+            let archive = Archive::read(&fixture(), &Limits::default()).unwrap();
+            let mut run: Value = serde_json::from_slice(archive.get(RUN).unwrap()).unwrap();
+            run["videos"] = serde_json::from_str(videos).unwrap();
+            run.to_string()
+        };
+        let mut archive = Archive::read(&with_entry(RUN, &run_with(r#"[{"file":"video.webm","start_us":1500000}]"#)), &Limits::default()).unwrap();
+        assert!(refused(&archive.to_bytes().unwrap()).contains(r#"names the video "video.webm""#));
+        archive.insert("artifacts/video.webm", b"video".to_vec()).unwrap();
+        archive.insert("artifacts/network.har", b"{}".to_vec()).unwrap();
+        archive.seal().unwrap();
+        let report = read(&archive.to_bytes().unwrap(), &Limits::default()).unwrap();
+        let starts: Vec<_> = report.artifacts.iter().map(|artifact| (artifact.kind, artifact.start_offset_us)).collect();
+        assert_eq!(starts, [(ArtifactKind::Video, Some(1_500_000)), (ArtifactKind::NetworkLog, None)]);
+
+        for (videos, why) in [(r#"[{"file":"video.webm","start_us":-1}]"#, "invalid value"), (r#"[{"file":"video.webm"}]"#, "missing field"), (r#"[{"file":"video.webm","start_us":0,"more":1}]"#, "unknown field")] {
+            let refusal = refused(&with_entry(RUN, &run_with(videos)));
+            assert!(refusal.contains(why), "{refusal}");
         }
     }
 

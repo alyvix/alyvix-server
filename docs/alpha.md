@@ -690,7 +690,7 @@ of it.
 | Route | Does |
 | --- | --- |
 | `GET /alpha/v1/{tenant_name}/runs` | The runs, the newest first, in pages (`limit`, `offset`, `next_offset` as for the test cases). Filters: `testcase_id`, `from` (included), `to` (not included), `exit` (`ok`, `warning`, `critical`, `failed`) |
-| `GET .../runs/{run_id}` | The run, its artifacts (kind, media type, size, SHA-256) and one page of its spans, with the same `limit` and `offset` |
+| `GET .../runs/{run_id}` | The run, its artifacts (kind, media type, size, SHA-256, and for a video `start_offset_us`: when it began) and one page of its spans, with the same `limit` and `offset` |
 | `GET .../runs/{run_id}/values` | Its values (variables, outputs, texts, lines of the console), in the order of the run, in pages |
 | `GET .../runs/{run_id}/screenshots/{span_id}/{role}` | A screenshot of a span (`success`, `failure` or `annotation`) as one image file: WebP, or PNG with `?format=png` |
 | `GET .../runs/{run_id}/artifacts/{kind}` | An artifact (`video`, `network_log`, `diagnostic_trace` or `flow`), whole or one range of its bytes |
@@ -1497,6 +1497,11 @@ of a refused file is kept._
   another picture.
 - **Artifacts**: the first video, the network log and the diagnostic trace. The videos of the
   pages that opened later are not stored: the table has one artifact of each kind for a run.
+  When `run.json` says when the video began (`videos`, in reports of a runtime that writes it),
+  that start is kept with the video (`run_artifacts.start_offset_us`, microseconds from the start
+  of the run on the clock of the machine), so that a viewer shows the video in step with the
+  replay of the run. A video that `run.json` names and the report does not hold refuses the
+  report.
 - **The way of the run** (`flow.jsonl`, in reports of a runtime that writes it): one line for
   each node that the flow reached, in the order they began, measured or not. Every line is
   read, and a line that is not such a step refuses the report; the lines are then stored as

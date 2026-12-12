@@ -305,7 +305,7 @@ pub async fn store(db: &DatabaseConnection, origin: &Origin<'_>, assigned: Optio
         let artifact_id = Uuid::new_v4();
         let row = json!({
             "id": artifact_id.to_string(), "run_id": id, "kind": artifact.kind.to_value(), "content_type": artifact.content_type,
-            "size_bytes": artifact.data.len(), "sha256": bytea(&artifact.sha256), "started_at": started_at,
+            "start_offset_us": artifact.start_offset_us, "size_bytes": artifact.data.len(), "sha256": bytea(&artifact.sha256), "started_at": started_at,
         });
         runs::insert(&transaction, Table::Artifacts, &[row]).await?;
         for (piece, seq) in artifact.data.chunks(CHUNK_BYTES).zip(0_i32..) {

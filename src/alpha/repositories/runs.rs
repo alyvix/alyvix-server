@@ -177,6 +177,9 @@ pub struct RunArtifact {
     pub size_bytes: i64,
     /// SHA-256 of the bytes, 64 hexadecimal digits.
     pub sha256: String,
+    /// When a video began, in microseconds from the start of the run on the clock of the
+    /// machine. `null` for the other artifacts, and for a video whose report did not say it.
+    pub start_offset_us: Option<i64>,
 }
 
 /// An artifact whose bytes are about to be read, and its pieces in order.
@@ -281,7 +284,7 @@ pub async fn values(db: &impl ConnectionTrait, tenant_id: i32, run: &Run, offset
 /// The artifacts of a run of the tenant, without their bytes.
 pub async fn artifacts(db: &impl ConnectionTrait, tenant_id: i32, run: &Run) -> Result<Vec<RunArtifact>, DbErr> {
     let sql = format!(
-        "SELECT kind::text AS kind, content_type, size_bytes, encode(sha256, 'hex') AS sha256 FROM alpha.run_artifacts WHERE run_id = $1 AND started_at = $2 AND {OF_TENANT} ORDER BY kind"
+        "SELECT kind::text AS kind, content_type, size_bytes, encode(sha256, 'hex') AS sha256, start_offset_us FROM alpha.run_artifacts WHERE run_id = $1 AND started_at = $2 AND {OF_TENANT} ORDER BY kind"
     );
     RunArtifact::find_by_statement(statement(sql, [run.id.into(), run.started_at.into(), tenant_id.into()])).all(db).await
 }
