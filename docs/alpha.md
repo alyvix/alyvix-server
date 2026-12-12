@@ -693,7 +693,7 @@ of it.
 | `GET .../runs/{run_id}` | The run, its artifacts (kind, media type, size, SHA-256) and one page of its spans, with the same `limit` and `offset` |
 | `GET .../runs/{run_id}/values` | Its values (variables, outputs, texts, lines of the console), in the order of the run, in pages |
 | `GET .../runs/{run_id}/screenshots/{span_id}/{role}` | A screenshot of a span (`success`, `failure` or `annotation`) as one image file: WebP, or PNG with `?format=png` |
-| `GET .../runs/{run_id}/artifacts/{kind}` | An artifact (`video`, `network_log` or `diagnostic_trace`), whole or one range of its bytes |
+| `GET .../runs/{run_id}/artifacts/{kind}` | An artifact (`video`, `network_log`, `diagnostic_trace` or `flow`), whole or one range of its bytes |
 | `POST /alpha/v1/{tenant_name}/runs` | Editors only: stores the report file of a run made outside the server, see [Uploading a report](#uploading-a-report) |
 
 - **The times of `from` and `to`** are written as in RFC 3339, with `Z` or an offset whose `+` is
@@ -1094,8 +1094,9 @@ left out: nothing uses it yet. The columns are in `migration/src/alpha/m0001_sch
 `m0002_parameters_and_requirements.sql` adds `tenant_parameters` and the column `requirements` of
 `testcase_revisions`, `m0003_tenant_files.sql` adds `tenant_files`,
 `m0004_runner_of_one_tenant.sql` makes the tenant of a runner required,
-`m0005_package_hashes.sql` gives a package of `tenant_packages` several hashes, and
-`m0006_runner_browser_sandbox.sql` adds the column `browser_sandbox` of `runners`._
+`m0005_package_hashes.sql` gives a package of `tenant_packages` several hashes,
+`m0006_runner_browser_sandbox.sql` adds the column `browser_sandbox` of `runners`, and
+`m0007_way_of_a_run.sql` adds the artifact kind `flow`._
 
 - **Made only with the switch on.** The orchestrator makes the schema and applies its migrations
   at its start (`alpha::db::migrate`), after the ones of the public schema. The web server waits
@@ -1454,7 +1455,7 @@ flowchart TB
     bytes["Report file: bytes that are not trusted"]
     archive["alyvix_format: Archive::read (ZIP rules, size limits, known entry names)"]
     verify["Archive::verify (the hashes of the manifest are the ones of the test case inside)"]
-    lines["run.json, spans.jsonl, values.jsonl, log.jsonl: typed with serde, unknown fields refused"]
+    lines["run.json, spans.jsonl, values.jsonl, log.jsonl, flow.jsonl: typed with serde, unknown fields refused"]
     store["alyvix_imgstore: Store::open, every picture decoded once"]
     check["check: span tree, times, screenshot numbers, attributes"]
     definition["definition: the test case inside, written again as an archive of its own"]
@@ -1496,8 +1497,14 @@ of a refused file is kept._
   another picture.
 - **Artifacts**: the first video, the network log and the diagnostic trace. The videos of the
   pages that opened later are not stored: the table has one artifact of each kind for a run.
+- **The way of the run** (`flow.jsonl`, in reports of a runtime that writes it): one line for
+  each node that the flow reached, in the order they began, measured or not. Every line is
+  read, and a line that is not such a step refuses the report; the lines are then stored as
+  they are, as the artifact `flow` (`application/x-ndjson`). A viewer reads it to replay the
+  run on the graph of its revision through every node: a branch, a loop, the start node. A
+  run without it can be replayed through its measured nodes only.
 - **Limits**: the ones of `alyvix_format::Limits` that the caller gives, and 200 000 lines for
-  each of the three line files.
+  each of the four line files.
 
 The tests read the report of the fixtures of the runtime repository
 (`alyvix/spec/fixtures/archives/portal_login_timeout.report.alyvix`) and change one entry at a

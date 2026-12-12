@@ -152,4 +152,6 @@ pub enum ArtifactKind {
     Video,
     NetworkLog,
     DiagnosticTrace,
+    /// The way of the run: the nodes that its flow reached, in order (`flow.jsonl` of a report).
+    Flow,
 }

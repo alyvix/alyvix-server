@@ -32,11 +32,14 @@ const RUN: &str = "run.json";
 const SPANS: &str = "spans.jsonl";
 const VALUES: &str = "values.jsonl";
 const LOG: &str = "log.jsonl";
+const FLOW: &str = "flow.jsonl";
 const SCREENSHOTS: &str = "screenshots/run.axs";
 const TESTCASE: &str = "testcase/";
 /// The artifacts that are stored. The videos of the pages after the first one are not: a run
-/// has one artifact of each kind.
-const ARTIFACTS: [(&str, ArtifactKind, &str); 3] = [
+/// has one artifact of each kind. The way of the run is one of them: the nodes that the flow
+/// reached, in order, which a replay of the run on its graph follows.
+const ARTIFACTS: [(&str, ArtifactKind, &str); 4] = [
+    (FLOW, ArtifactKind::Flow, "application/x-ndjson"),
     ("artifacts/video.webm", ArtifactKind::Video, "video/webm"),
     ("artifacts/network.har", ArtifactKind::NetworkLog, "application/json"),
     ("artifacts/diagnostic.zip", ArtifactKind::DiagnosticTrace, "application/zip"),
@@ -218,6 +221,43 @@ pub struct Span {
     /// The attributes that are numbers, by name.
     #[serde(skip)]
     pub metrics: Vec<(String, f64)>,
+}
+
+/// A node of a graph, as a line of `flow.jsonl` names it.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+#[expect(dead_code, reason = "read only to refuse a line that does not follow the rules")]
+struct FlowNode {
+    graph: String,
+    node: String,
+}
+
+/// How a node of the flow ended.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum FlowStatus {
+    Ok,
+    Failed,
+    TimedOut,
+}
+
+/// One line of `flow.jsonl`: a node that the flow of the run reached. The lines are stored as
+/// they are, as one artifact; they are read only so that a file with other lines is refused.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+#[expect(dead_code, reason = "read only to refuse a line that does not follow the rules")]
+struct FlowLine {
+    #[serde(rename = "ref")]
+    reference: FlowNode,
+    call_stack: Option<Vec<FlowNode>>,
+    iteration: Vec<LoopKey>,
+    #[serde(deserialize_with = "natural")]
+    start_offset_us: i64,
+    #[serde(default, deserialize_with = "optional_natural")]
+    wall_us: Option<i64>,
+    status: Option<FlowStatus>,
+    #[serde(default, deserialize_with = "optional_span_number")]
+    span_id: Option<i32>,
 }
 
 /// One line of `values.jsonl`, or a line of the console of the browser from `log.jsonl`.
@@ -487,6 +527,7 @@ pub fn read(bytes: &[u8], limits: &Limits) -> Result<Report, Invalid> {
     let frames = archive.get(SCREENSHOTS).map(frames).transpose()?.unwrap_or_default();
     check(&run, &mut spans, &values, frames.len())?;
     let definition = definition(&archive)?;
+    lines::<FlowLine>(&archive, FLOW)?;
     let mut artifacts = Vec::new();
     for (path, kind, content_type) in ARTIFACTS {
         if let Some(data) = archive.remove(path) {
@@ -533,13 +574,30 @@ mod tests {
         read(bytes, &Limits::default()).expect_err("the report is refused").to_string()
     }
 
-    /// A runtime that keeps the way of a run writes one more entry. The server stores nothing of
-    /// it, and reads the report as before.
+    /// The way of a run is stored as it is, as an artifact of the run; a line that is not a step
+    /// of the flow refuses the report.
     #[test]
-    fn a_report_with_the_way_of_its_run_is_read() {
-        let step = r#"{"ref":{"graph":"main","node":"n1"},"iteration":[],"start_offset_us":310000,"wall_us":100,"status":"ok"}"#;
-        let report = read(&with_entry("flow.jsonl", step), &Limits::default()).unwrap();
+    fn the_way_of_a_run_is_an_artifact_and_its_lines_are_checked() {
+        let first = r#"{"ref":{"graph":"main","node":"n1"},"iteration":[],"start_offset_us":310000,"wall_us":100,"status":"ok"}"#;
+        let inside = r#"{"ref":{"graph":"f","node":"a"},"call_stack":[{"graph":"main","node":"n2"}],"iteration":[2,"b"],"start_offset_us":312000,"span_id":4}"#;
+        let flow = format!("{first}\n{inside}\n");
+        let report = read(&with_entry("flow.jsonl", &flow), &Limits::default()).unwrap();
         assert_eq!(report.spans.len(), 7);
+        let stored: Vec<_> = report.artifacts.iter().filter(|artifact| artifact.kind == ArtifactKind::Flow).collect();
+        assert_eq!(stored.len(), 1);
+        assert_eq!((stored[0].content_type, stored[0].data.as_slice()), ("application/x-ndjson", flow.as_bytes()));
+        // A report of an older runtime has no way, and no artifact for it.
+        assert!(read(&fixture(), &Limits::default()).unwrap().artifacts.iter().all(|artifact| artifact.kind != ArtifactKind::Flow));
+
+        for (line, why) in [
+            (first.replace(r#""status":"ok""#, r#""status":"warning""#), "unknown variant"),
+            (first.replace(r#""wall_us":100"#, r#""surprise":1"#), "unknown field"),
+            (first.replace(r#""node":"n1""#, r#""group":"g1""#), "unknown field"),
+            (first.replace(r#""start_offset_us":310000,"#, ""), "missing field"),
+        ] {
+            let refusal = refused(&with_entry("flow.jsonl", &line));
+            assert!(refusal.contains("flow.jsonl") && refusal.contains(why), "{refusal}");
+        }
     }
 
     #[test]
