@@ -107,7 +107,7 @@ try {
     Log 'PostgreSQL with the certificates of alyvix-server --db-tls-init'
     if (-not $env:PGBIN) { throw 'PGBIN is not set: where are the programs of PostgreSQL?' }
     $password = -join ((1..24) | ForEach-Object { '{0:x2}' -f (Get-Random -Maximum 256) })
-    Set-Content -Encoding ascii -NoNewline "$work\pg-password" $password
+    Set-Content -Encoding ascii -NoNewline -Path "$work\pg-password" -Value $password
     & "$env:PGBIN\initdb.exe" "--pgdata=$work\pg" --username=alyvix "--pwfile=$work\pg-password" --auth=scram-sha-256 --encoding=UTF8 | Out-Null
     & $Server --db-tls-init "$work\pgtls"
     # The role of Alyvix only over TLS, as the lines that --db-tls-init prints.
