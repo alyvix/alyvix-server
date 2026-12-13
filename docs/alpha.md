@@ -161,6 +161,34 @@ takes no slot.
 - **`waiting`** and **`longest_wait_seconds`**: the runs that wait for a seat or for a free slot,
   and how long the oldest of them has waited. **`in_progress`**: the runs that have a slot now.
 
+## `GET /alpha/v1/sign-in`
+
+How a client signs its user in. It is the one route of `/alpha/v1` that needs no token
+(`is_public` in `src/api/middleware.rs`): a client asks it before the user has one. It says only
+what the provider publishes anyway.
+
+```json
+{
+  "identity_provider": {
+    "issuer": "https://login.example.com/realms/alyvix",
+    "client_id": "alyvix-studio"
+  }
+}
+```
+
+- **`identity_provider`** is `null` when `alpha.identity_provider` is not in `config.json`: the
+  user then signs in with a [personal access token](#personal-access-tokens).
+- **`issuer`** is the `issuer` of [A second issuer of signed tokens](#a-second-issuer-of-signed-tokens).
+  The client reads the discovery document of the provider at
+  `<issuer>/.well-known/openid-configuration`.
+- **`client_id`** is the `audience` of that section: the client that the user signs in to at the
+  provider, and the `aud` of the ID token that the client then sends to the server.
+
+Studio signs in with the authorisation code flow and PKCE (S256), in the browser of the system,
+with the redirect to `http://127.0.0.1:<port>/callback` on a port that the system chooses. The
+client at the provider is a public client (no secret) that allows that redirect for any port, as
+RFC 8252 asks for native applications. The test over HTTP checks the answer without a token.
+
 ## Errors of `/alpha/v1`
 
 Every answer of `/alpha/v1` with a status of 400 or more has one body (`ErrorBody`,
@@ -183,7 +211,7 @@ Every answer of `/alpha/v1` with a status of 400 or more has one body (`ErrorBod
 - **`request_id`** is also in the header `x-request-id`. Support finds the log of the request with it.
 
 A route answers with an `ApiError`. Some answers are made before the route: by the
-authentication (401), by an extractor (422 for a body, a query or a path that is not valid, 413
+authentication (401; every route but `GET /alpha/v1/sign-in` needs a token), by an extractor (422 for a body, a query or a path that is not valid, 413
 for a body that is too large) or by the router (404, 405). They have the bodies of the other
 versions, so the middleware `structured_errors` gives them this body, chosen by their status. It
 runs inside the middleware of the request context, which gives every request its id, and only for

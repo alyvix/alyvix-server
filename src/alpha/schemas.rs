@@ -58,6 +58,27 @@ pub struct ServerInfo {
     pub scheduler: Status,
 }
 
+/// Answer of `GET /alpha/v1/sign-in`: how a client signs its user in. It holds nothing that is
+/// not public, so it is the one route that takes no token.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct SignIn {
+    /// The identity provider where users sign in; `null` when the server has none, so only
+    /// personal access tokens and the tokens of NetEye are taken.
+    pub identity_provider: Option<SignInProvider>,
+}
+
+/// An identity provider that speaks OpenID Connect, as a client needs it for the authorisation
+/// code flow with PKCE.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct SignInProvider {
+    /// The issuer: its discovery document is at `<issuer>/.well-known/openid-configuration`.
+    #[schema(example = "https://login.example.com/realms/alyvix")]
+    pub issuer: String,
+    /// The client of Alyvix at the provider: the `aud` that the tokens must name.
+    #[schema(example = "alyvix-studio")]
+    pub client_id: String,
+}
+
 /// The longest name or location of a runner.
 const LABEL_MAX: usize = 64;
 /// The most runs at the same time on one runner.

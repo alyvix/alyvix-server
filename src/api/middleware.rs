@@ -184,6 +184,8 @@ fn is_public(method: &Method, path: &str) -> bool {
         || path.starts_with("/v6/apidocs")
         || path.ends_with("/openapi.json")
         || path.starts_with("/static/")
+        // A client must learn how to sign in before it has a token.
+        || (method == Method::GET && path.strip_prefix(ALPHA_PREFIX) == Some("/sign-in"))
 }
 
 /// A route of the new API, with its switch on. Only these routes take a personal access token
@@ -234,7 +236,17 @@ pub async fn authenticate(State(state): State<AppState>, mut request: Request, n
 
 #[cfg(test)]
 mod tests {
-    use super::{in_new_api, is_deprecated};
+    use axum::http::Method;
+
+    use super::{in_new_api, is_deprecated, is_public};
+
+    #[test]
+    fn only_the_way_to_sign_in_of_the_new_api_takes_no_token() {
+        assert!(is_public(&Method::GET, "/alpha/v1/sign-in"));
+        for (method, path) in [(Method::POST, "/alpha/v1/sign-in"), (Method::GET, "/alpha/v1/sign-in/x"), (Method::GET, "/alpha/v1/ours/sign-in"), (Method::GET, "/v6/sign-in"), (Method::GET, "/alpha/v1/server")] {
+            assert!(!is_public(&method, path), "{method} {path}");
+        }
+    }
 
     #[test]
     fn only_the_new_api_takes_a_personal_access_token_or_a_token_of_the_second_issuer() {

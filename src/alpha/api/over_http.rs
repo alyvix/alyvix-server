@@ -205,6 +205,10 @@ async fn the_routes_answer_over_http_only_to_who_may_ask() {
     let (admin, editor, viewer) = (server.token("root", "admin", &[]), server.token("anna", "editor", &["ours"]), server.token("vera", "viewer", &["ours"]));
     let stranger = server.token("eve", "editor", &["others"]);
 
+    // How to sign in is the one thing said without a token.
+    let sign_in = answer(server.request(Method::GET, "/alpha/v1/sign-in", None)).await;
+    assert_eq!(sign_in, (StatusCode::OK, json!({"identity_provider": {"issuer": ISSUER, "client_id": AUDIENCE}})));
+
     // Before any route: no token, a token that is not one, an address and a method that are not there.
     assert_eq!(refused(answer(server.request(Method::GET, "/alpha/v1/server", None)).await), (StatusCode::UNAUTHORIZED, "unauthorized".to_owned()));
     assert_eq!(refused(server.get("/alpha/v1/server", "not-a-token").await), (StatusCode::UNAUTHORIZED, "unauthorized".to_owned()));

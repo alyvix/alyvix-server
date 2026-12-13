@@ -2,7 +2,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 //! The routes of `/alpha/v1`, mounted by the web server only when `alpha.enabled` is true. They
-//! go through the same middleware as the other versions: every request needs a valid token. Their
+//! go through the same middleware as the other versions: every request needs a valid token, except
+//! `GET /sign-in`, which says how to get one. Their
 //! errors have one body of their own, with a stable code and the request id (`error.rs`).
 
 mod error;
@@ -35,6 +36,7 @@ pub const PREFIX: &str = "/alpha/v1";
 #[derive(OpenApi)]
 #[openapi(paths(
     server::server_info,
+    server::sign_in,
     runners::list_runners,
     runners::create_runner,
     runners::update_runner,
@@ -96,6 +98,7 @@ pub fn router() -> Router<AppState> {
         PREFIX,
         Router::new()
             .route("/server", get(server::server_info))
+            .route("/sign-in", get(server::sign_in))
             .route("/super-admin/runners", get(runners::list_runners).post(runners::create_runner))
             .route("/super-admin/runners/{runner_id}", put(runners::update_runner).delete(runners::revoke_runner))
             .route("/super-admin/runners/{runner_id}/enrolment-token", post(runners::new_enrolment_token))

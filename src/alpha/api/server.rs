@@ -5,7 +5,7 @@ use axum::Json;
 use axum::extract::State;
 
 use super::error::ApiResult;
-use crate::alpha::schemas::{ErrorBody, ServerInfo};
+use crate::alpha::schemas::{ErrorBody, ServerInfo, SignIn, SignInProvider};
 use crate::api::extract::RequireAnyRole;
 use crate::state::AppState;
 use crate::version::SERVER_VERSION;
@@ -26,4 +26,19 @@ pub async fn server_info(_: RequireAnyRole, State(state): State<AppState>) -> Ap
         capacity,
         scheduler,
     }))
+}
+
+#[utoipa::path(
+    get, path = "/sign-in", tag = "server", summary = "How a client signs its user in; no token needed",
+    security(()),
+    responses((status = 200, body = SignIn))
+)]
+pub async fn sign_in(State(state): State<AppState>) -> Json<SignIn> {
+    // The audience of the provider is the client of Alyvix there, so a client asks for tokens
+    // with that id.
+    let identity_provider = state.settings.alpha.identity_provider.as_ref().map(|provider| SignInProvider {
+        issuer: provider.issuer.clone(),
+        client_id: provider.audience.clone(),
+    });
+    Json(SignIn { identity_provider })
 }
