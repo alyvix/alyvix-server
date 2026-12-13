@@ -83,7 +83,8 @@ struct Cli {
     /// With --migrate-legacy: overwrite a service database that already contains data.
     #[arg(long, requires = "migrate_legacy")]
     force: bool,
-    /// Windows: install the two services (and remove the service of the previous version).
+    /// Windows: install the two services, and remove the services of the previous versions (the
+    /// old Alyvix Service with its task alyvix_check_service included).
     #[arg(long)]
     install_service: bool,
     /// Windows: remove the two services.

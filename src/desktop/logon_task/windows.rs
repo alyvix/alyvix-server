@@ -59,13 +59,7 @@ impl Drop for ComApartment {
 pub fn sync(accounts: &[Account], launch: &ClientLaunch, update_existing: bool) -> Result<Vec<Account>> {
     let _com = ComApartment::enter()?;
     // The COM objects below are released before `_com` drops (declaration order).
-    // SAFETY: COM is initialised on this thread.
-    let service: ITaskService = unsafe { CoCreateInstance(&TaskScheduler, None, CLSCTX_INPROC_SERVER) }
-        .context("cannot create the Task Scheduler object")?;
-    let empty = VARIANT::default();
-    // SAFETY: plain COM calls on live interfaces.
-    unsafe { service.Connect(&empty, &empty, &empty, &empty) }.context("cannot connect to Task Scheduler")?;
-    let root: ITaskFolder = unsafe { service.GetFolder(&BSTR::from(r"\")) }?;
+    let (service, root) = connect()?;
 
     let wanted: HashSet<String> = accounts.iter().map(task_name).collect();
     let mut existing = HashSet::new();
@@ -112,6 +106,30 @@ pub fn sync(accounts: &[Account], launch: &ClientLaunch, update_existing: bool) 
         }
     }
     Ok(removed)
+}
+
+/// Task Scheduler and its root folder. COM must be initialised on this thread.
+fn connect() -> Result<(ITaskService, ITaskFolder)> {
+    // SAFETY: COM is initialised on this thread (see the callers).
+    let service: ITaskService = unsafe { CoCreateInstance(&TaskScheduler, None, CLSCTX_INPROC_SERVER) }
+        .context("cannot create the Task Scheduler object")?;
+    let empty = VARIANT::default();
+    // SAFETY: plain COM calls on live interfaces.
+    unsafe { service.Connect(&empty, &empty, &empty, &empty) }.context("cannot connect to Task Scheduler")?;
+    let root: ITaskFolder = unsafe { service.GetFolder(&BSTR::from(r"\")) }?;
+    Ok((service, root))
+}
+
+/// Delete the task `name` of the root folder of Task Scheduler. Returns whether it was there.
+pub fn delete_task(name: &str) -> Result<bool> {
+    let _com = ComApartment::enter()?;
+    let (_service, root) = connect()?;
+    // SAFETY: plain COM call on a live interface; the BSTR outlives the call.
+    match unsafe { root.DeleteTask(&BSTR::from(name), 0) } {
+        Ok(()) => Ok(true),
+        Err(err) if err.code() == HRESULT::from_win32(ERROR_FILE_NOT_FOUND.0) => Ok(false),
+        Err(err) => Err(err).with_context(|| format!("delete the scheduled task {name}")),
+    }
 }
 
 fn register(service: &ITaskService, root: &ITaskFolder, name: &str, account: &Account, launch: &ClientLaunch) -> Result<()> {

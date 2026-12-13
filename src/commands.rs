@@ -300,21 +300,23 @@ pub fn uninstall_runner_service() -> Result<()> {
 #[cfg(windows)]
 mod windows_services {
     use std::path::Path;
+    use std::time::{Duration, Instant};
 
     use anyhow::{Context, Result, bail};
     use windows::Win32::Foundation::{ERROR_SERVICE_DOES_NOT_EXIST, ERROR_SERVICE_EXISTS};
     use windows::Win32::System::Services::{
         ChangeServiceConfig2W, ChangeServiceConfigW, CloseServiceHandle, ControlService, CreateServiceW, DeleteService,
-        OpenSCManagerW, OpenServiceW, SC_ACTION, SC_ACTION_RESTART, SC_HANDLE, SC_MANAGER_ALL_ACCESS,
-        SERVICE_ALL_ACCESS, SERVICE_AUTO_START, SERVICE_CONFIG_DESCRIPTION, SERVICE_CONFIG_FAILURE_ACTIONS,
-        SERVICE_CONFIG_REQUIRED_PRIVILEGES_INFO, SERVICE_CONFIG_SERVICE_SID_INFO, SERVICE_CONTROL_STOP,
-        SERVICE_DESCRIPTIONW, SERVICE_ERROR_NORMAL, SERVICE_FAILURE_ACTIONSW, SERVICE_REQUIRED_PRIVILEGES_INFOW,
-        SERVICE_SID_INFO, SERVICE_STATUS, SERVICE_WIN32_OWN_PROCESS,
+        OpenSCManagerW, OpenServiceW, QueryServiceStatus, SC_ACTION, SC_ACTION_RESTART, SC_HANDLE,
+        SC_MANAGER_ALL_ACCESS, SERVICE_ALL_ACCESS, SERVICE_AUTO_START, SERVICE_CONFIG_DESCRIPTION,
+        SERVICE_CONFIG_FAILURE_ACTIONS, SERVICE_CONFIG_REQUIRED_PRIVILEGES_INFO, SERVICE_CONFIG_SERVICE_SID_INFO,
+        SERVICE_CONTROL_STOP, SERVICE_DESCRIPTIONW, SERVICE_ERROR_NORMAL, SERVICE_FAILURE_ACTIONSW,
+        SERVICE_REQUIRED_PRIVILEGES_INFOW, SERVICE_SID_INFO, SERVICE_STATUS, SERVICE_STOPPED, SERVICE_WIN32_OWN_PROCESS,
     };
     use windows::core::{HSTRING, PCWSTR, PWSTR};
 
     use super::require_admin;
     use crate::alpha::runner::RunnerSettings;
+    use crate::desktop::logon_task::delete_task;
     use crate::platform::identity::{
         self, ADMINISTRATORS_SID, ORCHESTRATOR_SERVICE_NAME, RUNNER_SERVICE_NAME, SYSTEM_SID, WEB_SERVICE_NAME,
     };
@@ -324,8 +326,13 @@ mod windows_services {
     /// `Program Files`.
     const TRUSTED_INSTALLER_SID: &str = "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464";
 
-    /// Names of the single service of the previous versions.
-    const OLD_SERVICES: [&str; 2] = ["AlyvixServer", "Alyvix Server"];
+    /// Names of the services of the previous versions: the single service of the first versions
+    /// of this server, and `Alyvix Service` of the older product.
+    const OLD_SERVICES: [&str; 3] = ["AlyvixServer", "Alyvix Server", "Alyvix Service"];
+    /// The scheduled task of the older product that starts `Alyvix Service` again every minute.
+    const OLD_CHECK_TASK: &str = "alyvix_check_service";
+    /// How long a service may take to stop before its removal fails.
+    const STOP_TIMEOUT: Duration = Duration::from_secs(30);
     const SERVICE_SID_TYPE_UNRESTRICTED: u32 = 1;
 
     struct Handle(SC_HANDLE);
@@ -348,17 +355,38 @@ mod windows_services {
         }
     }
 
+    /// Stop the service, wait until it has stopped, and delete it. Returns whether it was there.
     fn stop_and_delete(manager: &Handle, name: &str) -> Result<bool> {
         let Some(service) = open(manager, name)? else {
             return Ok(false);
         };
         let mut status = SERVICE_STATUS::default();
         // SAFETY: valid service handle; a service already stopped only returns an error.
-        unsafe {
-            let _ = ControlService(service.0, SERVICE_CONTROL_STOP, &raw mut status);
-            DeleteService(service.0).with_context(|| format!("delete the service {name}"))?;
-        }
+        let _ = unsafe { ControlService(service.0, SERVICE_CONTROL_STOP, &raw mut status) };
+        wait_until_stopped(&service, name)?;
+        // SAFETY: valid service handle.
+        unsafe { DeleteService(service.0) }.with_context(|| format!("delete the service {name}"))?;
         Ok(true)
+    }
+
+    /// Its program and its files are free only once the service has stopped.
+    fn wait_until_stopped(service: &Handle, name: &str) -> Result<()> {
+        let deadline = Instant::now() + STOP_TIMEOUT;
+        loop {
+            let mut status = SERVICE_STATUS::default();
+            // SAFETY: valid service handle; the structure lives for the call.
+            unsafe { QueryServiceStatus(service.0, &raw mut status) }.with_context(|| format!("read the state of the service {name}"))?;
+            if status.dwCurrentState == SERVICE_STOPPED {
+                return Ok(());
+            }
+            if Instant::now() >= deadline {
+                bail!(
+                    "the service {name} did not stop within {} seconds: stop it (sc.exe stop \"{name}\"), then run the command again",
+                    STOP_TIMEOUT.as_secs()
+                );
+            }
+            std::thread::sleep(Duration::from_millis(500));
+        }
     }
 
     struct Spec<'a> {
@@ -481,9 +509,13 @@ mod windows_services {
         require_admin("--install-service")?;
         let command = service_command()?;
         let manager = manager()?;
+        // First the task, or it starts the old service again.
+        if delete_task(OLD_CHECK_TASK).with_context(|| format!("remove the scheduled task {OLD_CHECK_TASK} of the old Alyvix Service"))? {
+            println!("Removed the scheduled task {OLD_CHECK_TASK}, which started the old Alyvix Service again.");
+        }
         for old in OLD_SERVICES {
-            if stop_and_delete(&manager, old)? {
-                println!("Removed the service {old} of the previous version.");
+            if stop_and_delete(&manager, old).with_context(|| format!("remove the service {old} of a previous version"))? {
+                println!("Removed the service {old} of a previous version. Its program folder is kept.");
             }
         }
         let orchestrator = create_or_update(

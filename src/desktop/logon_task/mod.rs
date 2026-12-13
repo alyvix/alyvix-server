@@ -17,7 +17,7 @@ use std::path::PathBuf;
 #[cfg(target_os = "linux")]
 pub use linux::sync;
 #[cfg(windows)]
-pub use windows::sync;
+pub use windows::{delete_task, sync};
 
 /// How the logon task starts the agent. No secret is on the command line.
 #[derive(Debug, Clone)]
