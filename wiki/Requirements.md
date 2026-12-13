@@ -15,8 +15,30 @@ There is no installer and no published container image yet. You need the executa
 repository that the install pages name (`packaging/`, `alyvix_client/`). How to build it is in
 the section "Building" of the [README of the repository](https://github.com/alyvix/alyvix-server#building).
 
-> **Today a build needs two other repositories:** the `timeperiod` crate and the Alyvix runtime
-> (for its report crates). Ask the maintainers of Alyvix for a build if you cannot get them.
+A build needs, next to the folder of this repository:
+
+| Folder | What it is | Where it comes from |
+| --- | --- | --- |
+| `alyvix-alpha` | The Alyvix runtime; the server uses its report crates | Branch `alpha` of the public repository [alyvix/alyvix](https://github.com/alyvix/alyvix) |
+| `siwuerthphoenix-timeperiod` | The `timeperiod` crate | A private repository: ask the maintainers of Alyvix for access, or for a build |
+
+It also needs Rust (the stable version), a C compiler and, on Linux, these libraries (names of
+Debian and Ubuntu):
+
+```bash
+sudo apt-get install --yes --no-install-recommends \
+  pkg-config libasound2-dev libopus-dev libwayland-dev libxkbcommon-dev libsqlite3-dev libacl1-dev
+```
+
+Shape 3 also needs the runtime itself on each runner, as a wheel built from the same folder:
+
+```bash
+python -m pip wheel ./alyvix-alpha --no-deps --wheel-dir wheels
+```
+
+That build compiles its own native libraries, which takes a long time the first time. Build the
+wheel on the same kind of system as the runner (Windows or Linux). How to install it is in
+[Add a runner](Add-a-runner#step-3-install-the-runtime).
 
 ## Systems
 

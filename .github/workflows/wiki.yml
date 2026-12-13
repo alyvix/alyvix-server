@@ -1,0 +1,107 @@
+# SPDX-FileCopyrightText: 2026 Alan Pipitone
+# SPDX-License-Identifier: AGPL-3.0-or-later
+
+# The wiki of this repository: its pages are kept in `wiki/`, checked here and then copied to the
+# wiki repository of GitHub, which they replace. Change the pages in `wiki/`, never in the browser:
+# a change made in the browser is lost at the next publication.
+#
+# The check: tools/check_wiki.py (links between pages, anchors, forbidden words, SPDX lines), then
+# every mermaid block is drawn by the official mermaid command line, so a diagram that does not
+# parse stops the publication.
+#
+# Before the first publication, the wiki must exist: open the tab "Wiki" of the repository and save
+# its first page once, by hand. GitHub creates the wiki repository only then.
+
+name: Wiki
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "wiki/**"
+      - "tools/check_wiki.py"
+      - ".github/workflows/wiki.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: wiki-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  check:
+    name: Check the pages
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Check the checker
+        run: python3 tools/check_wiki.py --self-test
+      - name: Check links, anchors and words
+        run: python3 tools/check_wiki.py --mermaid-out "$RUNNER_TEMP/mermaid"
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24"
+      - name: Install the mermaid command line
+        # It installs a headless Chrome for its own use.
+        run: npm install --prefix "$RUNNER_TEMP/mmdc" --no-fund --no-audit @mermaid-js/mermaid-cli@12.2.0
+      - name: Draw every mermaid block
+        run: |
+          # The sandbox of Chrome needs user namespaces, which Ubuntu 24.04 does not give to it.
+          echo '{"args": ["--no-sandbox"]}' > "$RUNNER_TEMP/puppeteer.json"
+          mkdir -p "$RUNNER_TEMP/drawn"
+          shopt -s nullglob
+          failed=0
+          for block in "$RUNNER_TEMP"/mermaid/*.mmd; do
+            name="$(basename "$block" .mmd)"
+            if ! "$RUNNER_TEMP/mmdc/node_modules/.bin/mmdc" --quiet \
+                --puppeteerConfigFile "$RUNNER_TEMP/puppeteer.json" \
+                --input "$block" --output "$RUNNER_TEMP/drawn/$name.svg"; then
+              echo "::error file=wiki/${name%-*}.md::Mermaid block ${name##*-} of this page does not parse."
+              failed=1
+            fi
+          done
+          exit "$failed"
+
+  publish:
+    name: Publish the pages
+    needs: check
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    env:
+      GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: source
+          persist-credentials: false
+      - name: Copy the pages to the wiki repository
+        run: |
+          # The token goes through a helper that reads the environment, so it is never part of a
+          # command line or of the saved configuration of the clone.
+          auth=(-c credential.helper= -c credential.helper='!f() { echo "username=x-access-token"; echo "password=${GITHUB_TOKEN}"; }; f')
+          if ! git "${auth[@]}" clone --quiet --depth 1 "https://github.com/${{ github.repository }}.wiki.git" wiki; then
+            echo "::error::The wiki repository does not exist yet. Open the tab \"Wiki\" of the repository, save its first page once in the browser, then run this workflow again."
+            exit 1
+          fi
+          find wiki -mindepth 1 -maxdepth 1 ! -name .git -exec rm -rf {} +
+          cp -R source/wiki/. wiki/
+          cd wiki
+          git add --all
+          if git diff --cached --quiet; then
+            echo "The wiki is already up to date."
+            exit 0
+          fi
+          git -c user.name="github-actions[bot]" \
+            -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
+            commit --quiet --message "Update the wiki from ${GITHUB_SHA::12}"
+          git "${auth[@]}" push --quiet origin HEAD

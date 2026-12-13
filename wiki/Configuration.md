@@ -40,7 +40,7 @@ variables of the machine.
 | `alpha/spool/` | State | The orchestrator | Reports of runs that are waiting to be stored |
 | `orchestrator/`, `webserver/`, `runner/` (Windows) | Logs | Each service | `YYYYMMDD_AlyvixService.log` |
 
-The orchestrator sets the owner and permissions of these files at every start (see
+The orchestrator sets the owning account and the permissions of these files at every start (see
 [Security](Security#files-and-permissions)).
 
 ## config.json

@@ -235,8 +235,8 @@ systemctl status alyvix-orchestrator alyvix-web-server
 At its first start the orchestrator creates the master key, the secrets store, the internal
 certificate authority and `/etc/alyvix/server_id`, moves the database password into the secrets
 store, creates the database and a self-signed HTTPS certificate (unless you put your own in
-`/etc/alyvix/certs/webserver/from_ca/cert.crt` and `cert.key`), and sets the owner and mode of
-its files. Its messages are in `journalctl -u alyvix-orchestrator`.
+`/etc/alyvix/certs/webserver/from_ca/cert.crt` and `cert.key`), and sets the owning account and
+the mode of its files. Its messages are in `journalctl -u alyvix-orchestrator`.
 
 ## 8. License
 
