@@ -19,7 +19,8 @@ Two ways to start them:
 
 - **Compose**: [packaging/container/compose.yaml](../packaging/container/compose.yaml), with
   PostgreSQL 18 with TLS, the server and one runner. This is the deployment that the workflow
-  `containers.yml` starts and checks end to end.
+  `containers.yml` starts and checks end to end. The short way is
+  [one file and two commands](#one-file-and-two-commands).
 - **Kubernetes**: the Helm chart [packaging/helm/alyvix](../packaging/helm/alyvix/README.md). It is
   linted and rendered by the workflow, but it has not been installed in a cluster yet.
 
@@ -33,6 +34,105 @@ The rules that stay the same everywhere:
 - A runner serves one tenant. Each runner is one row of the runner registry, with its own one-time
   token and its own volume.
 - The orchestrator never starts a program from a path that a configuration value chooses.
+
+## One file and two commands
+
+An administrator needs no compiler and no source code: the server comes out of its `.deb`
+package, and the runtime is a wheel. Everything to choose is in one file,
+[packaging/container/images.env](../packaging/container/images.env), with a comment on each
+value:
+
+| Value | What it chooses | Used by |
+| --- | --- | --- |
+| `SERVER_PACKAGE` | The `.deb` of the server: a file (`*` matches any text, so the default takes the one `.deb` next to `images.env`) or an `https://` address | build |
+| `RUNTIME_WHEEL` | The wheel of the runtime for Linux x86-64 (`alyvix_alpha-*.whl`) | build |
+| `SERVER_IMAGE`, `RUNNER_IMAGE` | The names and tags of the two images | build, start |
+| `BROWSERS` | The browsers of the runner image: `chromium` (needed), `firefox`, `webkit` | build |
+| `EXTRA_PYTHON_PACKAGES` | More Python packages in the runtime of the runner image, as pip writes them | build |
+| `HOST_FILES_DIR` | The folder of the host for the database password, the authority certificate and the token of the runner (default `/srv/alyvix`) | start |
+| `MAPPING_FILE`, `JWT_PUBLIC_KEY_FILE` | The role mapping and the public key of the signed tokens | start |
+
+Until a release is published, the `.deb` is the artifact `alyvix-server-linux-packages` of the
+workflow **Linux packages** of this repository, and the wheel is the artifact `wheel-linux-x64` of
+the workflow **Wheels** of `alyvix/alyvix` (or `python3 -m pip wheel . --no-deps` in a checkout of
+its branch `alpha`). Put both next to `images.env`, then:
+
+```bash
+cd packaging/container
+./build-images.sh       # on Windows with Docker Desktop: .\build-images.ps1
+sudo ./start.sh         # Linux only
+```
+
+```mermaid
+flowchart LR
+    subgraph admin["Administrator"]
+        env["images.env"]
+        deb["alyvix-server_*.deb"]
+        whl["alyvix_alpha-*.whl"]
+        keys["mapping.json<br/>jwt-public.pem"]
+    end
+    subgraph build["build-images.sh / build-images.ps1"]
+        open["ubuntu:24.04 container:<br/>dpkg-deb opens the package"]
+        context["build context:<br/>executable, license keys,<br/>entrypoint.sh, runner.json, wheel"]
+        images["docker build twice:<br/>SERVER_IMAGE, RUNNER_IMAGE"]
+    end
+    subgraph start["start.sh (root)"]
+        files["HOST_FILES_DIR:<br/>db-password (made, root 0600),<br/>authority.crt, runner-token (10001 0400)"]
+        dotenv[".env next to compose.yaml"]
+        compose["docker compose:<br/>postgres, server, then runner"]
+    end
+    env -->|"package, wheel, names, browsers"| build
+    deb -->|"read"| open
+    open -->|"/usr/lib/alyvix/server/alyvix-server,<br/>/etc/alyvix/certs/alyvix"| context
+    whl -->|"copied"| context
+    context -->|"build context"| images
+    env -->|"folder, files, image names"| start
+    keys -->|"tar into the volume alyvix-config"| compose
+    files -->|"file paths"| dotenv
+    dotenv -->|"read by every docker compose command"| compose
+    images -->|"image names"| compose
+```
+
+_What the two commands do with `images.env`. Nothing in `images.env` is run as a command: both
+scripts read it as `KEY=VALUE` lines and check every value before they use it._
+
+**build-images.sh** (and **build-images.ps1**, the same for Windows):
+
+- Looks for the wheel first, so nothing is built when it is missing, then takes the package (or
+  downloads it with `curl`, `https` only).
+- Opens the package with `dpkg-deb` in a container of `ubuntu:24.04`, the base of both images:
+  the host needs only Docker, no `dpkg` and no `ar`.
+- Builds the two targets with two plain `docker build` commands rather than `docker buildx bake`:
+  a bake file would be one more file to keep in step with `images.env`, and the second build takes
+  the shared first stage from the cache of the first one. BuildKit is needed (the default builder
+  since Docker 23).
+- `BROWSERS` and `EXTRA_PYTHON_PACKAGES` become the build arguments of the same names of the runner
+  target.
+
+**start.sh** runs as root, on Linux only: the Compose deployment needs the owners and the modes of
+Linux files (a password file of root with mode `0600`, a token file of user 10001), which a
+Windows folder shared with Docker Desktop does not keep. That is why there is no `start.ps1`.
+
+1. It checks the images, `mapping.json` and the key, before it changes anything.
+2. In `HOST_FILES_DIR` it makes the database password when the file is missing or empty (24
+   random bytes as hex; it is never printed), owner root, mode `0600`. It refuses to make a new
+   one when the database volume already exists, because the old database would not open with it.
+   It creates `authority.crt` and `runner-token` empty, and gives the token file to user 10001
+   with mode `0400`.
+3. It writes `.env` next to `compose.yaml`, so every `docker compose` command run in that folder
+   finds the same files and images.
+4. It starts PostgreSQL, puts `mapping.json` and the key into the configuration volume with a
+   one-time container, starts (or replaces) the server container and waits for HTTPS on
+   `127.0.0.1:8443`. A replaced container keeps its license: the host name and the volumes stay.
+5. It copies the certificate of the internal authority into `authority.crt`.
+6. When `runner-token` holds a token, it starts the runner too. Otherwise it prints the next
+   steps: the license, the tenant and the runner in the API, and the token in its file. Then run
+   `sudo ./start.sh` again.
+
+Running it again is safe: it keeps the password and the volumes, and it puts `mapping.json` and
+the key in again, so a changed mapping is read by the new server container.
+
+The steps by hand, below, stay valid and show what the scripts do.
 
 ## The Compose deployment
 
@@ -82,8 +182,11 @@ TLS connections only (`hostssl ... scram-sha-256`, `hostnossl ... reject`).
 
 ## Building the images
 
-Nothing is compiled inside an image. The executable and the wheel of the runtime are built on
-Ubuntu 24.04, the base of both images, so that the C and C++ libraries they need are the same.
+Nothing is compiled inside an image. `build-images.sh` takes the executable out of the `.deb`
+(built on Enterprise Linux 9, whose C library is older than the one of Ubuntu 24.04, the base of
+both images). To build from the sources instead, build the executable and the wheel on Ubuntu
+24.04, so that the C and C++ libraries they need are the same, and prepare the build context by
+hand:
 
 ```bash
 # Next to this repository: alyvix-alpha (the runtime) and siwuerthphoenix-timeperiod (see the
@@ -94,10 +197,14 @@ python3 -m pip wheel ./alyvix-alpha --no-deps --wheel-dir context/wheels
 # The build context holds only the files the Dockerfile copies.
 install --mode 0755 alyvix-server/target/release/alyvix-server context/alyvix-server
 cp alyvix-server/packaging/container/entrypoint.sh alyvix-server/packaging/container/runner.json context/
+cp --recursive alyvix-server/packaging/certs context/certs
 
 docker build --file alyvix-server/packaging/container/Dockerfile --target server --tag alyvix-server:latest context
 docker build --file alyvix-server/packaging/container/Dockerfile --target runner --tag alyvix-runner:latest context
 ```
+
+The runner target takes two build arguments: `BROWSERS` (default `chromium`) and
+`EXTRA_PYTHON_PACKAGES` (default none), as in `images.env`.
 
 - **The private crate `timeperiod` is compiled into the executable on the build machine.** Its
   sources are never part of a build context, of an image layer or of any file of the images.
@@ -353,21 +460,37 @@ The chart [packaging/helm/alyvix](../packaging/helm/alyvix/README.md) applies th
 takes a list of runners and makes one workload with one replica and one volume for each, because
 each runner has its own token and its own key. The password Secret is mounted with
 `defaultMode: 0400` and the server pod has no `fsGroup`, so the file belongs to root as the
-orchestrator asks. No value of the chart holds a secret, only names of existing Secrets. The
-filter of the runners must be copied to the nodes.
+orchestrator asks. No value of the chart holds a secret, only names of existing Secrets and
+ConfigMaps. `mapping.json` and the key of the signed tokens come from the ConfigMap of
+`server.jwtConfigMap`; an init container copies them into the configuration volume at every start
+of the server pod, because the orchestrator sets the owner and the mode of both files and a mounted
+ConfigMap is read-only. The filter of the runners must be copied to the nodes.
 
 ## What the workflow checks
 
 The workflow [containers.yml](../.github/workflows/containers.yml) builds the executable and the
-wheel on Ubuntu 24.04, builds both images, and runs
+wheel on Ubuntu 24.04, packs the executable into its `.deb` with `nfpm`, puts the `.deb` and the
+wheel next to `images.env`, and builds both images with `build-images.sh` from `images.env` as it
+is in the repository. Then it runs
 [packaging/container/check/check.sh](../packaging/container/check/check.sh) against
 `compose.yaml` plus [check/compose.check.yaml](../packaging/container/check/compose.check.yaml),
-which adds a static page and an OpenTelemetry collector that writes what it receives to a file.
-Every password, key and token of the check is made at run time. It also runs `helm lint` and
-`helm template` on the chart.
+which adds a static page and an OpenTelemetry collector that writes what it receives to a file,
+and then [check/first-start.sh](../packaging/container/check/first-start.sh), which starts the
+deployment again from nothing with `start.sh`, as an administrator does. Every password, key and
+token of the checks is made at run time. It also runs `helm lint` and `helm template` on the
+chart.
 
 | Point | State |
 | --- | --- |
+| The images built by `build-images.sh` from `images.env` as it is in the repository, with the server taken out of a `.deb` | Tried |
+| `start.sh` from `images.env`: PostgreSQL and the server start; the database password is made, root `0600`, and is not in the output; the token file is user 10001, `0400`; the next steps are printed | Tried |
+| `start.sh` puts `mapping.json` and the key into the configuration volume: a token signed with that key is accepted | Tried |
+| `start.sh` run again with the token in its file starts the runner, which enrols and connects | Tried |
+| `build-images.ps1` on Windows with Docker Desktop | **Not tried** |
+| `SERVER_PACKAGE` as an `https://` address | **Not tried**: no release is published yet |
+| The `.deb` of the workflow "Linux packages" (built on Enterprise Linux 9) in the images | **Not tried**: the workflow packs the executable it built on Ubuntu 24.04 |
+| The wheel of the workflow "Wheels" of `alyvix/alyvix` (manylinux) in the runner image | **Not tried**: the workflow builds the wheel on Ubuntu 24.04 |
+| `BROWSERS` other than `chromium`, and `EXTRA_PYTHON_PACKAGES` | **Not tried** |
 | PostgreSQL 18 with TLS only; the server connects to it with `password_file` | Tried |
 | The orchestrator runs as root, the web server as `alyvix-web` with no capability | Tried |
 | The server container: every capability dropped but six, `no-new-privileges`, its own process namespace | Tried |
@@ -389,6 +512,6 @@ Every password, key and token of the check is made at run time. It also runs `he
 | `--migrate-legacy` with `password_file` | **Not tried** |
 | A read-only mount of `config.json` | **Not tried**, avoided by design: the entry point writes the file into the configuration volume |
 | Docker secrets other than a file of the host (Swarm, external secrets) | **Not tried** |
-| The Helm chart in a cluster (password Secret `0400` with no `fsGroup`, runners with the filter on the nodes) | **Not tried**: only `helm lint` and `helm template` |
+| The Helm chart in a cluster (password Secret `0400` with no `fsGroup`, the init container that copies `mapping.json` and the key, runners with the filter on the nodes) | **Not tried**: only `helm lint` and `helm template` |
 | The orchestrator as a Windows service with `password_file` | **Not tried** here (not a container topic) |
 | Publishing the images to a registry | Not done: the workflow publishes nothing |

@@ -1,10 +1,12 @@
 # SPDX-FileCopyrightText: 2026 Alan Pipitone
 # SPDX-License-Identifier: AGPL-3.0-or-later
 
-# The container deployment: the Helm chart is linted and rendered, the two images are built, and
-# the Compose deployment is started and checked end to end by packaging/container/check/check.sh
-# (enrolment of a runner, a scheduled run on it, its measures in an OpenTelemetry collector).
-# Nothing is published.
+# The container deployment: the Helm chart is linted and rendered; the executable is packed into
+# its .deb and the two images are built from it by packaging/container/build-images.sh, with
+# images.env as it is in the repository; the Compose deployment is started and checked end to end
+# by packaging/container/check/check.sh (enrolment of a runner, a scheduled run on it, its
+# measures in an OpenTelemetry collector); then check/first-start.sh starts it again from nothing
+# with packaging/container/start.sh, as an administrator does. Nothing is published.
 #
 # The build needs two things next to the folder of this repository:
 #   alyvix-alpha                 the runtime, from the branch `alpha` of the public repository
@@ -40,6 +42,12 @@ concurrency:
 defaults:
   run:
     shell: bash
+
+env:
+  # The same nfpm as the workflow "Linux packages" (packages.yml): change both together.
+  NFPM_VERSION: 2.49.2
+  # sha256 of nfpm_<version>_Linux_x86_64.tar.gz, from checksums.txt of the release.
+  NFPM_SHA256: 494554fc9105c0bcea5c5e8e6cb9b4ac155ff5b22f27501c9e9e8d8803ca1c15
 
 jobs:
   chart:
@@ -110,23 +118,29 @@ jobs:
           path: ~/.conan2/p
           key: conan-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('alyvix-alpha/native/conan/**', 'alyvix-alpha/native/crates/alyvix-vision-sys/build.rs') }}
       - name: Build the wheel of the runtime
-        # The build of the package installs Conan by itself.
-        run: python -m pip wheel ./alyvix-alpha --no-deps --wheel-dir "$RUNNER_TEMP/context/wheels"
+        # The build of the package installs Conan by itself. The wheel goes where images.env
+        # looks for it.
+        run: python -m pip wheel ./alyvix-alpha --no-deps --wheel-dir alyvix-server/packaging/container
 
-      - name: Prepare the build context of the images
-        # Only the files the Dockerfile copies: no source code, no private crate.
+      - name: Install nfpm
         run: |
-          context="$RUNNER_TEMP/context"
-          install --mode 0755 alyvix-server/target/release/alyvix-server "$context/alyvix-server"
-          cp alyvix-server/packaging/container/entrypoint.sh alyvix-server/packaging/container/runner.json "$context/"
-          cp --recursive alyvix-server/packaging/certs "$context/certs"
-          find "$context" -type f -printf '%M %s %P\n'
-      - name: Build the images
+          archive="nfpm_${NFPM_VERSION}_Linux_x86_64.tar.gz"
+          curl --fail --silent --show-error --location --output "$RUNNER_TEMP/$archive" \
+            "https://github.com/goreleaser/nfpm/releases/download/v${NFPM_VERSION}/$archive"
+          echo "$NFPM_SHA256  $RUNNER_TEMP/$archive" | sha256sum --check
+          mkdir "$RUNNER_TEMP/nfpm"
+          tar --extract --gzip --file "$RUNNER_TEMP/$archive" --directory "$RUNNER_TEMP/nfpm" nfpm
+      - name: Make the .deb package, where images.env looks for it
+        # The same package as the workflow "Linux packages", with the executable built above.
+        working-directory: alyvix-server
         run: |
-          for target in server runner; do
-            docker build --file alyvix-server/packaging/container/Dockerfile --target "$target" \
-              --tag "alyvix-$target:latest" "$RUNNER_TEMP/context"
-          done
+          version=$(awk -F '"' '/^\[/ { section = $0 } section == "[package]" && /^version *=/ { print $2; exit }' Cargo.toml)
+          ALYVIX_VERSION="$version" ALYVIX_RELEASE=1 "$RUNNER_TEMP/nfpm/nfpm" package --config packaging/linux/nfpm.yaml \
+            --packager deb --target packaging/container/
+          ls -l packaging/container/*.deb packaging/container/*.whl
+      - name: Build the images with build-images.sh, from images.env as it is in the repository
+        run: |
+          bash alyvix-server/packaging/container/build-images.sh
           docker image ls 'alyvix-*'
 
       - name: Get the license of the check
@@ -142,3 +156,6 @@ jobs:
       - name: Start the Compose deployment and check it end to end
         working-directory: alyvix-server
         run: bash packaging/container/check/check.sh
+      - name: First start with start.sh, from images.env as it is in the repository
+        working-directory: alyvix-server
+        run: bash packaging/container/check/first-start.sh

@@ -22,6 +22,11 @@ server:
   hostname: alyvix-server
   # error, debug or off (server.log_level).
   logLevel: error
+  # An existing ConfigMap with the role mapping under the key `mapping.json` and the public key
+  # that checks the signed tokens under the key `jwt-public.pem` (neither is a secret). They are
+  # copied into the configuration volume at every start of the server pod: change the ConfigMap,
+  # then restart the pod. Without them every request gets 401.
+  jwtConfigMap: ""
   database:
     # PostgreSQL with TLS; the certificate must name this host.
     host: ""

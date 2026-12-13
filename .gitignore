@@ -13,6 +13,10 @@ config.json
 *.p12
 # The public keys of the license service are part of the product.
 !/packaging/certs/**/public.pem
+# What an administrator puts next to packaging/container/images.env.
+/packaging/container/*.deb
+/packaging/container/*.whl
+/packaging/container/mapping.json
 
 # Editors and IDEs
 .vscode/

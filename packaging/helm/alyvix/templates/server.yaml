@@ -78,6 +78,32 @@ spec:
       securityContext:
         seccompProfile:
           type: RuntimeDefault
+      # mapping.json and the key of the signed tokens are copied, not mounted: the orchestrator
+      # sets the owner and the mode of both files at its start, which a mounted ConfigMap refuses.
+      initContainers:
+        - name: sign-in-files
+          image: "{{ .Values.image.server.repository }}:{{ .Values.image.server.tag }}"
+          imagePullPolicy: {{ .Values.image.server.pullPolicy }}
+          command:
+            - sh
+            - -c
+            - >-
+              mkdir -p /etc/alyvix/certs/jwt
+              && cp /sign-in/mapping.json /etc/alyvix/mapping.json
+              && cp /sign-in/jwt-public.pem /etc/alyvix/certs/jwt/public.pem
+          # Root writes into the volume of root; no capability is needed for that.
+          securityContext:
+            runAsUser: 0
+            runAsGroup: 0
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: [ALL]
+          volumeMounts:
+            - name: config
+              mountPath: /etc/alyvix
+            - name: sign-in
+              mountPath: /sign-in
+              readOnly: true
       containers:
         - name: server
           image: "{{ .Values.image.server.repository }}:{{ .Values.image.server.tag }}"
@@ -143,6 +169,14 @@ spec:
         - name: state
           persistentVolumeClaim:
             claimName: {{ $fullname }}-state
+        - name: sign-in
+          configMap:
+            name: {{ required "server.jwtConfigMap is required" .Values.server.jwtConfigMap }}
+            items:
+              - key: mapping.json
+                path: mapping.json
+              - key: jwt-public.pem
+                path: jwt-public.pem
         # The orchestrator refuses a password file that is not root's with mode 0400 or 0600.
         - name: db-password
           secret:

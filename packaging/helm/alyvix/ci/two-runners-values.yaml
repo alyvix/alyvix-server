@@ -4,6 +4,7 @@
 # Values for `helm lint` and `helm template` in the workflow. Only names of Secrets and
 # ConfigMaps: none of them exists.
 server:
+  jwtConfigMap: alyvix-sign-in
   database:
     host: postgres.example.internal
     passwordSecret: alyvix-db-password

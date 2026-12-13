@@ -47,12 +47,17 @@ create before the installation.
 | --- | --- | --- | --- |
 | `server.database.passwordSecret` | Secret | `password` | the password of the database user |
 | `server.database.rootCertSecret` | Secret | `root.crt` | the CA certificate of PostgreSQL |
+| `server.jwtConfigMap` | ConfigMap | `mapping.json`, `jwt-public.pem` | the role mapping and the public key that checks the signed tokens (not secrets) |
 | `runners[].tokenSecret` | Secret | `token` | the one-time enrolment token of that runner |
 | `runner.authorityConfigMap` | ConfigMap | `ca.crt` | `/var/lib/alyvix/certs/internal/ca.crt` of the server |
 
 The authority certificate exists only after the first start of the server, so the order is:
 
-1. Create the two database Secrets and install the chart with `runners: []`.
+1. Create the two database Secrets and the ConfigMap of `server.jwtConfigMap`, and install the
+   chart with `runners: []`. An init container copies `mapping.json` and the key into the
+   configuration volume at every start of the server pod (the orchestrator sets the owner and
+   the mode of both files, which a mounted ConfigMap does not allow): after a change of the
+   ConfigMap, restart the pod.
 2. Copy the authority certificate out of the server pod into the ConfigMap.
 3. Register each runner in the API, store its token in its Secret, add it to `runners`, and
    upgrade the release.

@@ -6,14 +6,18 @@
 #   --target server   the orchestrator and the web server, no Python and no browser
 #   --target runner   the role `runner`, with the runtime, its browser and a fixed font set
 #
-# Nothing is compiled here. The build context is a folder prepared beforehand (see
-# docs/containers.md) that holds only:
-#   alyvix-server                  the executable, built on Ubuntu 24.04
+# Nothing is compiled here. The build context is a folder prepared beforehand, by
+# build-images.sh from images.env or by hand (see docs/containers.md), that holds only:
+#   alyvix-server                  the executable: from the .deb package, or built on Ubuntu 24.04
 #   entrypoint.sh, runner.json     from this folder
 #   certs/                         packaging/certs: the public keys of the license service
-#   wheels/alyvix_alpha-*.whl      the runtime, built on Ubuntu 24.04 (runner only)
-# The base image is the system the executable and the runtime were built on, so the C and C++
-# libraries are the same.
+#   wheels/alyvix_alpha-*.whl      the runtime for Linux x86-64 (runner only)
+# The base image has the C library of Ubuntu 24.04, which is as new as or newer than the one of
+# every build of the executable and of the runtime.
+#
+# Build arguments of the runner (images.env sets them):
+#   BROWSERS                 the browsers to install, separated by spaces (default: chromium)
+#   EXTRA_PYTHON_PACKAGES    more Python packages for the runtime, as pip writes them
 
 FROM ubuntu:24.04 AS base
 # The certificate authorities of outgoing TLS connections, and the libraries the executable is
@@ -52,8 +56,16 @@ RUN apt-get update \
 RUN --mount=type=bind,source=wheels,target=/wheels \
     python3 -m venv /opt/alyvix/runtime \
     && /opt/alyvix/runtime/bin/python -m pip install --no-cache-dir /wheels/alyvix_alpha-*.whl
-# The browser and the system packages it needs. Every user may read it; only root may change it.
-RUN /opt/alyvix/runtime/bin/alyvix browsers install --with-deps \
+# Packages that every test case of this image may import. The list is split into words, never
+# matched against file names (set -f).
+ARG EXTRA_PYTHON_PACKAGES=""
+RUN set -f; if [ -n "$EXTRA_PYTHON_PACKAGES" ]; then \
+        /opt/alyvix/runtime/bin/python -m pip install --no-cache-dir $EXTRA_PYTHON_PACKAGES; \
+    fi
+# The browsers and the system packages they need. Every user may read them; only root may change
+# them.
+ARG BROWSERS="chromium"
+RUN /opt/alyvix/runtime/bin/alyvix browsers install $BROWSERS --with-deps \
     && rm -rf /var/lib/apt/lists/* \
     && chmod -R a+rX,go-w /opt/alyvix
 # The account of the runner, and its state folder: key, certificate and Python packages.

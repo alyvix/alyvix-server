@@ -35,6 +35,7 @@ defaults:
     shell: bash
 
 env:
+  # containers.yml uses the same nfpm: change both together.
   NFPM_VERSION: 2.49.2
   # sha256 of nfpm_<version>_Linux_x86_64.tar.gz, from checksums.txt of the release.
   NFPM_SHA256: 494554fc9105c0bcea5c5e8e6cb9b4ac155ff5b22f27501c9e9e8d8803ca1c15
