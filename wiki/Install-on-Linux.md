@@ -43,10 +43,27 @@ flowchart TD
 
 _The order of the steps. Each step needs the one before it._
 
-## With the installer
+## With the package
 
-> There are no Linux packages yet. When they exist, they will replace step 5. Until then, follow
-> every step below by hand.
+The package `alyvix-server_<version>-1_amd64.deb` (Ubuntu 22.04 and 24.04, Debian 12 and 13) or
+`alyvix-server-<version>-1.x86_64.rpm` (Enterprise Linux 9) does step 5 for you: it installs the
+executable, the agent, the units, the users, the folders and the public keys of the license. It
+enables no service. You still do steps 1 to 4 before it and steps 6 to 11 after it.
+
+Until a release is published, the packages are an artifact of the workflow **Linux packages** of
+the repository (Actions > Linux packages > the last run > Artifacts).
+
+```bash
+sudo apt-get install ./alyvix-server_<version>-1_amd64.deb     # Ubuntu, Debian
+sudo dnf install ./alyvix-server-<version>-1.x86_64.rpm        # Enterprise Linux
+```
+
+The package manager brings the libraries that the executable needs. At the end the package prints
+the next step, `alyvix-server --setup` ([step 6](#6-configjson)); then
+`systemctl enable --now alyvix-orchestrator alyvix-web-server` ([step 7](#7-first-start)).
+
+A new version of the package restarts the services that were running. A removal stops and
+disables them and keeps `/etc/alyvix` and `/var/lib/alyvix`; only `apt-get purge` deletes those.
 
 ## 1. Packages of the distribution
 
