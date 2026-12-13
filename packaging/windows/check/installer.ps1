@@ -181,10 +181,10 @@ try {
     $after = $services | ForEach-Object { Get-ServiceProcess $_ }
     if ($before[0] -eq $after[0] -or $before[1] -eq $after[1]) { throw 'the upgrade did not start the services again' }
     Ok 'the upgrade started the services again'
-    $server = (Read-Config).server
-    if ($server.port -ne 9443) { throw "server.port is $($server.port) after the upgrade" }
-    if ($server.log_level -ne 'debug') { throw "the upgrade put server.log_level back to $($server.log_level)" }
-    if (-not $server.database.encrypted_password) { throw 'the upgrade lost the password' }
+    $written = (Read-Config).server
+    if ($written.port -ne 9443) { throw "server.port is $($written.port) after the upgrade" }
+    if ($written.log_level -ne 'debug') { throw "the upgrade put server.log_level back to $($written.log_level)" }
+    if (-not $written.database.encrypted_password) { throw 'the upgrade lost the password' }
     Ok 'the upgrade wrote the new port and kept the value changed by hand and the password'
 
     # --- 4. A change of the installed version -------------------------------------------------
