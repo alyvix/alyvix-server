@@ -16,6 +16,8 @@
 #  4. The installed version run again with two answers changes those values only; one of them
 #     turns the new test cases on, and their API answers.
 #  5. The removal takes away the services and the files and keeps the configuration and the data.
+#  6. An installation for a runner only puts the program there and registers no service of the
+#     server; its removal takes the program away.
 #
 # Runs as an administrator. PostgreSQL is a new cluster made with the programs of the machine
 # (the folder in PGBIN) and with the certificates of `alyvix-server --db-tls-init`.
@@ -222,6 +224,23 @@ try {
     if (Test-Path 'HKLM:\SOFTWARE\Alyvix\Server\Installer') { throw 'the removal left HKLM\SOFTWARE\Alyvix\Server\Installer' }
     if ((Get-Proposed 'SERVER_PORT') -ne '9443') { throw 'the removal took away the values that the installer proposes' }
     Ok 'the registry keeps the values that a later installation proposes, and nothing else'
+
+    # --- 6. Only a runner ---------------------------------------------------------------------
+
+    Log 'the files for a runner only'
+    $code = Invoke-Installer 'runner' @('/i', "`"$Upgrade`"", 'INSTALL_ROLE=runner')
+    if ($code -ne 0) { throw "the installation for a runner ended with $code" }
+    if (-not (Test-Path $installed)) { throw "$installed is not installed" }
+    foreach ($service in $services) {
+        if (Get-Service $service -ErrorAction SilentlyContinue) { throw "the installation for a runner registered the service $service" }
+    }
+    $role = (Get-ItemProperty 'HKLM:\SOFTWARE\Alyvix\Server\Installer').Role
+    if ($role -ne 'runner') { throw "the registry says that this machine is '$role', not a runner" }
+    Ok 'the program is installed, the services of the server are not, and the registry says runner'
+    $code = Invoke-Installer 'runner-remove' @('/x', "`"$Upgrade`"")
+    if ($code -ne 0) { throw "the removal of the files of a runner ended with $code" }
+    if (Test-Path $installed) { throw "$installed is still there" }
+    Ok 'the removal took the program away'
 
     Log 'all checks passed'
 }

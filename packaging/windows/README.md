@@ -14,7 +14,7 @@ it.
 | [Package.wxs](Package.wxs) | The files, the answers (properties) and the order of the steps |
 | [Pages.wxs](Pages.wxs) | The pages that ask the answers, and the way from one to the next |
 | [actions/](actions) | A small library (`alyvix_setup_actions.dll`) with the steps that Windows Installer cannot do with its own tables |
-| [check/installer.ps1](check/installer.ps1) | The check of the package on a real machine: install, upgrade, change, remove |
+| [check/installer.ps1](check/installer.ps1) | The check of the package on a real machine: install, upgrade, change, remove, and the files for a runner only |
 | [../../.github/workflows/installer.yml](../../.github/workflows/installer.yml) | Builds the package and runs the check at every push |
 
 ## The rule: one writer
