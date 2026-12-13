@@ -1,0 +1,177 @@
+<!--
+SPDX-FileCopyrightText: 2026 Alan Pipitone
+SPDX-License-Identifier: AGPL-3.0-or-later
+-->
+
+# Configuration
+
+This page lists every file of the server, every key of `config.json` and `runner.json`, and the
+environment variables. It also says which program writes each file.
+
+## Folders
+
+| Folder | Windows | Linux | Variable that moves it |
+| --- | --- | --- | --- |
+| Configuration | `C:\ProgramData\Alyvix` | `/etc/alyvix` | `ALYVIX_CONFIG_DIR` |
+| State | `C:\ProgramData\Alyvix` | `/var/lib/alyvix` | `ALYVIX_STATE_DIR` |
+| Logs (when the database cannot be reached) | `C:\ProgramData\Alyvix\logs` | `/var/log/alyvix` | `ALYVIX_LOG_DIR` |
+| Installation | The folder above the folder of the executable, for example `C:\Program Files\Alyvix` | `/usr/lib/alyvix` | `ALYVIX_SERVICE_HOME` |
+| Static files of the web server, served under `/static` | `static` next to the executable | `/usr/share/alyvix/static` | `ALYVIX_STATIC_DIR` |
+
+`ALYVIX_CONFIG_FILE` names another `config.json`. On Windows the variables of a service are the
+variables of the machine.
+
+## Files and who writes them
+
+| File | Folder | Written by | Content |
+| --- | --- | --- | --- |
+| `config.json` | Configuration | You. The orchestrator replaces the clear database password with `encrypted_password` | The settings below |
+| `mapping.json` | Configuration | You | How the claims of a signed token become roles and tenants (see [APIs and sign-in](APIs-and-sign-in)) |
+| `runner.json` | Configuration | You | The settings of a runner (see [Add a runner](Add-a-runner#the-settings-of-a-runner)) |
+| `certs/jwt/public.pem` | Configuration | You, or NetEye | The RSA public key that checks the signed tokens |
+| `certs/webserver/from_ca/cert.crt`, `cert.key` | Configuration | You | The HTTPS certificate and key of the web server, from your certificate authority. They win over the self-signed ones |
+| `certs/webserver/self_signed/cert.crt`, `cert.key` | Configuration | The orchestrator, once, when no certificate is there | A self-signed certificate for the name of the machine, its full name, `localhost` and `127.0.0.1`, valid 10 years |
+| `certs/alyvix/public.pem`, `certs/alyvix/signature/public.pem` | Configuration | You (from `packaging/certs/alyvix`), the container image | The public keys of the license service |
+| `server_id` (Linux) | Configuration | The orchestrator, once | The id of the installation. On Windows it is the registry value `HKLM\Software\Alyvix\server_id` |
+| `secrets/` | State | The orchestrator | The secrets store, with `master.key` |
+| `certs/internal/ca.crt` | State | The orchestrator | The certificate of the internal authority. Everybody may read it |
+| `certs/local/private.key`, `public.pem` | State | The orchestrator | The local key pair of the license |
+| `license/license.txt` | State | `--import-license`, or the API | The license |
+| `alpha/spool/` | State | The orchestrator | Reports of runs that are waiting to be stored |
+| `orchestrator/`, `webserver/`, `runner/` (Windows) | Logs | Each service | `YYYYMMDD_AlyvixService.log` |
+
+The orchestrator sets the owner and permissions of these files at every start (see
+[Security](Security#files-and-permissions)).
+
+## config.json
+
+Only `server.database.username` is required. Every other key has a default.
+
+### system
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `test_case_path` | empty | The folder under which the orchestrator makes `tenants/<tenant>` for the Alyvix 4 test cases. Empty: no Alyvix 4 test case runs |
+| `python_home` | empty | The folder of the Python of Alyvix 4 (`python.exe` on Windows, `python3` on Linux). Empty: `python.exe` on the `PATH` (Windows) or `/usr/bin/python3` (Linux). `server.python_home` of earlier versions is still read when this is empty |
+
+### server
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `port` | `443` | The HTTPS port of the web server, on every address |
+| `log_level` | `error` | `off`, `error` or `debug`. Any other value means `error` |
+| `access_log` | `false` | One line for each HTTP request on the console. These lines never go to the `log` table |
+| `webapi_payload_MB` | `10` | The largest answer of the measure routes of Alyvix 4, in megabytes. The largest request body is fixed at 64 MiB |
+| `web_api.timeout_ext_to_int` | `60` | Seconds that a request to an agent may take |
+| `jwt_bypass_address` | | Removed. When it is present, the server writes a warning and ignores it: every request needs a token |
+
+### server.database
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `host` | `localhost` | PostgreSQL. Must be a name in its certificate |
+| `port` | `5432` | |
+| `name` | `alyvix_server` | The database. The orchestrator creates it when it is missing |
+| `username` | required | The role |
+| `password` | | The password in clear text, only until the orchestrator starts (see below) |
+| `encrypted_password` | | Written by the orchestrator. Do not write it yourself |
+| `password_file` | | A file with the password and nothing else. Takes the place of the two keys above |
+| `ssl_root_cert` | required in practice | The certificate of the authority that signed the certificate of PostgreSQL. Without it the server does not start |
+| `pool_size` | `10` | Connections of each service to the database |
+
+### The database password
+
+Choose one of the two ways:
+
+1. **`password` in `config.json`.** At its next start the orchestrator encrypts the password with
+   the master key, writes it as `encrypted_password`, and removes `password` from the file. The
+   web server refuses to start while a clear `password` is in the file.
+2. **`password_file`.** `config.json` holds no password and is never rewritten.
+   - **Linux:** the file must belong to root with mode `0400` or `0600`; the orchestrator only
+     checks this, because a secret mounted by a container platform cannot be changed.
+   - **Windows:** at its start the orchestrator encrypts the content of the file with DPAPI
+     (machine scope), writes it back as `alyvix-password-file:v1:dpapi:...`, and closes the file to
+     everybody but the Administrators. To change the password, write the new one in clear text in
+     the file again.
+
+With `password_file`, `password` and `encrypted_password` must not be in the file. The web server
+never reads the password itself: it asks the orchestrator.
+
+### agents
+
+The desktops of the agents (shape 1). Times are in seconds; `0` or a missing key means the default.
+The name `sessions` of earlier versions is still read.
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `rdp_availability_check_period` | `8` | How often each desktop is checked |
+| `rdp_disconnection_check_attempts` | `3` | How many checks say "disconnected" before the desktop is taken over again |
+| `rdp_disconnection_check_period` | `2` | Seconds between those checks |
+| `delay_start` | `3` | Wait before the desktops are opened |
+
+### orchestrator
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `port` | `7443` | The port of the internal endpoint, always on `127.0.0.1` |
+
+### alpha
+
+The new test cases. Nothing of them exists while `enabled` is `false`.
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `enabled` | `false` | Turns on `/alpha/v1`, the schema `alpha` of the database, the scheduler and the runner endpoint |
+| `runtime_home` | empty | The folder of the Python of the Alyvix runtime on the server machine. Today it is only read to report the version of the runtime: the server runs no test case on its own machine |
+| `run_time_limit_minutes` | `30` | The longest time of one run. After it the run is killed and stored as failed |
+| `runner.listen` | empty | Address and port of the runner endpoint, for example `0.0.0.0:7444`. Empty: no runner can connect |
+| `identity_provider` | none | An OpenID Connect provider for `/alpha/v1`: `issuer`, `jwks_url` (HTTPS), `audience`, `mapping` (written like `mapping.json`). See [APIs and sign-in](APIs-and-sign-in#an-identity-provider) |
+
+A complete example:
+
+```json
+{
+  "system": { "test_case_path": "C:\\AlyvixTestCases", "python_home": "C:\\Program Files\\Python312" },
+  "server": {
+    "port": 443,
+    "log_level": "error",
+    "database": {
+      "host": "localhost",
+      "username": "alyvix",
+      "password_file": "C:\\ProgramData\\Alyvix\\db-password.txt",
+      "ssl_root_cert": "C:\\ProgramData\\Alyvix\\db-tls\\root.crt"
+    }
+  },
+  "agents": { "rdp_availability_check_period": 8 },
+  "alpha": { "enabled": true, "runner": { "listen": "0.0.0.0:7444" } }
+}
+```
+
+## Environment variables
+
+- **Any key of `config.json`** can be set with `ALYVIX_` plus its path in capitals, with `__`
+  between the levels: `ALYVIX_SERVER__PORT=8443`, `ALYVIX_SERVER__DATABASE__HOST=postgres`,
+  `ALYVIX_ALPHA__ENABLED=true`. A variable wins over the file.
+- **Never a password.** Every key whose name contains `password` is ignored in the environment: on
+  Windows the environment of a service is in the registry, which every user can read. Use
+  `password_file`.
+- **Runner:** `ALYVIX_RUNNER_<KEY>` over `runner.json`, for example `ALYVIX_RUNNER_ORCHESTRATOR`.
+- **Folders:** `ALYVIX_CONFIG_DIR`, `ALYVIX_STATE_DIR`, `ALYVIX_LOG_DIR`, `ALYVIX_SERVICE_HOME`,
+  `ALYVIX_CONFIG_FILE`, `ALYVIX_STATIC_DIR` (see above).
+- **Command line:** `--port` and `--database` win over the file and the environment (see
+  [Command line](Command-line)).
+
+## Settings kept in the database
+
+Some settings are changed in the API, not in a file:
+
+| Setting | Route | Meaning |
+| --- | --- | --- |
+| `successful_retention_period`, `failed_retention_period` | `PUT /v6/super-admin/settings` | Hours that the measures and runs are kept, for successful and failed ones. They hold for every tenant, for the old and the new test cases |
+| `log_retention_period` | same | Hours that the rows of the log are kept |
+| `private_key` | same | The key of encrypted Alyvix 4 test cases, for every tenant. It is kept in the secrets store and shown only as `********` |
+
+`PUT /v6/{tenant_name}/settings` takes the same fields and, today, changes the same settings of
+the whole server; only an administrator may call it.
+| Channels | `/v6/super-admin/nats-influxdb`, `/v6/super-admin/otel` | See [Performance data](Performance-data#where-the-channels-are-configured) |
+| Runners, tokens, package lists | `/alpha/v1/super-admin/...` | See [Running new test cases](Running-new-test-cases) |
