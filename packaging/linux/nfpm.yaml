@@ -1,0 +1,128 @@
+# SPDX-FileCopyrightText: 2026 Alan Pipitone
+# SPDX-License-Identifier: AGPL-3.0-or-later
+
+# The .deb and the .rpm of Alyvix Server, made by nfpm from the root of this repository after
+# `cargo build --release`:
+#
+#   ALYVIX_VERSION=2.9.1 ALYVIX_RELEASE=1 nfpm package --config packaging/linux/nfpm.yaml \
+#       --packager deb --target dist/
+#
+# ALYVIX_VERSION is the version of Cargo.toml; ALYVIX_RELEASE counts the packages made of the
+# same version. The workflow packages.yml builds and checks both packages.
+
+name: alyvix-server
+arch: amd64
+platform: linux
+version: ${ALYVIX_VERSION}
+release: ${ALYVIX_RELEASE}
+maintainer: Alyvix <info@alyvix.com>
+vendor: Alyvix
+homepage: https://github.com/alyvix/alyvix-server
+license: AGPL-3.0-or-later
+section: net
+priority: optional
+description: |-
+  Alyvix Server: schedules the Alyvix test cases and stores their measures
+  The orchestrator and the web server of Alyvix as systemd services, the agent
+  that runs in the desktop sessions, and the runner of the new test cases.
+
+# The libraries the executable is linked with: sound (the RDP client), Opus and the access lists.
+overrides:
+  deb:
+    depends:
+      - libc6 (>= 2.34)
+      - libgcc-s1
+      - libasound2t64 | libasound2
+      - libopus0
+      - libacl1
+      - ca-certificates
+      - systemd
+  rpm:
+    depends:
+      - glibc >= 2.34
+      - libgcc
+      - alsa-lib
+      - opus
+      - libacl
+      - ca-certificates
+      - systemd
+
+contents:
+  - dst: /usr/lib/alyvix
+    type: dir
+    file_info:
+      mode: 0755
+  - dst: /usr/lib/alyvix/server
+    type: dir
+    file_info:
+      mode: 0755
+  - src: ./target/release/alyvix-server
+    dst: /usr/lib/alyvix/server/alyvix-server
+    file_info:
+      mode: 0755
+  - src: /usr/lib/alyvix/server/alyvix-server
+    dst: /usr/bin/alyvix-server
+    type: symlink
+
+  # The agent: the server starts it from <service home>/alyvix_client/alyvix_client.py.
+  - dst: /usr/lib/alyvix/alyvix_client
+    type: dir
+    file_info:
+      mode: 0755
+  - src: ./alyvix_client/*
+    dst: /usr/lib/alyvix/alyvix_client/
+    file_info:
+      mode: 0644
+
+  - src: ./packaging/linux/alyvix-orchestrator.service
+    dst: /usr/lib/systemd/system/alyvix-orchestrator.service
+    file_info:
+      mode: 0644
+  - src: ./packaging/linux/alyvix-web-server.service
+    dst: /usr/lib/systemd/system/alyvix-web-server.service
+    file_info:
+      mode: 0644
+  - src: ./packaging/linux/alyvix-runner.service
+    dst: /usr/lib/systemd/system/alyvix-runner.service
+    file_info:
+      mode: 0644
+  - src: ./packaging/linux/sysusers.d/alyvix.conf
+    dst: /usr/lib/sysusers.d/alyvix.conf
+    file_info:
+      mode: 0644
+  - src: ./packaging/linux/tmpfiles.d/alyvix.conf
+    dst: /usr/lib/tmpfiles.d/alyvix.conf
+    file_info:
+      mode: 0644
+
+  # The public keys of the license service: configuration files, so an upgrade never replaces a
+  # key that the administrator has changed, and a removal keeps it.
+  - src: ./packaging/certs/alyvix/public.pem
+    dst: /etc/alyvix/certs/alyvix/public.pem
+    type: config|noreplace
+    file_info:
+      mode: 0644
+  - src: ./packaging/certs/alyvix/signature/public.pem
+    dst: /etc/alyvix/certs/alyvix/signature/public.pem
+    type: config|noreplace
+    file_info:
+      mode: 0644
+
+  # The units name it as their documentation.
+  - dst: /usr/share/doc/alyvix
+    type: dir
+    file_info:
+      mode: 0755
+  - src: ./SECURITY.md
+    dst: /usr/share/doc/alyvix/SECURITY.md
+    file_info:
+      mode: 0644
+  - src: ./LICENSE
+    dst: /usr/share/doc/alyvix/LICENSE
+    file_info:
+      mode: 0644
+
+scripts:
+  postinstall: ./packaging/linux/scripts/postinstall.sh
+  preremove: ./packaging/linux/scripts/preremove.sh
+  postremove: ./packaging/linux/scripts/postremove.sh
