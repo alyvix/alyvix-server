@@ -44,8 +44,66 @@ _The order of the steps. Each step needs the one before it._
 
 ## With the installer
 
-> There is no Windows installer yet. When it exists, it will replace steps 4 to 6. Until then,
-> follow every step below by hand.
+The installer `alyvix-server-<version>-x64.msi` does steps 4, 5 and 6 for you: it copies the
+files, asks the settings, writes `config.json`, registers the two services and starts them. You
+still do steps 1 to 3 before it (the installer does not install PostgreSQL, Python or Alyvix 4)
+and steps 7 to 10 after it.
+
+Until a release is published, the installer is an artifact of the workflow **Windows installer**
+of the repository (Actions > Windows installer > the last run > Artifacts). The download holds
+the `.msi` and `alyvix-server.exe`; the executable alone is what step 1.3 needs.
+
+1. Do steps [1](#1-postgresql-with-tls), [2](#2-python-with-alyvix-4-and-a-browser) and
+   [3](#3-remote-desktop).
+2. Open the `.msi`. Windows asks for an administrator when the installation starts. The package
+   is not signed yet, so Windows shows "Unknown publisher".
+3. Answer the pages. Each field shows a proposal: the value of the installed server, else one
+   found on this machine, else the default.
+
+   | Page | What it asks | For this guide |
+   | --- | --- | --- |
+   | What to install | The server, or only the files of a runner for a server on another machine | Alyvix Server |
+   | Destination Folder | The installation folder | `C:\Program Files\Alyvix` |
+   | Database | Host, port, database, role, password, and the `root.crt` of the authority that signed the certificate of PostgreSQL | `localhost`, `5432`, `alyvix_server`, `alyvix`, the password of step 1.2, `C:\ProgramData\Alyvix\db-tls\root.crt` |
+   | Alyvix 4 test cases | The Python folder of step 2 and the folder of the test cases. Empty both if this server runs only new test cases | `C:\Program Files\Python312`, `C:\AlyvixTestCases` |
+   | New test cases | Whether the server also runs the new test cases, and where the runners connect | not ticked (see [Add a runner](Add-a-runner) later) |
+   | Ports and log | The HTTPS port, the internal port, the log level | `443`, `7443`, `error` |
+
+   A page with a wrong answer says what is wrong and does not let you go on.
+4. Press **Install**. The installer starts the two services and waits until the server answers,
+   so at the end the server is ready. If it says that the server did not start, the files and
+   the settings are in place: read the log in `C:\ProgramData\Alyvix\logs` (usually the database
+   is not reachable), correct the cause, then open the installer again and choose **Change**.
+5. Create the folder of the test cases if it does not exist (step 4.4), then go on with
+   [step 7](#7-license).
+
+**To change a setting later**, any of these:
+
+- open *Settings > Apps > Alyvix Server > Modify* (or the `.msi` again) and choose **Change**: the
+  pages show the current values, and only what you change is written. The services start again
+  with the new values;
+- `alyvix-server --configure KEY=VALUE` or `--setup`, then restart the services (step 5);
+- edit `config.json` by hand, then restart the services.
+
+The three ways write the same file, so you can mix them.
+
+**Without pages**, for a script. The names of the answers are in
+[Configuration](Configuration#setting-the-values-with-a-command):
+
+```powershell
+msiexec /i alyvix-server-<version>-x64.msi /qn /l*v install.log `
+    DB_USERNAME=alyvix DB_PASSWORD="<password of the role alyvix>" `
+    DB_SSL_ROOT_CERT="C:\ProgramData\Alyvix\db-tls\root.crt" `
+    PYTHON_HOME="C:\Program Files\Python312" TEST_CASE_PATH="C:\AlyvixTestCases"
+```
+
+A first installation without `DB_USERNAME` and `DB_PASSWORD` stops before it changes anything.
+The log does not hold the password, but the other administrators of the machine can see the
+command line while it runs.
+
+**To remove the server**, use *Settings > Apps > Alyvix Server > Uninstall*. The services and the
+files go away; `C:\ProgramData\Alyvix` (settings, secrets, logs) stays, so a later installation
+finds the server as it was.
 
 ## 1. PostgreSQL with TLS
 
@@ -62,11 +120,12 @@ _The order of the steps. Each step needs the one before it._
    ```
 
    Choose a long password and keep it for step 5.
-3. Make the TLS certificates of PostgreSQL with the server executable (copy it first, see
-   step 4.1):
+3. Make the TLS certificates of PostgreSQL with the server executable. It is not installed
+   yet: use the `alyvix-server.exe` that comes with the installer, from the folder where you
+   saved it (without the installer, copy it first, see step 4.1, and use that path):
 
    ```powershell
-   & "C:\Program Files\Alyvix\server\alyvix-server.exe" --db-tls-init "C:\ProgramData\Alyvix\db-tls"
+   .\alyvix-server.exe --db-tls-init "C:\ProgramData\Alyvix\db-tls"
    ```
 
    The command writes `root.crt`, `server.crt` and `server.key`. The certificate is valid for

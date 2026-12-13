@@ -13,7 +13,14 @@ runner and its server must speak the same version of the runner protocol, so upg
 Before you start, back up the database and the state folder (see
 [Backup and restore](Backup-and-restore)).
 
-**Windows** (PowerShell as Administrator):
+**Windows, with the installer:** open the `.msi` of the new version (or run it without pages:
+`msiexec /i alyvix-server-<version>-x64.msi /qn`). It stops the services, replaces the files and
+starts the services again; a runner service on the same machine is stopped and started with them.
+The pages show the current settings, and only what you change there is written. If the
+installation fails, Windows puts the old version back and starts its services again. The
+installer also takes over a server that was installed by hand in the same folder.
+
+**Windows, by hand** (PowerShell as Administrator):
 
 ```powershell
 Stop-Service AlyvixWebServer, AlyvixOrchestrator
@@ -25,7 +32,11 @@ Start-Service AlyvixOrchestrator, AlyvixWebServer
 
 `--install-service` sets the services again; running it on an installed server is safe.
 
-**Linux** (as root):
+**Linux, with the package:** install the new `.deb` or `.rpm` with the package manager
+(`apt-get install ./alyvix-server_<version>-1_amd64.deb` or
+`dnf install ./alyvix-server-<version>-1.x86_64.rpm`). It restarts the services that were running.
+
+**Linux, by hand** (as root):
 
 ```bash
 systemctl stop alyvix-web-server alyvix-orchestrator

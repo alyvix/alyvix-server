@@ -1,0 +1,140 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+SPDX-FileCopyrightText: 2026 Alan Pipitone
+SPDX-License-Identifier: AGPL-3.0-or-later
+-->
+
+<!--
+The Windows installer of Alyvix Server: the files, and the order of the steps. The pages are in
+Pages.wxs; README.md says how the package is built and what each step does.
+
+Built with:
+  wix build -arch x64 -ext WixToolset.UI.wixext -d Version=<version> -d BinDir=<folder of the
+      executable and of the DLL> -d Root=<root of the repository> Package.wxs Pages.wxs
+-->
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <!-- The upgrade code never changes: it is how a new version finds the installed one. -->
+  <Package Name="Alyvix Server" Manufacturer="Alyvix" Version="$(Version)"
+           UpgradeCode="13766B2E-1F65-4922-92C6-D91BDA2B4089" Scope="perMachine" InstallerVersion="500">
+    <SummaryInformation Description="Alyvix Server $(Version)" />
+    <!-- A new version removes the old files and installs its own in one step that Windows can
+         undo. The services, the configuration and the data are not removed on the way. -->
+    <MajorUpgrade Schedule="afterInstallInitialize"
+                  DowngradeErrorMessage="A newer version of Alyvix Server is installed on this machine. To go back to version $(Version), remove it first: the configuration and the data stay." />
+    <MediaTemplate EmbedCab="yes" />
+
+    <!-- The files of the package always replace the ones that are there. Without this, Windows
+         Installer keeps a file without a version that was changed after it was made, as the
+         agent or the executable of a server installed by hand can be. -->
+    <Property Id="REINSTALLMODE" Value="amus" />
+
+    <Property Id="ARPURLINFOABOUT" Value="https://github.com/alyvix/alyvix-server/wiki" />
+    <Property Id="ARPHELPLINK" Value="https://github.com/alyvix/alyvix-server/wiki/Troubleshooting" />
+
+    <!-- The answers. Each can be given to msiexec by name; the pages show them; the same names
+         hold the current values in the registry (HKLM\SOFTWARE\Alyvix\Server\Setup). They are
+         "secure" so that the pages, which run as the user, can pass them to the elevated part. -->
+    <Property Id="INSTALLFOLDER" Secure="yes" />
+    <Property Id="INSTALL_ROLE" Secure="yes" />
+    <Property Id="PYTHON_HOME" Secure="yes" />
+    <Property Id="TEST_CASE_PATH" Secure="yes" />
+    <Property Id="DB_HOST" Secure="yes" />
+    <Property Id="DB_PORT" Secure="yes" />
+    <Property Id="DB_NAME" Secure="yes" />
+    <Property Id="DB_USERNAME" Secure="yes" />
+    <Property Id="DB_PASSWORD" Secure="yes" Hidden="yes" />
+    <Property Id="DB_SSL_ROOT_CERT" Secure="yes" />
+    <Property Id="ALPHA_ENABLED" Secure="yes" />
+    <Property Id="RUNTIME_HOME" Secure="yes" />
+    <Property Id="RUNNER_LISTEN" Secure="yes" />
+    <Property Id="SERVER_PORT" Secure="yes" />
+    <Property Id="ORCHESTRATOR_PORT" Secure="yes" />
+    <Property Id="LOG_LEVEL" Secure="yes" />
+    <!-- What the step that writes the configuration is given: it holds the password. -->
+    <Property Id="AlyvixConfigure" Hidden="yes" />
+
+    <StandardDirectory Id="ProgramFiles6432Folder">
+      <Directory Id="INSTALLFOLDER" Name="Alyvix">
+        <Directory Id="ServerFolder" Name="server" />
+        <!-- The orchestrator starts the agent from here in every desktop session. -->
+        <Directory Id="AgentFolder" Name="alyvix_client" />
+      </Directory>
+    </StandardDirectory>
+    <StandardDirectory Id="CommonAppDataFolder">
+      <Directory Id="DataFolder" Name="Alyvix">
+        <Directory Id="CertsFolder" Name="certs">
+          <Directory Id="LicenseKeysFolder" Name="alyvix">
+            <Directory Id="SignatureKeyFolder" Name="signature" />
+          </Directory>
+        </Directory>
+      </Directory>
+    </StandardDirectory>
+
+    <Feature Id="Server" Title="Alyvix Server" Level="1">
+      <Component Id="ServerExecutable" Directory="ServerFolder">
+        <File Id="ServerExe" Source="$(BinDir)\alyvix-server.exe" KeyPath="yes" />
+        <!-- For the next version and for a change: where this one is, and what it is. -->
+        <RegistryValue Root="HKLM" Key="SOFTWARE\Alyvix\Server\Installer" Name="InstallFolder" Value="[INSTALLFOLDER]" Type="string" />
+        <RegistryValue Root="HKLM" Key="SOFTWARE\Alyvix\Server\Installer" Name="Role" Value="[INSTALL_ROLE]" Type="string" />
+      </Component>
+      <Component Id="Agent" Directory="AgentFolder">
+        <File Source="$(Root)\alyvix_client\alyvix_client.py" KeyPath="yes" />
+      </Component>
+      <Component Id="AgentRequirements" Directory="AgentFolder">
+        <File Source="$(Root)\alyvix_client\requirements.txt" KeyPath="yes" />
+      </Component>
+      <!-- The public keys of the license service. Never replaced and never removed: an
+           administrator may have been given other keys. -->
+      <Component Id="LicenseKey" Directory="LicenseKeysFolder" Permanent="yes" NeverOverwrite="yes">
+        <File Id="LicenseKey" Source="$(Root)\packaging\certs\alyvix\public.pem" KeyPath="yes" />
+      </Component>
+      <Component Id="SignatureKey" Directory="SignatureKeyFolder" Permanent="yes" NeverOverwrite="yes">
+        <File Id="SignatureKey" Source="$(Root)\packaging\certs\alyvix\signature\public.pem" KeyPath="yes" />
+      </Component>
+    </Feature>
+
+    <!-- The steps that Windows Installer cannot do with its own tables: packaging/windows/actions. -->
+    <Binary Id="SetupActions" SourceFile="$(BinDir)\alyvix_setup_actions.dll" />
+
+    <!-- Before the pages, or before the work when there are no pages. -->
+    <CustomAction Id="AlyvixDetectSettings" BinaryRef="SetupActions" DllEntry="DetectSettings" Execute="firstSequence" />
+    <!-- From the answers to the steps of the elevated part. The folder is known after the
+         costing, also when the file is not installed in this run (a change, a removal). -->
+    <SetProperty Id="SERVER_EXE" Value="[ServerFolder]alyvix-server.exe" After="CostFinalize" Sequence="execute" />
+    <CustomAction Id="AlyvixPrepareActions" BinaryRef="SetupActions" DllEntry="PrepareActions" Execute="immediate" HideTarget="yes" />
+    <!-- The elevated part, as the system account. -->
+    <CustomAction Id="AlyvixStopServices" BinaryRef="SetupActions" DllEntry="StopServices" Execute="deferred" Impersonate="no" />
+    <CustomAction Id="AlyvixRollbackStop" BinaryRef="SetupActions" DllEntry="StartServices" Execute="rollback" Impersonate="no" Return="ignore" />
+    <CustomAction Id="AlyvixUninstallService" BinaryRef="SetupActions" DllEntry="UninstallService" Execute="deferred" Impersonate="no" />
+    <CustomAction Id="AlyvixConfigure" BinaryRef="SetupActions" DllEntry="Configure" Execute="deferred" Impersonate="no" HideTarget="yes" />
+    <CustomAction Id="AlyvixInstallService" BinaryRef="SetupActions" DllEntry="InstallService" Execute="deferred" Impersonate="no" />
+    <CustomAction Id="AlyvixRollbackInstall" BinaryRef="SetupActions" DllEntry="UninstallService" Execute="rollback" Impersonate="no" Return="ignore" />
+    <CustomAction Id="AlyvixStartServices" BinaryRef="SetupActions" DllEntry="StartServices" Execute="deferred" Impersonate="no" />
+
+    <InstallUISequence>
+      <Custom Action="AlyvixDetectSettings" Before="CostInitialize" />
+    </InstallUISequence>
+    <InstallExecuteSequence>
+      <Custom Action="AlyvixDetectSettings" Before="CostInitialize" />
+      <!-- Before the old version is removed (which stops the services), to see what ran. -->
+      <Custom Action="AlyvixPrepareActions" After="SetSERVER_EXE" />
+
+      <!-- The services stop before their program is replaced or removed. When the work is
+           undone, the ones that ran start again with the program that was there. -->
+      <Custom Action="AlyvixRollbackStop" After="InstallInitialize" />
+      <Custom Action="AlyvixStopServices" After="AlyvixRollbackStop" />
+      <!-- A removal, not the old version leaving its place to a new one. -->
+      <Custom Action="AlyvixUninstallService" After="AlyvixStopServices" Condition="REMOVE~=&quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE" />
+
+      <!-- An installation that is undone leaves no service that was not there before it. -->
+      <Custom Action="AlyvixRollbackInstall" After="InstallFiles" Condition="NOT REMOVE~=&quot;ALL&quot; AND INSTALL_ROLE=&quot;server&quot;" />
+      <!-- The configuration first: installing the services gives the web server its right to
+           read it. -->
+      <Custom Action="AlyvixConfigure" After="AlyvixRollbackInstall" Condition="NOT REMOVE~=&quot;ALL&quot; AND INSTALL_ROLE=&quot;server&quot;" />
+      <Custom Action="AlyvixInstallService" After="AlyvixConfigure" Condition="NOT REMOVE~=&quot;ALL&quot; AND INSTALL_ROLE=&quot;server&quot;" />
+      <Custom Action="AlyvixStartServices" Before="InstallFinalize" Condition="NOT REMOVE~=&quot;ALL&quot;" />
+    </InstallExecuteSequence>
+
+    <UIRef Id="AlyvixPages" />
+  </Package>
+</Wix>

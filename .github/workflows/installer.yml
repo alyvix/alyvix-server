@@ -1,0 +1,136 @@
+# SPDX-FileCopyrightText: 2026 Alan Pipitone
+# SPDX-License-Identifier: AGPL-3.0-or-later
+
+# The Windows installer: the executable and the library of the installer steps are built on
+# Windows Server 2025, packed by WiX (packaging/windows) into an .msi, and that package is then
+# installed, upgraded, changed and removed on the same machine, with PostgreSQL and the services
+# running (packaging/windows/check/installer.ps1). The package is an artifact of the run, kept
+# 7 days; no release is published, and the package is not signed.
+#
+# The build needs two things next to the folder of this repository:
+#   alyvix-alpha                 the runtime, from the branch `alpha` of the public repository
+#                                `alyvix/alyvix`
+#   siwuerthphoenix-timeperiod   the private crate `timeperiod`, cloned with a read-only token
+#                                kept in the secrets of this repository:
+#     TIMEPERIOD_GIT_TOKEN  the token
+#     TIMEPERIOD_GIT_USER   the user name that goes with it; leave it out for a repository
+#                           access token of Bitbucket, whose user name is always `x-token-auth`
+
+name: Windows installer
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: installer-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # The last version of WiX that is free to use: the later ones ask for a maintenance fee.
+  WIX_VERSION: 5.0.2
+
+jobs:
+  installer:
+    name: Build and check the installer (windows-2025)
+    runs-on: windows-2025
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: alyvix-server
+      - name: Get the runtime
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: alyvix/alyvix
+          ref: alpha
+          path: alyvix-alpha
+      - name: Get the timeperiod crate
+        shell: bash
+        env:
+          TIMEPERIOD_GIT_TOKEN: ${{ secrets.TIMEPERIOD_GIT_TOKEN }}
+          TIMEPERIOD_GIT_USER: ${{ secrets.TIMEPERIOD_GIT_USER }}
+        run: |
+          if [ -z "$TIMEPERIOD_GIT_TOKEN" ]; then
+            echo "::error::The secret TIMEPERIOD_GIT_TOKEN is not set. See the top of this workflow file."
+            exit 1
+          fi
+          # The credentials go through a helper that reads the environment, so they are never
+          # part of a command line or of the saved configuration of the clone. The empty helper
+          # comes first: it takes away the helpers of the machine.
+          git -c credential.helper= -c credential.helper='!f() { echo "username=${TIMEPERIOD_GIT_USER:-x-token-auth}"; echo "password=${TIMEPERIOD_GIT_TOKEN}"; }; f' \
+            clone --quiet --depth 1 --branch develop \
+            https://bitbucket.org/siwuerthphoenix/timeperiod.git siwuerthphoenix-timeperiod
+      - name: Read the version of Cargo.toml
+        shell: pwsh
+        run: |
+          $version = (Get-Content alyvix-server\Cargo.toml -Raw | Select-String '(?ms)^\[package\].*?^version\s*=\s*"([^"]+)"').Matches[0].Groups[1].Value
+          if ($version -notmatch '^\d+\.\d+\.\d+$') {
+            Write-Output "::error file=Cargo.toml::The version of [package] in Cargo.toml is '$version'; the installer needs a version made of three numbers, like 2.9.1."
+            exit 1
+          }
+          # The same package with a higher version, made only for the upgrade check.
+          $parts = $version.Split('.')
+          $next = "$($parts[0]).$($parts[1]).$([int]$parts[2] + 1)"
+          "ALYVIX_VERSION=$version", "ALYVIX_NEXT_VERSION=$next" | Add-Content $env:GITHUB_ENV
+          Write-Output "== version of the installer: $version (upgrade check: $next)"
+      - name: Install the Rust toolchain
+        run: rustup toolchain install stable --no-self-update --profile minimal && rustup default stable
+      - name: Build the executable and the library of the installer steps
+        working-directory: alyvix-server
+        run: cargo build --release --locked --package alyvix-server --package alyvix-setup-actions
+      - name: Check that neither needs a library that a new Windows does not have
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $dumpbin = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * `
+            -find 'VC\Tools\MSVC\**\bin\Hostx64\x64\dumpbin.exe' | Select-Object -First 1
+          if (-not $dumpbin) { throw 'dumpbin.exe was not found' }
+          foreach ($file in 'alyvix-server.exe', 'alyvix_setup_actions.dll') {
+            $needs = & $dumpbin /dependents "alyvix-server\target\release\$file" | Select-String '^\s+\S+\.dll$' | ForEach-Object { $_.Line.Trim() }
+            Write-Output "== $file needs: $($needs -join ', ')"
+            $missing = $needs | Where-Object { $_ -match '^(vcruntime|msvcp|ucrtbase|api-ms-win-crt)' }
+            if ($missing) {
+              Write-Output "::error::$file needs $($missing -join ', '), which a new Windows Server does not have."
+              exit 1
+            }
+          }
+      - name: Install WiX
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          dotnet tool install --global wix --version $env:WIX_VERSION
+          wix extension add --global "WixToolset.UI.wixext/$env:WIX_VERSION"
+          wix --version
+      - name: Make the installer
+        shell: pwsh
+        working-directory: alyvix-server/packaging/windows
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $root = (Resolve-Path ..\..).Path
+          New-Item -ItemType Directory -Force "$env:GITHUB_WORKSPACE\installer", "$env:GITHUB_WORKSPACE\upgrade" | Out-Null
+          foreach ($build in @($env:ALYVIX_VERSION, 'installer'), @($env:ALYVIX_NEXT_VERSION, 'upgrade')) {
+            wix build -arch x64 -ext WixToolset.UI.wixext -d "Version=$($build[0])" -d "BinDir=$root\target\release" -d "Root=$root" `
+              -o "$env:GITHUB_WORKSPACE\$($build[1])\alyvix-server-$($build[0])-x64.msi" Package.wxs Pages.wxs
+          }
+          # The executable goes with the installer: the certificates of PostgreSQL are made with
+          # it before the installation (wiki, "Install on Windows").
+          Copy-Item "$root\target\release\alyvix-server.exe" "$env:GITHUB_WORKSPACE\installer"
+          Get-ChildItem "$env:GITHUB_WORKSPACE\installer", "$env:GITHUB_WORKSPACE\upgrade"
+      - name: Keep the installer
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: alyvix-server-windows-installer
+          path: installer/
+          if-no-files-found: error
+          retention-days: 7
+      - name: Install, start, upgrade, change and remove the server
+        shell: pwsh
+        run: |
+          alyvix-server\packaging\windows\check\installer.ps1 `
+            -Package (Get-Item installer\*.msi).FullName -Upgrade (Get-Item upgrade\*.msi).FullName `
+            -Server "$env:GITHUB_WORKSPACE\alyvix-server\target\release\alyvix-server.exe"

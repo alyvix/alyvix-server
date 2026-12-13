@@ -168,7 +168,7 @@ Details: [docs/desktop.md](docs/desktop.md#status-written-to-the-database) and
 | `alyvix-server --orchestrator` | The orchestrator in this terminal, until Ctrl+C. Elevated prompt / root only. On Linux the systemd unit runs it this way. |
 | `alyvix-server --webserver` | The web server in this terminal, until Ctrl+C. Elevated prompt / root (or, on Linux, the `alyvix-web` user of the unit). The orchestrator must be running. |
 | `alyvix-server --runner` | A runner of the new test cases in this terminal, until Ctrl+C: a place on another machine that executes the runs a server gives it. It needs no elevated prompt, no database and no `config.json`; its settings are in `runner.json`. On Windows and on Linux. See [Runners](docs/alpha.md#runners). The systemd unit of a runner runs it this way. |
-| `alyvix-server --configure KEY=VALUE …` | Sets values of `config.json` (elevated / root), with the dotted names of the [table below](#setting-the-values-with-a-command); `KEY=` leaves a value as it is; `--configure -` reads the pairs from the standard input, one per line. Every other member and the order of the members are kept; the file is written whole, and only when a server would start with it. Prints each changed key (never the password) and how to start the services again. |
+| `alyvix-server --configure KEY=VALUE …` | Sets values of `config.json` (elevated / root), with the dotted names of the [table below](#setting-the-values-with-a-command); `KEY=` takes the member away, so that the server uses its default, and a key that is not given stays as it is; `--configure -` reads the pairs from the standard input, one per line. Every other member and the order of the members are kept; the file is written whole, and only when a server would start with it. Prints each changed key (never the password) and how to start the services again. |
 | `alyvix-server --setup` | Asks the same keys one by one in the console (elevated / root): Enter takes the value in brackets (the current one, else one found on the machine, else the default), the password is typed without showing it. Shows the changes, asks to confirm, then writes as `--configure` does. Refused when the input is not a console. |
 | `alyvix-server --install-service` / `--uninstall-service` | Windows: installs / removes the two services. The installation also removes the services of the previous versions, the older `Alyvix Service` included (stopped first, its program folder kept) with its scheduled task `alyvix_check_service`; the tasks `alyvix_client_*` stay, the orchestrator rewrites them. The removal also deletes the values left for the installer in the registry. |
 | `alyvix-server --install-runner-service` / `--uninstall-runner-service` | Windows, elevated: installs / removes the service `AlyvixRunner`, a runner under its own virtual account. The installation checks `runner.json` and protects the folders it names; the removal keeps them. Not part of `--install-service`. See [A runner on a host](docs/alpha.md#a-runner-on-a-host). |
@@ -322,7 +322,13 @@ Python packages it needs beside Alyvix (`requirements.txt`); the Linux packages 
 
 ## Installing the services
 
-Windows, from an elevated prompt (see [SECURITY.md](SECURITY.md#12-services) for what it sets):
+Windows: the workflow [installer.yml](.github/workflows/installer.yml) builds an `.msi`
+([packaging/windows](packaging/windows/README.md)) and keeps it for 7 days as an artifact of the
+run. Its pages ask the settings, proposing the installed values or what they find on the
+machine; it writes `config.json` with `--configure -`, registers the services with
+`--install-service` and starts them. The same package upgrades, changes and removes the server.
+
+By hand, from an elevated prompt (see [SECURITY.md](SECURITY.md#12-services) for what it sets):
 
 ```powershell
 & "C:\Program Files\Alyvix\server\alyvix-server.exe" --setup
@@ -440,6 +446,9 @@ The reading rule is always the same: **routes in `src/api`**, **JSON bodies in `
 | Moving the secrets of the previous version (upgrade) | `src/orchestrator/upgrade.rs` |
 | Admin commands (services, permissions, master key, export/import) | `src/commands.rs` |
 | Command line | `src/main.rs` |
+| `--configure` and `--setup`: the keys they set, what they propose | `src/setup.rs`, what is found on the machine in `src/platform/detect.rs` |
+| The Windows installer: its pages, its steps, its check | `packaging/windows/` ([README](packaging/windows/README.md)), workflow `installer.yml` |
+| The Linux packages | `packaging/linux/`, workflow `packages.yml` |
 | Windows services, systemd notification | `src/service/windows.rs`, `src/service/systemd.rs` |
 | When an agent gets an RDP connection, retries, logoff | `src/jobs/desktop.rs` |
 | Tenant folders, their names and permissions | `src/jobs/folders.rs` |
@@ -484,6 +493,7 @@ The reading rule is always the same: **routes in `src/api`**, **JSON bodies in `
 - [Measures, NATS, OpenTelemetry, license, and blocking code](docs/integrations.md) — publication, timeperiod evaluation, `spawn_blocking`.
 - [The new test cases](docs/alpha.md) — the switch `alpha.enabled`, `src/alpha`, the capabilities of the machine, `/alpha/v1`, the schema `alpha` of the database and its tests.
 - [The package allow list](docs/packages.md) — for administrators: why a tenant has a list of the Python packages its test cases may use, how to make it with pip-compile or uv, send it, change it, and what each refusal means.
+- [The Windows installer](packaging/windows/README.md) — the one-writer rule, what a run does, the answers, what happens when a step fails, how it is built.
 - [Containers](docs/containers.md) — the two images, Compose, the Helm chart, enrolment of a runner container, volumes, capabilities, the filter of the browser sandbox, what the workflow checks.
 
 OpenAPI and Swagger UI (no authentication): `/v6/openapi.json` and `/v6/apidocs`.

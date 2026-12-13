@@ -1,0 +1,248 @@
+# SPDX-FileCopyrightText: 2026 Alan Pipitone
+# SPDX-License-Identifier: AGPL-3.0-or-later
+
+# Check of the Windows installer on a machine of the build service (workflow installer.yml), without
+# its pages:
+#
+#  1. A first installation without the role of the database is refused before anything is
+#     changed. One with a wrong value is undone: no file, no service and no configuration stay.
+#  2. A first installation with its answers writes config.json through `alyvix-server
+#     --configure`, registers the two services and starts them; the web server answers on HTTPS.
+#     The password is in no log.
+#     A file left in the folder by an installation made by hand is replaced.
+#  3. A new version with a wrong value is undone: the installed version runs again. A new version
+#     installs over it: the services stop, are replaced and run again. An answer given to the
+#     new version is written; a value changed by hand in config.json stays.
+#  4. The installed version run again with two answers changes those values only; one of them
+#     turns the new test cases on, and their API answers.
+#  5. The removal takes away the services and the files and keeps the configuration and the data.
+#
+# Runs as an administrator. PostgreSQL is a new cluster made with the programs of the machine
+# (the folder in PGBIN) and with the certificates of `alyvix-server --db-tls-init`.
+#
+# Usage: installer.ps1 -Package <.msi> -Upgrade <.msi of a higher version> -Server <alyvix-server.exe>
+param(
+    [Parameter(Mandatory = $true)][string] $Package,
+    [Parameter(Mandatory = $true)][string] $Upgrade,
+    [Parameter(Mandatory = $true)][string] $Server
+)
+$ErrorActionPreference = 'Stop'
+$PSNativeCommandUseErrorActionPreference = $true
+
+$work = Join-Path $env:RUNNER_TEMP 'installer-check'
+$home_folder = Join-Path $env:ProgramFiles 'Alyvix'
+$data = Join-Path $env:ProgramData 'Alyvix'
+$config = Join-Path $data 'config.json'
+$installed = Join-Path $home_folder 'server\alyvix-server.exe'
+$services = 'AlyvixOrchestrator', 'AlyvixWebServer'
+$pg_port = 54329
+New-Item -ItemType Directory -Force $work | Out-Null
+
+function Log([string] $text) { Write-Host "`n== $text" }
+function Ok([string] $text) { Write-Host "ok      $text" }
+
+# Runs msiexec without pages and gives its exit code; the whole log of the run goes to a file.
+function Invoke-Installer([string] $name, [string[]] $arguments) {
+    $log = Join-Path $work "$name.log"
+    $process = Start-Process msiexec.exe -ArgumentList ($arguments + '/qn', '/norestart', '/l*v', "`"$log`"") -Wait -PassThru
+    Write-Host "msiexec $name ended with $($process.ExitCode)"
+    $process.ExitCode
+}
+
+function Assert-NothingInstalled([string] $after) {
+    foreach ($service in $services) {
+        if (Get-Service $service -ErrorAction SilentlyContinue) { throw "$after left the service $service" }
+    }
+    if (Test-Path $installed) { throw "$after left $installed" }
+    if (Test-Path $config) { throw "$after left $config" }
+    Ok "$after left no service, no program and no configuration"
+}
+
+function Wait-ForApi([int] $port, [string] $what, [string] $path = '/v6/openapi.json') {
+    $address = "https://127.0.0.1:$port$path"
+    for ($waited = 0; $waited -lt 180; $waited += 3) {
+        # The certificate is the self-signed one that the orchestrator makes at its first start.
+        $PSNativeCommandUseErrorActionPreference = $false
+        $status = curl.exe --silent --insecure --max-time 5 --output NUL --write-out '%{http_code}' $address
+        $PSNativeCommandUseErrorActionPreference = $true
+        if ($status -eq '200') { Ok "GET $address answers 200 $what"; return }
+        Start-Sleep -Seconds 3
+    }
+    throw "GET $address did not answer 200 $what (waited 180 s)"
+}
+
+function Assert-Running {
+    foreach ($service in $services) {
+        $state = (Get-Service $service).Status
+        if ($state -ne 'Running') { throw "$service is $state" }
+    }
+    Ok "$($services -join ' and ') run"
+}
+
+function Get-ServiceProcess([string] $name) { (Get-CimInstance Win32_Service -Filter "Name='$name'").ProcessId }
+function Read-Config { Get-Content $config -Raw | ConvertFrom-Json }
+function Get-Proposed([string] $name) { (Get-ItemProperty 'HKLM:\SOFTWARE\Alyvix\Server\Setup').$name }
+
+try {
+    # --- 1. What must not install -------------------------------------------------------------
+
+    Log 'a first installation without the role of the database'
+    $code = Invoke-Installer 'refused' @('/i', "`"$Package`"")
+    if ($code -ne 1603) { throw "the installation without DB_USERNAME ended with $code, not 1603" }
+    if (-not (Select-String -Path "$work\refused.log" -Pattern 'needs the role and the password' -Quiet)) {
+        throw 'the log does not say what the installation needs'
+    }
+    Assert-NothingInstalled 'the refused installation'
+
+    Log 'a first installation with a wrong value'
+    $code = Invoke-Installer 'undone' @('/i', "`"$Package`"", 'DB_USERNAME=alyvix', 'DB_PASSWORD=not-used', 'SERVER_PORT=0')
+    if ($code -ne 1603) { throw "the installation with SERVER_PORT=0 ended with $code, not 1603" }
+    if (-not (Select-String -Path "$work\undone.log" -Pattern 'server.port must be a port number' -Quiet)) {
+        throw 'the log does not name the wrong value'
+    }
+    Assert-NothingInstalled 'the undone installation'
+
+    # --- 2. Installation and first start ------------------------------------------------------
+
+    Log 'PostgreSQL with the certificates of alyvix-server --db-tls-init'
+    if (-not $env:PGBIN) { throw 'PGBIN is not set: where are the programs of PostgreSQL?' }
+    $password = -join ((1..24) | ForEach-Object { '{0:x2}' -f (Get-Random -Maximum 256) })
+    Set-Content -Encoding ascii -NoNewline "$work\pg-password" $password
+    & "$env:PGBIN\initdb.exe" "--pgdata=$work\pg" --username=alyvix "--pwfile=$work\pg-password" --auth=scram-sha-256 --encoding=UTF8 | Out-Null
+    & $Server --db-tls-init "$work\pgtls"
+    # The role of Alyvix only over TLS, as the lines that --db-tls-init prints.
+    Set-Content -Encoding ascii "$work\pg\pg_hba.conf" @(
+        'hostssl   all  alyvix  127.0.0.1/32  scram-sha-256'
+        'hostnossl all  all     0.0.0.0/0     reject'
+    )
+    $tls = "$work\pgtls" -replace '\\', '/'
+    & "$env:PGBIN\pg_ctl.exe" "--pgdata=$work\pg" "--log=$work\pg.log" --wait start `
+        "--options=-p $pg_port -c listen_addresses=127.0.0.1 -c ssl=on -c ssl_cert_file=$tls/server.crt -c ssl_key_file=$tls/server.key"
+    Ok "PostgreSQL listens on 127.0.0.1:$pg_port with TLS"
+
+    Log "first installation of $(Split-Path -Leaf $Package)"
+    # An agent left by an installation made by hand, changed after it was copied.
+    $agent = "$home_folder\alyvix_client\alyvix_client.py"
+    New-Item -ItemType Directory -Force (Split-Path $agent) | Out-Null
+    Set-Content -Encoding ascii $agent '# an older agent'
+    (Get-Item $agent).LastWriteTime = (Get-Date).AddMinutes(10)
+    $code = Invoke-Installer 'install' @(
+        '/i', "`"$Package`"", 'DB_USERNAME=alyvix', "DB_PASSWORD=$password", 'DB_HOST=127.0.0.1', "DB_PORT=$pg_port",
+        "DB_SSL_ROOT_CERT=`"$work\pgtls\root.crt`"", 'SERVER_PORT=8443'
+    )
+    if ($code -ne 0) { throw "the installation ended with $code" }
+    if (Select-String -Path "$work\install.log" -SimpleMatch $password -Quiet) { throw 'the log of the installation holds the password' }
+    Ok 'the log of the installation does not hold the password'
+    foreach ($file in $installed, $agent, "$data\certs\alyvix\public.pem", "$data\certs\alyvix\signature\public.pem") {
+        if (-not (Test-Path $file)) { throw "$file is not installed" }
+    }
+    if (Select-String -Path $agent -SimpleMatch 'an older agent' -Quiet) { throw 'the installation kept the agent that was in the folder' }
+    Ok 'the program, the agent and the keys of the license service are installed, and the older agent is replaced'
+    Wait-ForApi 8443 'after the installation'
+    Assert-Running
+    $owner = Invoke-CimMethod -InputObject (Get-CimInstance Win32_Process -Filter "ProcessId=$(Get-ServiceProcess 'AlyvixWebServer')") -MethodName GetOwner
+    if ("$($owner.Domain)\$($owner.User)" -ne 'NT SERVICE\AlyvixWebServer') { throw "the web server runs as $($owner.Domain)\$($owner.User)" }
+    Ok 'the web server runs as NT SERVICE\AlyvixWebServer'
+    $database = (Read-Config).server.database
+    if (-not $database.encrypted_password -or $database.password) { throw 'config.json does not hold the password encrypted' }
+    Ok 'the orchestrator replaced the password with encrypted_password'
+    if ((Get-Proposed 'SERVER_PORT') -ne '8443' -or (Get-Proposed 'DB_USERNAME') -ne 'alyvix') { throw 'the registry does not hold the values for the next installer' }
+    Ok 'the registry holds the values that the installer proposes next time'
+
+    # --- 3. A new version ---------------------------------------------------------------------
+
+    Log 'an upgrade with a wrong value'
+    $code = Invoke-Installer 'upgrade-undone' @('/i', "`"$Upgrade`"", 'SERVER_PORT=0')
+    if ($code -ne 1603) { throw "the upgrade with SERVER_PORT=0 ended with $code, not 1603" }
+    $products = @(Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*' | Where-Object DisplayName -EQ 'Alyvix Server')
+    if ($products.Count -ne 1) { throw "$($products.Count) versions of Alyvix Server are installed after the undone upgrade" }
+    $first_version = $products[0].DisplayVersion
+    Ok "version $first_version is still the one installed"
+    Wait-ForApi 8443 'after the undone upgrade'
+    Assert-Running
+    if ((Read-Config).server.port -ne 8443) { throw 'the undone upgrade changed config.json' }
+    Ok 'the undone upgrade started the installed version again and left config.json as it was'
+
+    Log "upgrade to $(Split-Path -Leaf $Upgrade)"
+    # As an administrator does with an editor, without starting the server again.
+    $edited = Read-Config
+    $edited.server | Add-Member -NotePropertyName log_level -NotePropertyValue debug -Force
+    $edited | ConvertTo-Json -Depth 20 | Set-Content -Encoding utf8NoBOM $config
+    $before = $services | ForEach-Object { Get-ServiceProcess $_ }
+    $code = Invoke-Installer 'upgrade' @('/i', "`"$Upgrade`"", 'SERVER_PORT=9443')
+    if ($code -ne 0) { throw "the upgrade ended with $code" }
+    $products = @(Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*' | Where-Object DisplayName -EQ 'Alyvix Server')
+    if ($products.Count -ne 1 -or $products[0].DisplayVersion -eq $first_version) {
+        throw "installed after the upgrade: $($products.DisplayVersion -join ', ')"
+    }
+    Ok "version $($products[0].DisplayVersion) is the only one installed"
+    Wait-ForApi 9443 'after the upgrade'
+    Assert-Running
+    $after = $services | ForEach-Object { Get-ServiceProcess $_ }
+    if ($before[0] -eq $after[0] -or $before[1] -eq $after[1]) { throw 'the upgrade did not start the services again' }
+    Ok 'the upgrade started the services again'
+    $server = (Read-Config).server
+    if ($server.port -ne 9443) { throw "server.port is $($server.port) after the upgrade" }
+    if ($server.log_level -ne 'debug') { throw "the upgrade put server.log_level back to $($server.log_level)" }
+    if (-not $server.database.encrypted_password) { throw 'the upgrade lost the password' }
+    Ok 'the upgrade wrote the new port and kept the value changed by hand and the password'
+
+    # --- 4. A change of the installed version -------------------------------------------------
+
+    Log 'the installed version again, with two answers'
+    $code = Invoke-Installer 'change' @('/i', "`"$Upgrade`"", 'LOG_LEVEL=error', 'ALPHA_ENABLED=1')
+    if ($code -ne 0) { throw "the change ended with $code" }
+    Wait-ForApi 9443 'after the change'
+    # The route that says how to sign in needs no token.
+    Wait-ForApi 9443 'with the new test cases on' '/alpha/v1/sign-in'
+    Assert-Running
+    $changed = Read-Config
+    if ($changed.server.log_level -ne 'error' -or $changed.server.port -ne 9443 -or $changed.alpha.enabled -ne $true) {
+        throw "after the change: log_level $($changed.server.log_level), port $($changed.server.port), alpha.enabled $($changed.alpha.enabled)"
+    }
+    Ok 'the change wrote the log level and the switch of the new test cases, and nothing else'
+
+    # --- 5. Removal ---------------------------------------------------------------------------
+
+    Log 'removal'
+    $code = Invoke-Installer 'remove' @('/x', "`"$Upgrade`"")
+    if ($code -ne 0) { throw "the removal ended with $code" }
+    # The Service Control Manager removes a service when the last handle to it is closed.
+    for ($wait = 0; (Get-Service $services -ErrorAction SilentlyContinue) -and $wait -lt 30; $wait++) { Start-Sleep -Seconds 1 }
+    foreach ($service in $services) {
+        if (Get-Service $service -ErrorAction SilentlyContinue) { throw "the service $service is still there" }
+    }
+    if (Test-Path "$home_folder\server") { throw "$home_folder\server is still there" }
+    if (Get-Process alyvix-server -ErrorAction SilentlyContinue) { throw 'a process of alyvix-server still runs' }
+    Ok 'the services and the program are removed'
+    foreach ($kept in $config, "$data\secrets", "$data\certs\alyvix\public.pem") {
+        if (-not (Test-Path $kept)) { throw "the removal took $kept away" }
+    }
+    Ok 'config.json, the secrets store and the keys of the license service are kept'
+    if (Test-Path 'HKLM:\SOFTWARE\Alyvix\Server\Installer') { throw 'the removal left HKLM\SOFTWARE\Alyvix\Server\Installer' }
+    if ((Get-Proposed 'SERVER_PORT') -ne '9443') { throw 'the removal took away the values that the installer proposes' }
+    Ok 'the registry keeps the values that a later installation proposes, and nothing else'
+
+    Log 'all checks passed'
+}
+catch {
+    Log 'the end of the logs of msiexec'
+    Get-ChildItem $work -Filter '*.log' | Where-Object Name -NE 'pg.log' | ForEach-Object {
+        Write-Host "--- $($_.Name)"
+        Get-Content $_.FullName | Where-Object { $_ -match 'alyvix|Alyvix|Return value 3|Error ' } | Select-Object -Last 80
+    }
+    Log 'the logs of the server'
+    Get-ChildItem "$data\logs" -Recurse -File -ErrorAction SilentlyContinue | ForEach-Object {
+        Write-Host "--- $($_.FullName)"
+        Get-Content $_.FullName -Tail 60
+    }
+    Log 'the log of PostgreSQL'
+    Get-Content "$work\pg.log" -Tail 60 -ErrorAction SilentlyContinue
+    throw
+}
+finally {
+    if (Test-Path "$work\pg\postmaster.pid") {
+        $PSNativeCommandUseErrorActionPreference = $false
+        & "$env:PGBIN\pg_ctl.exe" "--pgdata=$work\pg" --mode=fast --wait stop | Out-Null
+    }
+}

@@ -604,6 +604,30 @@ A runner on its own host is a third service of the same executable, installed ap
 
 `--uninstall-runner-service` removes it and keeps its folders.
 
+### The Windows installer
+
+The `.msi` ([packaging/windows](packaging/windows/README.md)) is not a second way to set the
+server up: it copies the files and runs the installed `alyvix-server.exe` with `--configure -`,
+`--install-service` and `--uninstall-service`, so everything on this page holds for a server
+installed with it.
+
+- **The pages run as the user who opened the package**, without administrator rights. They read
+  the registry values below and never `config.json`. The work runs in the elevated part of
+  Windows Installer, as the system account.
+- **The password of the database** is a hidden property: Windows Installer does not write it in
+  its log. It reaches `--configure` on the standard input, never on a command line, and it is
+  written nowhere else. Given to `msiexec` on its own command line (an installation without
+  pages), it is visible to the other administrators of the machine while `msiexec` runs.
+- **Only the answers that changed are written**, so the installer never puts back a value that
+  an administrator changed by hand in `config.json`.
+- The steps that Windows Installer cannot do with its tables are in one library of this
+  repository (`packaging/windows/actions`), packed inside the `.msi`. It starts no program but
+  the `alyvix-server.exe` that the same package installed, in a folder that only administrators
+  can change.
+- The installer keeps its folder and its role under `HKLM\SOFTWARE\Alyvix\Server\Installer`
+  (no secret); a removal deletes them.
+- **The package is not signed yet.** Check where it comes from before you run it.
+
 ### The values left for the installer
 
 At every start the orchestrator writes under `HKLM\SOFTWARE\Alyvix\Server\Setup` the values of
@@ -615,7 +639,9 @@ read `config.json`, so it reads them there to propose the same answers again. Th
 **every local account can read where the server is installed and which database it uses**, as it
 could already read the service configuration; **no secret is ever written there** (the installer
 keeps the password there is when its field is empty). A failure to write the key is a warning in
-the log, never a failed start. `--uninstall-service` deletes the key.
+the log, never a failed start. The key stays when the services are removed, as `config.json`
+does, so that a later installation proposes the same values; who wipes a machine deletes
+`HKLM\SOFTWARE\Alyvix\Server` with the data folder.
 
 ### Linux
 
@@ -762,7 +788,7 @@ Windows installer give it on the standard input with `--configure -`.
 | `--configure KEY=VALUE …` | Sets values of `config.json` (the keys are listed in the README), checks that a server starts with the result, writes it whole and applies its permissions ([section 11](#11-file-and-folder-permissions)). Never prints the password. |
 | `--setup` | The same keys, asked one by one in a console; the password without showing it. |
 | `--install-service` | Windows: installs the two services and removes the old ones (see [section 12](#12-services)). |
-| `--uninstall-service` | Windows: removes the two services and the [values left for the installer](#the-values-left-for-the-installer). |
+| `--uninstall-service` | Windows: removes the two services. The configuration, the data and the [values left for the installer](#the-values-left-for-the-installer) stay. |
 | `--install-runner-service` / `--uninstall-runner-service` | Windows: installs / removes the service of a runner (see [section 12](#12-services)). |
 | `--fix-permissions` | Applies the permissions of [section 11](#11-file-and-folder-permissions) now. |
 | `--db-tls-init DIR` | Certificates and configuration lines for PostgreSQL TLS. |

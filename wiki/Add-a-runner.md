@@ -120,8 +120,13 @@ other users.
 The service is `AlyvixRunner` ("Alyvix Runner"). It runs as the virtual account
 `NT SERVICE\AlyvixRunner`, which has no password and no privilege but `SeChangeNotifyPrivilege`.
 
-1. Copy the executable to `C:\Program Files\Alyvix\server\alyvix-server.exe` (already there on a
-   server of shape 1).
+1. Put the executable in `C:\Program Files\Alyvix\server\alyvix-server.exe`. On a server of
+   shape 1 it is already there. On a machine that is only a runner, open the installer
+   `alyvix-server-<version>-x64.msi` and choose **Only a runner** on its first page (without
+   pages: `msiexec /i alyvix-server-<version>-x64.msi /qn INSTALL_ROLE=runner`): it installs the
+   files and asks nothing else. A new version of the installer later stops the runner service,
+   replaces the executable and starts the service again. Without the installer, copy the
+   executable there.
 2. Put the certificate of the internal authority on the machine. On the server machine itself,
    use it where it is: `C:\ProgramData\Alyvix\certs\internal\ca.crt`. On another machine, copy that
    file to `C:\ProgramData\Alyvix\ca.crt`.

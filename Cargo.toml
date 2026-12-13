@@ -1,5 +1,5 @@
 [workspace]
-members = [".", "migration"]
+members = [".", "migration", "packaging/windows/actions"]
 resolver = "3"
 
 [package]

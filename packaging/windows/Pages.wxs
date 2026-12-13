@@ -1,0 +1,281 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+SPDX-FileCopyrightText: 2026 Alan Pipitone
+SPDX-License-Identifier: AGPL-3.0-or-later
+-->
+
+<!--
+The pages of the Windows installer of Alyvix Server and the way from one to the next.
+
+A first installation:  Welcome > What to install > Folder > Database > Alyvix 4 test cases >
+                       New test cases > Ports and log > Ready
+A new version:         the same without "What to install"; every page shows the current value
+The installed version: Change, repair or remove > (Change) Database > ... > Ready
+
+A machine that is only a runner has no page after the folder: a runner is set up with its own
+commands (page "Add a runner" of the wiki).
+
+The frame of a page (banner, lines, Back, Next, Cancel) is the one of the WiX pages, so the
+pages of this file and the ones taken from WiX look the same.
+-->
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <?define Server = INSTALL_ROLE = "server" ?>
+  <?define Runner = INSTALL_ROLE <> "server" ?>
+
+  <Fragment>
+    <!-- For the pages only: which property a Browse button fills, which page is checked. -->
+    <CustomAction Id="AlyvixBrowseFolder" BinaryRef="SetupActions" DllEntry="BrowseFolder" />
+    <CustomAction Id="AlyvixBrowseFile" BinaryRef="SetupActions" DllEntry="BrowseFile" />
+    <CustomAction Id="AlyvixValidatePage" BinaryRef="SetupActions" DllEntry="ValidatePage" />
+
+    <Property Id="WIXUI_INSTALLDIR" Value="INSTALLFOLDER" />
+    <Property Id="WIXUI_EXITDIALOGOPTIONALTEXT" Value="What comes next (the license, the administrator token, the first agent or runner) is in the wiki: https://github.com/alyvix/alyvix-server/wiki" />
+
+    <UI Id="AlyvixPages">
+      <TextStyle Id="WixUI_Font_Normal" FaceName="Tahoma" Size="8" />
+      <TextStyle Id="WixUI_Font_Bigger" FaceName="Tahoma" Size="12" />
+      <TextStyle Id="WixUI_Font_Title" FaceName="Tahoma" Size="9" Bold="yes" />
+      <Property Id="DefaultUIFont" Value="WixUI_Font_Normal" />
+
+      <!-- What the window of the progress says during the steps of this package. -->
+      <ProgressText Action="AlyvixStopServices" Message="Stopping the services of Alyvix Server" />
+      <ProgressText Action="AlyvixConfigure" Message="Writing the configuration of Alyvix Server" />
+      <ProgressText Action="AlyvixInstallService" Message="Registering the services and protecting the files" />
+      <ProgressText Action="AlyvixUninstallService" Message="Removing the services of Alyvix Server" />
+      <ProgressText Action="AlyvixStartServices" Message="Starting Alyvix Server and waiting for its answer" />
+
+      <DialogRef Id="BrowseDlg" />
+      <DialogRef Id="DiskCostDlg" />
+      <DialogRef Id="ErrorDlg" />
+      <DialogRef Id="FatalError" />
+      <DialogRef Id="FilesInUse" />
+      <DialogRef Id="MsiRMFilesInUse" />
+      <DialogRef Id="PrepareDlg" />
+      <DialogRef Id="ProgressDlg" />
+      <DialogRef Id="ResumeDlg" />
+      <DialogRef Id="UserExit" />
+
+      <ComboBox Property="LOG_LEVEL">
+        <ListItem Value="error" Text="error" />
+        <ListItem Value="debug" Text="debug" />
+        <ListItem Value="off" Text="off" />
+      </ComboBox>
+      <RadioButtonGroup Property="INSTALL_ROLE">
+        <RadioButton Value="server" X="0" Y="0" Width="320" Height="16" Text="Alyvix &amp;Server: the orchestrator and the web server" />
+        <RadioButton Value="runner" X="0" Y="52" Width="320" Height="16" Text="Only a &amp;runner, for an Alyvix Server on another machine" />
+      </RadioButtonGroup>
+
+      <!-- What to install. -->
+      <Dialog Id="RoleDlg" Width="370" Height="270" Title="Alyvix Server Setup">
+        <Control Id="Roles" Type="RadioButtonGroup" Property="INSTALL_ROLE" X="20" Y="60" Width="330" Height="70" />
+        <Control Id="ServerText" Type="Text" X="38" Y="77" Width="310" Height="30" NoPrefix="yes" Text="It keeps the desktop sessions of the agents, schedules the test cases and answers the API. It needs a PostgreSQL database. Choose this for the main machine." />
+        <Control Id="RunnerText" Type="Text" X="38" Y="129" Width="310" Height="30" NoPrefix="yes" Text="This machine only runs new test cases that another Alyvix Server gives it. The runner is then set up with its own commands: see &quot;Add a runner&quot; in the wiki." />
+        <Control Id="OldService" Type="Text" X="20" Y="175" Width="330" Height="40" NoPrefix="yes" Hidden="yes" ShowCondition="OLD_SERVICE AND $(Server)" HideCondition="NOT OLD_SERVICE OR $(Runner)" Text="This machine has the older Alyvix Service. The installation stops and removes that service and its scheduled task alyvix_check_service; its folder and its data stay. To move its data to this server, see &quot;Upgrade&quot; in the wiki." />
+        <Control Id="Back" Type="PushButton" X="180" Y="243" Width="56" Height="17" Text="&amp;Back" />
+        <Control Id="Next" Type="PushButton" X="236" Y="243" Width="56" Height="17" Default="yes" Text="&amp;Next" />
+        <Control Id="Cancel" Type="PushButton" X="304" Y="243" Width="56" Height="17" Cancel="yes" Text="Cancel">
+          <Publish Event="SpawnDialog" Value="CancelDlg" />
+        </Control>
+        <Control Id="BannerBitmap" Type="Bitmap" X="0" Y="0" Width="370" Height="44" TabSkip="no" Text="!(loc.InstallDirDlgBannerBitmap)" />
+        <Control Id="BannerLine" Type="Line" X="0" Y="44" Width="370" Height="0" />
+        <Control Id="BottomLine" Type="Line" X="0" Y="234" Width="370" Height="0" />
+        <Control Id="Title" Type="Text" X="15" Y="6" Width="340" Height="15" Transparent="yes" NoPrefix="yes" Text="{\WixUI_Font_Title}What to install" />
+        <Control Id="Description" Type="Text" X="25" Y="23" Width="340" Height="15" Transparent="yes" NoPrefix="yes" Text="Choose what this machine does." />
+      </Dialog>
+
+      <!-- The database. -->
+      <Dialog Id="DatabaseDlg" Width="370" Height="270" Title="Alyvix Server Setup">
+        <Control Id="Unknown" Type="Text" X="20" Y="50" Width="330" Height="20" NoPrefix="yes" Hidden="yes" ShowCondition="EXISTING_DATA" Text="This machine already has data of Alyvix Server, and the installer cannot read its configuration. A field left empty keeps its value." />
+        <Control Id="HostLabel" Type="Text" X="20" Y="76" Width="100" Height="12" Text="&amp;Host:" />
+        <Control Id="Host" Type="Edit" X="125" Y="73" Width="150" Height="16" Property="DB_HOST" />
+        <Control Id="PortLabel" Type="Text" X="285" Y="76" Width="22" Height="12" Text="P&amp;ort:" />
+        <Control Id="Port" Type="Edit" X="308" Y="73" Width="42" Height="16" Property="DB_PORT" />
+        <Control Id="NameLabel" Type="Text" X="20" Y="97" Width="100" Height="12" Text="&amp;Database:" />
+        <Control Id="Name" Type="Edit" X="125" Y="94" Width="150" Height="16" Property="DB_NAME" />
+        <Control Id="RoleLabel" Type="Text" X="20" Y="118" Width="100" Height="12" Text="&amp;Role:" />
+        <Control Id="Role" Type="Edit" X="125" Y="115" Width="150" Height="16" Property="DB_USERNAME" />
+        <Control Id="PasswordLabel" Type="Text" X="20" Y="139" Width="100" Height="12" Text="Pass&amp;word:" />
+        <Control Id="Password" Type="Edit" Password="yes" X="125" Y="136" Width="150" Height="16" Property="DB_PASSWORD" />
+        <Control Id="PasswordText" Type="Text" X="125" Y="154" Width="225" Height="20" NoPrefix="yes" Hidden="yes" ShowCondition="NOT NEW_MACHINE" Text="Empty keeps the password that is stored. The orchestrator encrypts a new one at its next start." />
+        <Control Id="NewPasswordText" Type="Text" X="125" Y="154" Width="225" Height="20" NoPrefix="yes" Hidden="yes" ShowCondition="NEW_MACHINE" Text="The orchestrator encrypts it at its first start: after that no file holds it in clear text." />
+        <Control Id="AuthorityLabel" Type="Text" X="20" Y="182" Width="100" Height="12" Text="Certificate &amp;authority:" />
+        <Control Id="Authority" Type="Edit" X="125" Y="179" Width="170" Height="16" Property="DB_SSL_ROOT_CERT" />
+        <Control Id="AuthorityBrowse" Type="PushButton" X="298" Y="178" Width="52" Height="17" Text="B&amp;rowse...">
+          <Publish Property="BROWSE_PROPERTY" Value="DB_SSL_ROOT_CERT" Order="1" />
+          <Publish Event="DoAction" Value="AlyvixBrowseFile" Order="2" />
+          <Publish Property="DB_SSL_ROOT_CERT" Value="[DB_SSL_ROOT_CERT]" Order="3" />
+        </Control>
+        <Control Id="AuthorityText" Type="Text" X="125" Y="197" Width="225" Height="30" NoPrefix="yes" Text="The file root.crt of the authority that signed the certificate of PostgreSQL. The server always encrypts the connection and checks the certificate with it." />
+        <Control Id="Back" Type="PushButton" X="180" Y="243" Width="56" Height="17" Text="&amp;Back" />
+        <Control Id="Next" Type="PushButton" X="236" Y="243" Width="56" Height="17" Default="yes" Text="&amp;Next" />
+        <Control Id="Cancel" Type="PushButton" X="304" Y="243" Width="56" Height="17" Cancel="yes" Text="Cancel">
+          <Publish Event="SpawnDialog" Value="CancelDlg" />
+        </Control>
+        <Control Id="BannerBitmap" Type="Bitmap" X="0" Y="0" Width="370" Height="44" TabSkip="no" Text="!(loc.InstallDirDlgBannerBitmap)" />
+        <Control Id="BannerLine" Type="Line" X="0" Y="44" Width="370" Height="0" />
+        <Control Id="BottomLine" Type="Line" X="0" Y="234" Width="370" Height="0" />
+        <Control Id="Title" Type="Text" X="15" Y="6" Width="340" Height="15" Transparent="yes" NoPrefix="yes" Text="{\WixUI_Font_Title}Database" />
+        <Control Id="Description" Type="Text" X="25" Y="23" Width="340" Height="15" Transparent="yes" NoPrefix="yes" Text="How the server reaches its PostgreSQL database." />
+      </Dialog>
+
+      <!-- The test cases made with Alyvix 4, which agents run in desktop sessions. -->
+      <Dialog Id="OldCasesDlg" Width="370" Height="270" Title="Alyvix Server Setup">
+        <Control Id="Intro" Type="Text" X="20" Y="52" Width="330" Height="20" NoPrefix="yes" Text="The agents run the test cases made with Alyvix 4, each in its own desktop session. Leave both fields empty if this server runs only new test cases." />
+        <Control Id="PythonLabel" Type="Text" X="20" Y="85" Width="100" Height="12" Text="&amp;Python folder:" />
+        <Control Id="Python" Type="Edit" X="125" Y="82" Width="170" Height="16" Property="PYTHON_HOME" />
+        <Control Id="PythonBrowse" Type="PushButton" X="298" Y="81" Width="52" Height="17" Text="B&amp;rowse...">
+          <Publish Property="BROWSE_PROPERTY" Value="PYTHON_HOME" Order="1" />
+          <Publish Event="DoAction" Value="AlyvixBrowseFolder" Order="2" />
+          <Publish Property="PYTHON_HOME" Value="[PYTHON_HOME]" Order="3" />
+        </Control>
+        <Control Id="PythonText" Type="Text" X="125" Y="100" Width="225" Height="30" NoPrefix="yes" Text="The folder with python.exe of the Python where Alyvix 4 and the packages of the agent are installed. Only administrators may be able to change it." />
+        <Control Id="CasesLabel" Type="Text" X="20" Y="143" Width="100" Height="12" Text="&amp;Test cases folder:" />
+        <Control Id="Cases" Type="Edit" X="125" Y="140" Width="170" Height="16" Property="TEST_CASE_PATH" />
+        <Control Id="CasesBrowse" Type="PushButton" X="298" Y="139" Width="52" Height="17" Text="Br&amp;owse...">
+          <Publish Property="BROWSE_PROPERTY" Value="TEST_CASE_PATH" Order="1" />
+          <Publish Event="DoAction" Value="AlyvixBrowseFolder" Order="2" />
+          <Publish Property="TEST_CASE_PATH" Value="[TEST_CASE_PATH]" Order="3" />
+        </Control>
+        <Control Id="CasesText" Type="Text" X="125" Y="158" Width="225" Height="30" NoPrefix="yes" Text="The orchestrator makes one protected folder for each tenant inside it, and the .alyvix files of a tenant go there." />
+        <Control Id="Back" Type="PushButton" X="180" Y="243" Width="56" Height="17" Text="&amp;Back" />
+        <Control Id="Next" Type="PushButton" X="236" Y="243" Width="56" Height="17" Default="yes" Text="&amp;Next" />
+        <Control Id="Cancel" Type="PushButton" X="304" Y="243" Width="56" Height="17" Cancel="yes" Text="Cancel">
+          <Publish Event="SpawnDialog" Value="CancelDlg" />
+        </Control>
+        <Control Id="BannerBitmap" Type="Bitmap" X="0" Y="0" Width="370" Height="44" TabSkip="no" Text="!(loc.InstallDirDlgBannerBitmap)" />
+        <Control Id="BannerLine" Type="Line" X="0" Y="44" Width="370" Height="0" />
+        <Control Id="BottomLine" Type="Line" X="0" Y="234" Width="370" Height="0" />
+        <Control Id="Title" Type="Text" X="15" Y="6" Width="340" Height="15" Transparent="yes" NoPrefix="yes" Text="{\WixUI_Font_Title}Alyvix 4 test cases" />
+        <Control Id="Description" Type="Text" X="25" Y="23" Width="340" Height="15" Transparent="yes" NoPrefix="yes" Text="Where the Python of Alyvix 4 and its test cases are." />
+      </Dialog>
+
+      <!-- The new test cases, which runners execute. -->
+      <Dialog Id="NewCasesDlg" Width="370" Height="270" Title="Alyvix Server Setup">
+        <Control Id="Enabled" Type="CheckBox" X="20" Y="54" Width="330" Height="16" Property="ALPHA_CHECK" CheckBoxValue="1" Text="This server also runs the &amp;new test cases" />
+        <Control Id="EnabledText" Type="Text" X="33" Y="72" Width="317" Height="20" NoPrefix="yes" Text="Runners execute them: programs on this or on other machines, or containers, which connect to this server. The Alyvix 4 test cases do not need this." />
+        <Control Id="Unknown" Type="Text" X="20" Y="212" Width="330" Height="20" NoPrefix="yes" Hidden="yes" ShowCondition="EXISTING_DATA" Text="The installer cannot read the configuration of this machine: a box that is not ticked and a field left empty keep what is there." />
+        <Control Id="ListenLabel" Type="Text" X="20" Y="105" Width="100" Height="12" Text="&amp;Runner endpoint:" />
+        <Control Id="Listen" Type="Edit" X="125" Y="102" Width="150" Height="16" Property="RUNNER_LISTEN" />
+        <Control Id="ListenText" Type="Text" X="125" Y="120" Width="225" Height="30" NoPrefix="yes" Text="The address and the port where the runners connect, for example 0.0.0.0:7444. Empty: no runner can connect. Open the port in the firewall for the machines of the runners." />
+        <Control Id="RuntimeLabel" Type="Text" X="20" Y="163" Width="100" Height="12" Text="Runtime &amp;folder:" />
+        <Control Id="Runtime" Type="Edit" X="125" Y="160" Width="170" Height="16" Property="RUNTIME_HOME" />
+        <Control Id="RuntimeBrowse" Type="PushButton" X="298" Y="159" Width="52" Height="17" Text="Br&amp;owse...">
+          <Publish Property="BROWSE_PROPERTY" Value="RUNTIME_HOME" Order="1" />
+          <Publish Event="DoAction" Value="AlyvixBrowseFolder" Order="2" />
+          <Publish Property="RUNTIME_HOME" Value="[RUNTIME_HOME]" Order="3" />
+        </Control>
+        <Control Id="RuntimeText" Type="Text" X="125" Y="178" Width="225" Height="30" NoPrefix="yes" Text="The folder of the Python of the Alyvix runtime on this machine, if it has one. The server only reads its version from it; it may stay empty." />
+        <Control Id="Back" Type="PushButton" X="180" Y="243" Width="56" Height="17" Text="&amp;Back" />
+        <Control Id="Next" Type="PushButton" X="236" Y="243" Width="56" Height="17" Default="yes" Text="&amp;Next" />
+        <Control Id="Cancel" Type="PushButton" X="304" Y="243" Width="56" Height="17" Cancel="yes" Text="Cancel">
+          <Publish Event="SpawnDialog" Value="CancelDlg" />
+        </Control>
+        <Control Id="BannerBitmap" Type="Bitmap" X="0" Y="0" Width="370" Height="44" TabSkip="no" Text="!(loc.InstallDirDlgBannerBitmap)" />
+        <Control Id="BannerLine" Type="Line" X="0" Y="44" Width="370" Height="0" />
+        <Control Id="BottomLine" Type="Line" X="0" Y="234" Width="370" Height="0" />
+        <Control Id="Title" Type="Text" X="15" Y="6" Width="340" Height="15" Transparent="yes" NoPrefix="yes" Text="{\WixUI_Font_Title}New test cases" />
+        <Control Id="Description" Type="Text" X="25" Y="23" Width="340" Height="15" Transparent="yes" NoPrefix="yes" Text="The test cases made with the new Alyvix, and their runners." />
+      </Dialog>
+
+      <!-- The ports and the log. -->
+      <Dialog Id="PortsDlg" Width="370" Height="270" Title="Alyvix Server Setup">
+        <Control Id="WebLabel" Type="Text" X="20" Y="63" Width="100" Height="12" Text="&amp;Web server port:" />
+        <Control Id="Web" Type="Edit" X="125" Y="60" Width="50" Height="16" Property="SERVER_PORT" />
+        <Control Id="WebText" Type="Text" X="125" Y="78" Width="225" Height="20" NoPrefix="yes" Text="The HTTPS port of the API, which the users and the other programs call. Open it in the firewall." />
+        <Control Id="InternalLabel" Type="Text" X="20" Y="111" Width="100" Height="12" Text="&amp;Internal port:" />
+        <Control Id="Internal" Type="Edit" X="125" Y="108" Width="50" Height="16" Property="ORCHESTRATOR_PORT" />
+        <Control Id="InternalText" Type="Text" X="125" Y="126" Width="225" Height="20" NoPrefix="yes" Text="The port of the orchestrator on 127.0.0.1, for the web server and the agents of this machine. Never open it in the firewall." />
+        <Control Id="LevelLabel" Type="Text" X="20" Y="159" Width="100" Height="12" Text="&amp;Log level:" />
+        <Control Id="Level" Type="ComboBox" ComboList="yes" X="125" Y="156" Width="70" Height="16" Property="LOG_LEVEL" />
+        <Control Id="LevelText" Type="Text" X="125" Y="174" Width="225" Height="20" NoPrefix="yes" Text="What the server writes in its log: only errors, everything, or nothing." />
+        <Control Id="Back" Type="PushButton" X="180" Y="243" Width="56" Height="17" Text="&amp;Back" />
+        <Control Id="Next" Type="PushButton" X="236" Y="243" Width="56" Height="17" Default="yes" Text="&amp;Next" />
+        <Control Id="Cancel" Type="PushButton" X="304" Y="243" Width="56" Height="17" Cancel="yes" Text="Cancel">
+          <Publish Event="SpawnDialog" Value="CancelDlg" />
+        </Control>
+        <Control Id="BannerBitmap" Type="Bitmap" X="0" Y="0" Width="370" Height="44" TabSkip="no" Text="!(loc.InstallDirDlgBannerBitmap)" />
+        <Control Id="BannerLine" Type="Line" X="0" Y="44" Width="370" Height="0" />
+        <Control Id="BottomLine" Type="Line" X="0" Y="234" Width="370" Height="0" />
+        <Control Id="Title" Type="Text" X="15" Y="6" Width="340" Height="15" Transparent="yes" NoPrefix="yes" Text="{\WixUI_Font_Title}Ports and log" />
+        <Control Id="Description" Type="Text" X="25" Y="23" Width="340" Height="15" Transparent="yes" NoPrefix="yes" Text="Where the server listens and how much it logs." />
+      </Dialog>
+
+      <!-- What is wrong in a page that cannot be left. -->
+      <Dialog Id="PageErrorDlg" Width="290" Height="105" Title="Alyvix Server Setup">
+        <Control Id="Icon" Type="Icon" X="15" Y="15" Width="24" Height="24" FixedSize="yes" IconSize="32" Text="!(loc.WaitForCostingDlgIcon)" />
+        <Control Id="Text" Type="Text" X="48" Y="15" Width="227" Height="60" NoPrefix="yes" Text="[PAGE_ERROR]" />
+        <Control Id="OK" Type="PushButton" X="117" Y="80" Width="56" Height="17" Default="yes" Cancel="yes" Text="OK">
+          <Publish Event="EndDialog" Value="Return" />
+        </Control>
+      </Dialog>
+
+      <Publish Dialog="ExitDialog" Control="Finish" Event="EndDialog" Value="Return" Order="999" />
+
+      <!-- A first installation and a new version. -->
+      <Publish Dialog="WelcomeDlg" Control="Next" Event="NewDialog" Value="RoleDlg" Condition="NOT Installed AND NOT WIX_UPGRADE_DETECTED" />
+      <Publish Dialog="WelcomeDlg" Control="Next" Event="NewDialog" Value="InstallDirDlg" Condition="NOT Installed AND WIX_UPGRADE_DETECTED" />
+      <Publish Dialog="WelcomeDlg" Control="Next" Event="NewDialog" Value="VerifyReadyDlg" Condition="Installed AND PATCH" />
+
+      <Publish Dialog="RoleDlg" Control="Back" Event="NewDialog" Value="WelcomeDlg" />
+      <Publish Dialog="RoleDlg" Control="Next" Event="NewDialog" Value="InstallDirDlg" />
+
+      <Publish Dialog="InstallDirDlg" Control="Back" Event="NewDialog" Value="RoleDlg" Condition="NOT WIX_UPGRADE_DETECTED" />
+      <Publish Dialog="InstallDirDlg" Control="Back" Event="NewDialog" Value="WelcomeDlg" Condition="WIX_UPGRADE_DETECTED" />
+      <Publish Dialog="InstallDirDlg" Control="Next" Event="SetTargetPath" Value="[WIXUI_INSTALLDIR]" Order="1" />
+      <Publish Dialog="InstallDirDlg" Control="Next" Event="DoAction" Value="WixUIValidatePath_X64" Order="2" />
+      <Publish Dialog="InstallDirDlg" Control="Next" Event="SpawnDialog" Value="InvalidDirDlg" Order="3" Condition="WIXUI_INSTALLDIR_VALID&lt;&gt;&quot;1&quot;" />
+      <Publish Dialog="InstallDirDlg" Control="Next" Event="NewDialog" Value="DatabaseDlg" Order="4" Condition="WIXUI_INSTALLDIR_VALID=&quot;1&quot; AND $(Server)" />
+      <Publish Dialog="InstallDirDlg" Control="Next" Event="NewDialog" Value="VerifyReadyDlg" Order="5" Condition="WIXUI_INSTALLDIR_VALID=&quot;1&quot; AND $(Runner)" />
+      <Publish Dialog="InstallDirDlg" Control="ChangeFolder" Property="_BrowseProperty" Value="[WIXUI_INSTALLDIR]" Order="1" />
+      <Publish Dialog="InstallDirDlg" Control="ChangeFolder" Event="SpawnDialog" Value="BrowseDlg" Order="2" />
+      <Publish Dialog="BrowseDlg" Control="OK" Event="DoAction" Value="WixUIValidatePath_X64" Order="3" />
+      <Publish Dialog="BrowseDlg" Control="OK" Event="SpawnDialog" Value="InvalidDirDlg" Order="4" Condition="WIXUI_INSTALLDIR_VALID&lt;&gt;&quot;1&quot;" />
+
+      <!-- The four pages of the answers. A page is left only when what it holds can be used. -->
+      <Publish Dialog="DatabaseDlg" Control="Back" Event="NewDialog" Value="InstallDirDlg" Condition="NOT Installed" />
+      <Publish Dialog="DatabaseDlg" Control="Back" Event="NewDialog" Value="MaintenanceTypeDlg" Condition="Installed" />
+      <Publish Dialog="DatabaseDlg" Control="Next" Property="VALIDATE_PAGE" Value="database" Order="1" />
+      <Publish Dialog="DatabaseDlg" Control="Next" Event="DoAction" Value="AlyvixValidatePage" Order="2" />
+      <Publish Dialog="DatabaseDlg" Control="Next" Event="SpawnDialog" Value="PageErrorDlg" Order="3" Condition="PAGE_ERROR" />
+      <Publish Dialog="DatabaseDlg" Control="Next" Event="NewDialog" Value="OldCasesDlg" Order="4" Condition="NOT PAGE_ERROR" />
+
+      <Publish Dialog="OldCasesDlg" Control="Back" Event="NewDialog" Value="DatabaseDlg" />
+      <Publish Dialog="OldCasesDlg" Control="Next" Property="VALIDATE_PAGE" Value="old" Order="1" />
+      <Publish Dialog="OldCasesDlg" Control="Next" Event="DoAction" Value="AlyvixValidatePage" Order="2" />
+      <Publish Dialog="OldCasesDlg" Control="Next" Event="SpawnDialog" Value="PageErrorDlg" Order="3" Condition="PAGE_ERROR" />
+      <Publish Dialog="OldCasesDlg" Control="Next" Event="NewDialog" Value="NewCasesDlg" Order="4" Condition="NOT PAGE_ERROR" />
+
+      <Publish Dialog="NewCasesDlg" Control="Back" Event="NewDialog" Value="OldCasesDlg" />
+      <!-- A box that is not ticked has no value: the answer is 1 or 0. -->
+      <Publish Dialog="NewCasesDlg" Control="Next" Property="ALPHA_ENABLED" Value="1" Order="1" Condition="ALPHA_CHECK" />
+      <Publish Dialog="NewCasesDlg" Control="Next" Property="ALPHA_ENABLED" Value="0" Order="1" Condition="NOT ALPHA_CHECK AND NOT EXISTING_DATA" />
+      <!-- The installer does not know whether they are on: no answer leaves them as they are. -->
+      <Publish Dialog="NewCasesDlg" Control="Next" Property="ALPHA_ENABLED" Value="{}" Order="1" Condition="NOT ALPHA_CHECK AND EXISTING_DATA" />
+      <Publish Dialog="NewCasesDlg" Control="Next" Property="VALIDATE_PAGE" Value="new" Order="2" />
+      <Publish Dialog="NewCasesDlg" Control="Next" Event="DoAction" Value="AlyvixValidatePage" Order="3" />
+      <Publish Dialog="NewCasesDlg" Control="Next" Event="SpawnDialog" Value="PageErrorDlg" Order="4" Condition="PAGE_ERROR" />
+      <Publish Dialog="NewCasesDlg" Control="Next" Event="NewDialog" Value="PortsDlg" Order="5" Condition="NOT PAGE_ERROR" />
+
+      <Publish Dialog="PortsDlg" Control="Back" Event="NewDialog" Value="NewCasesDlg" />
+      <Publish Dialog="PortsDlg" Control="Next" Property="VALIDATE_PAGE" Value="ports" Order="1" />
+      <Publish Dialog="PortsDlg" Control="Next" Event="DoAction" Value="AlyvixValidatePage" Order="2" />
+      <Publish Dialog="PortsDlg" Control="Next" Event="SpawnDialog" Value="PageErrorDlg" Order="3" Condition="PAGE_ERROR" />
+      <Publish Dialog="PortsDlg" Control="Next" Event="NewDialog" Value="VerifyReadyDlg" Order="4" Condition="NOT PAGE_ERROR" />
+
+      <Publish Dialog="VerifyReadyDlg" Control="Back" Event="NewDialog" Value="PortsDlg" Order="1" Condition="$(Server) AND (NOT Installed OR WixUI_InstallMode = &quot;Change&quot;)" />
+      <Publish Dialog="VerifyReadyDlg" Control="Back" Event="NewDialog" Value="InstallDirDlg" Order="2" Condition="$(Runner) AND NOT Installed" />
+      <Publish Dialog="VerifyReadyDlg" Control="Back" Event="NewDialog" Value="MaintenanceTypeDlg" Order="3" Condition="Installed AND NOT PATCH AND ($(Runner) OR WixUI_InstallMode &lt;&gt; &quot;Change&quot;)" />
+      <Publish Dialog="VerifyReadyDlg" Control="Back" Event="NewDialog" Value="WelcomeDlg" Order="4" Condition="Installed AND PATCH" />
+
+      <!-- The installed version: change the answers, repair the files, or remove. -->
+      <Publish Dialog="MaintenanceWelcomeDlg" Control="Next" Event="NewDialog" Value="MaintenanceTypeDlg" />
+      <Publish Dialog="MaintenanceTypeDlg" Control="ChangeButton" Event="NewDialog" Value="DatabaseDlg" Condition="$(Server)" />
+      <Publish Dialog="MaintenanceTypeDlg" Control="ChangeButton" Event="NewDialog" Value="VerifyReadyDlg" Condition="$(Runner)" />
+      <Publish Dialog="MaintenanceTypeDlg" Control="RepairButton" Event="NewDialog" Value="VerifyReadyDlg" />
+      <Publish Dialog="MaintenanceTypeDlg" Control="RemoveButton" Event="NewDialog" Value="VerifyReadyDlg" />
+      <Publish Dialog="MaintenanceTypeDlg" Control="Back" Event="NewDialog" Value="MaintenanceWelcomeDlg" />
+    </UI>
+
+    <UIRef Id="WixUI_Common" />
+  </Fragment>
+</Wix>
