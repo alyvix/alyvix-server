@@ -85,7 +85,8 @@ struct Cli {
     #[arg(long, requires = "migrate_legacy")]
     force: bool,
     /// Set values of config.json, each as KEY=VALUE with the dotted name of the member (for example
-    /// server.database.host=db.example). KEY= leaves the value as it is; other members are kept.
+    /// server.database.host=db.example). KEY= takes the member away, so that the server uses its
+    /// default; the keys that are not given and the other members are kept.
     /// A single - reads the KEY=VALUE lines from the standard input, one per line.
     #[arg(long, value_name = "KEY=VALUE", num_args = 1..)]
     configure: Option<Vec<String>>,

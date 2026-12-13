@@ -33,7 +33,7 @@ variables of the machine.
 | `certs/webserver/self_signed/cert.crt`, `cert.key` | Configuration | The orchestrator, once, when no certificate is there | A self-signed certificate for the name of the machine, its full name, `localhost` and `127.0.0.1`, valid 10 years |
 | `certs/alyvix/public.pem`, `certs/alyvix/signature/public.pem` | Configuration | You (from `packaging/certs/alyvix`), the container image | The public keys of the license service |
 | `server_id` (Linux) | Configuration | The orchestrator, once | The id of the installation. On Windows it is the registry value `HKLM\Software\Alyvix\server_id` |
-| `HKLM\SOFTWARE\Alyvix\Server\Setup` (Windows, a registry key) | | The orchestrator, at every start; deleted by `--uninstall-service` | The values of `config.json` that the installer proposes again, but the password (see [below](#what-the-installer-reads-on-windows)) |
+| `HKLM\SOFTWARE\Alyvix\Server\Setup` (Windows, a registry key) | | The orchestrator, at every start, and `--configure` and `--setup`; it stays when the services are removed | The values of `config.json` that the installer proposes again, but the password (see [below](#what-the-installer-reads-on-windows)) |
 | `secrets/` | State | The orchestrator | The secrets store, with `master.key` |
 | `certs/internal/ca.crt` | State | The orchestrator | The certificate of the internal authority. Everybody may read it |
 | `certs/local/private.key`, `public.pem` | State | The orchestrator | The local key pair of the license |
@@ -62,8 +62,9 @@ server would start with it; then they give it its permissions.
   is typed without showing it, and Enter keeps the one there is. At the end the command shows the
   changes and asks before it writes.
 - **`alyvix-server --configure KEY=VALUE …`** sets the keys it is given, for scripts and
-  installers. `KEY=` with nothing after it leaves the value as it is, so an empty value cannot clear
-  a key: edit the file for that.
+  installers. A key that is not given stays as it is. `KEY=` with nothing after it takes the member
+  out of the file, so that the server uses its default; the password cannot be taken away like
+  this, only replaced.
 
 | Key | Value | Installer property (Windows) |
 | --- | --- | --- |

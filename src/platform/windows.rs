@@ -5,19 +5,18 @@ use std::ffi::{CStr, CString};
 use std::path::PathBuf;
 
 use anyhow::{Context, Result, bail};
-use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS};
+use windows::Win32::Foundation::ERROR_SUCCESS;
 use windows::Win32::Networking::WinSock::{
     ADDRESS_FAMILY, ADDRINFOA, AF_INET, AF_INET6, AF_UNSPEC, HOSTENT, SOCKADDR, SOCKADDR_IN,
     SOCKADDR_IN6, WSADATA, WSAStartup, freeaddrinfo, getaddrinfo, gethostbyaddr, gethostname,
 };
 use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::System::Registry::{
-    HKEY, HKEY_LOCAL_MACHINE, KEY_READ, KEY_SET_VALUE, KEY_WOW64_64KEY, REG_OPTION_NON_VOLATILE, REG_SZ,
-    RRF_RT_REG_DWORD, RRF_RT_REG_EXPAND_SZ, RRF_RT_REG_SZ, RRF_SUBKEY_WOW6464KEY, RegCloseKey, RegCreateKeyExW,
-    RegDeleteKeyExW, RegEnumKeyExW, RegGetValueW, RegOpenKeyExW, RegSetValueExW,
+    HKEY, HKEY_LOCAL_MACHINE, KEY_SET_VALUE, KEY_WOW64_64KEY, REG_OPTION_NON_VOLATILE, REG_SZ, RRF_RT_REG_EXPAND_SZ,
+    RRF_RT_REG_SZ, RegCloseKey, RegCreateKeyExW, RegGetValueW, RegSetValueExW,
 };
 use windows::Win32::UI::Shell::{FOLDERID_ProgramData, KF_FLAG_DEFAULT, SHGetKnownFolderPath};
-use windows::core::{HSTRING, PCSTR, PCWSTR, PWSTR, w};
+use windows::core::{HSTRING, PCSTR, PCWSTR, w};
 
 use super::Paths;
 
@@ -105,20 +104,6 @@ pub fn write_installer_values(values: &[(&str, String)]) -> Result<()> {
     Ok(())
 }
 
-/// Delete `HKLM\SOFTWARE\Alyvix\Server\Setup`, and `HKLM\SOFTWARE\Alyvix\Server` when nothing else
-/// is in it. A key that is not there is not an error.
-pub fn remove_installer_values() -> Result<()> {
-    // SAFETY: plain registry call with a NUL-terminated path that lives for the call.
-    let status = unsafe { RegDeleteKeyExW(HKEY_LOCAL_MACHINE, &HSTRING::from(INSTALLER_KEY), KEY_WOW64_64KEY.0, None) };
-    if status != ERROR_SUCCESS && status != ERROR_FILE_NOT_FOUND {
-        bail!("cannot delete HKLM\\{INSTALLER_KEY} (Win32 error {})", status.0);
-    }
-    // Refused while the key holds another key: then it stays.
-    // SAFETY: as above.
-    let _ = unsafe { RegDeleteKeyExW(HKEY_LOCAL_MACHINE, w!(r"SOFTWARE\Alyvix\Server"), KEY_WOW64_64KEY.0, None) };
-    Ok(())
-}
-
 /// A key of `HKLM` opened by this module, closed when dropped.
 struct OpenKey(HKEY);
 
@@ -163,69 +148,6 @@ fn create_key(path: &str) -> Result<OpenKey> {
         bail!("cannot create HKLM\\{path} (Win32 error {})", status.0);
     }
     Ok(OpenKey(key))
-}
-
-/// The names of the keys under `HKLM\<path>`, in the 64-bit view of the registry. A key that is
-/// missing or cannot be read has none.
-pub fn registry_subkeys(path: &str) -> Vec<String> {
-    let mut key = HKEY::default();
-    // SAFETY: plain registry call; the handle is owned by `OpenKey` below.
-    if unsafe { RegOpenKeyExW(HKEY_LOCAL_MACHINE, &HSTRING::from(path), None, KEY_READ | KEY_WOW64_64KEY, &raw mut key) } != ERROR_SUCCESS {
-        return Vec::new();
-    }
-    let key = OpenKey(key);
-    let mut names = Vec::new();
-    // The longest name of a key is 255 characters.
-    let mut buffer = [0u16; 256];
-    for index in 0.. {
-        let mut length = buffer.len() as u32;
-        // SAFETY: `buffer` holds `length` characters and lives for the call.
-        let status = unsafe { RegEnumKeyExW(key.0, index, Some(PWSTR(buffer.as_mut_ptr())), &raw mut length, None, None, None, None) };
-        if status != ERROR_SUCCESS {
-            break;
-        }
-        names.push(String::from_utf16_lossy(&buffer[..length as usize]));
-    }
-    names
-}
-
-/// A text value of `HKLM\<path>` in the 64-bit view of the registry; `name` empty is the default
-/// value of the key. `None` when it is missing or is not text.
-pub fn registry_text(path: &str, name: &str) -> Option<String> {
-    let flags = RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ | RRF_SUBKEY_WOW6464KEY;
-    let (path, name) = (HSTRING::from(path), HSTRING::from(name));
-    let mut size = 0u32;
-    // SAFETY: the first call only asks for the size of the value.
-    if unsafe { RegGetValueW(HKEY_LOCAL_MACHINE, &path, &name, flags, None, None, Some(&raw mut size)) } != ERROR_SUCCESS {
-        return None;
-    }
-    let mut buffer = vec![0u16; (size as usize / 2).max(1)];
-    // SAFETY: the buffer holds `size` bytes, as the first call said.
-    let status = unsafe { RegGetValueW(HKEY_LOCAL_MACHINE, &path, &name, flags, None, Some(buffer.as_mut_ptr().cast()), Some(&raw mut size)) };
-    if status != ERROR_SUCCESS {
-        return None;
-    }
-    let length = (size as usize / 2).saturating_sub(1).min(buffer.len());
-    String::from_utf16(&buffer[..length]).ok()
-}
-
-/// A number (`REG_DWORD`) of `HKLM\<path>` in the 64-bit view of the registry.
-pub fn registry_number(path: &str, name: &str) -> Option<u32> {
-    let mut value = 0u32;
-    let mut size = 4u32;
-    // SAFETY: `value` holds the 4 bytes of a REG_DWORD and lives for the call.
-    let status = unsafe {
-        RegGetValueW(
-            HKEY_LOCAL_MACHINE,
-            &HSTRING::from(path),
-            &HSTRING::from(name),
-            RRF_RT_REG_DWORD | RRF_SUBKEY_WOW6464KEY,
-            None,
-            Some((&raw mut value).cast()),
-            Some(&raw mut size),
-        )
-    };
-    (status == ERROR_SUCCESS).then_some(value)
 }
 
 /// `socket.gethostname()`.

@@ -22,7 +22,7 @@ pub use paths::Paths;
 #[cfg(unix)]
 pub use unix::{fqdn, hostname, read_server_id};
 #[cfg(windows)]
-pub use windows::{fqdn, hostname, read_server_id, remove_installer_values, write_installer_values};
+pub use windows::{fqdn, hostname, read_server_id, write_installer_values};
 
 use anyhow::Result;
 

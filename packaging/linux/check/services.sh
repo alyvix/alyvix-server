@@ -114,7 +114,7 @@ grep --quiet --fixed-strings 'server.port must be a port number' "$work/output" 
 sudo test ! -e /etc/alyvix/config.json || fail "--configure wrote config.json after a wrong value"
 ok "--configure refuses a wrong value and writes nothing"
 # The pairs on the standard input, so that the password is not on a command line. An empty value
-# leaves the member as it is: the installers pass every key, filled or not.
+# takes the member away: here there is none, and none is written.
 printf '%s\n' server.database.username=alyvix "server.database.password=$password" server.database.host=127.0.0.1 \
     "server.database.port=$pg_port" server.database.ssl_root_cert=/etc/alyvix/db-root.crt system.python_home= |
     sudo alyvix-server --configure - > "$work/output" 2>&1 || fail "--configure failed: $(cat "$work/output")"

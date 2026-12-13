@@ -193,10 +193,10 @@ fn key(name: &str) -> Option<&'static Key> {
     KEYS.iter().find(|key| key.name == name)
 }
 
-/// A value to write into `config.json`, already checked.
+/// A value to write into `config.json`, already checked; `None` takes the member away.
 struct Assignment {
     key: &'static Key,
-    value: Value,
+    value: Option<Value>,
 }
 
 impl Assignment {
@@ -204,13 +204,15 @@ impl Assignment {
     fn describe(&self) -> String {
         match (self.key.kind, &self.value) {
             (Kind::Password, _) => format!("{} (not shown)", self.key.name),
-            (_, Value::String(text)) => format!("{} = {text}", self.key.name),
-            (_, value) => format!("{} = {value}", self.key.name),
+            (_, None) => format!("{} removed: the server uses its default", self.key.name),
+            (_, Some(Value::String(text))) => format!("{} = {text}", self.key.name),
+            (_, Some(value)) => format!("{} = {value}", self.key.name),
         }
     }
 }
 
-/// The `KEY=VALUE` arguments of `--configure`. `KEY=` leaves the value as it is.
+/// The `KEY=VALUE` arguments of `--configure`. `KEY=` takes the member away, so that the server
+/// uses its default; a key that is not given stays as it is.
 fn parse_arguments(arguments: &[String]) -> Result<Vec<Assignment>> {
     let mut assignments = Vec::new();
     let mut seen: Vec<&str> = Vec::new();
@@ -227,10 +229,14 @@ fn parse_arguments(arguments: &[String]) -> Result<Vec<Assignment>> {
         }
         seen.push(name);
         if text.is_empty() {
+            if key.kind == Kind::Password {
+                bail!("{name} is empty: give the new password, or leave the key out to keep the one there is; nothing was written");
+            }
+            assignments.push(Assignment { key, value: None });
             continue;
         }
         let value = key.kind.parse(text).map_err(|reason| anyhow!("the value of {name} {reason}; nothing was written"))?;
-        assignments.push(Assignment { key, value });
+        assignments.push(Assignment { key, value: Some(value) });
     }
     Ok(assignments)
 }
@@ -305,11 +311,15 @@ fn current_text(root: &Object, name: &str) -> Option<String> {
     }
 }
 
-/// Set one member, creating the objects on the way. Returns whether the file changes.
+/// Set or take away one member, creating the objects on the way. Returns whether the file
+/// changes.
 fn set(root: &mut Object, assignment: &Assignment) -> Result<bool> {
     let name = assignment.key.name;
     let Some((parents, last)) = name.rsplit_once('.') else {
         bail!("{name} is not inside an object");
+    };
+    let Some(value) = &assignment.value else {
+        return Ok(remove(root, parents, last));
     };
     let mut object = root;
     for (depth, part) in parents.split('.').enumerate() {
@@ -327,12 +337,25 @@ fn set(root: &mut Object, assignment: &Assignment) -> Result<bool> {
         changed |= object.shift_remove("encrypted_password").is_some();
         changed |= object.shift_remove("password_file").is_some();
     }
-    let same = matches!(object.get(last), Some(Node::Value(raw)) if serde_json::from_str::<Value>(raw.get()).ok().as_ref() == Some(&assignment.value));
+    let same = matches!(object.get(last), Some(Node::Value(raw)) if serde_json::from_str::<Value>(raw.get()).ok().as_ref() == Some(value));
     if !same {
-        object.insert(last.to_owned(), Node::Value(RawValue::from_string(assignment.value.to_string())?));
+        object.insert(last.to_owned(), Node::Value(RawValue::from_string(value.to_string())?));
         changed = true;
     }
     Ok(changed)
+}
+
+/// Take away the member `last` of the object at the dotted name `parents`. Returns whether it was
+/// there.
+fn remove(root: &mut Object, parents: &str, last: &str) -> bool {
+    let mut object = root;
+    for part in parents.split('.') {
+        match object.get_mut(part) {
+            Some(Node::Object(members)) => object = members,
+            _ => return false,
+        }
+    }
+    object.shift_remove(last).is_some()
 }
 
 /// The new content of `file` with `assignments`, and the assignments that change it. Nothing is
@@ -375,6 +398,7 @@ fn next_steps() -> String {
 fn write_and_report(file: &Path, text: &str, changed: &[&Assignment]) -> Result<()> {
     if changed.is_empty() {
         println!("Nothing to change in {}.", file.display());
+        leave_for_installer(text, file);
         return Ok(());
     }
     if let Some(folder) = file.parent()
@@ -387,12 +411,27 @@ fn write_and_report(file: &Path, text: &str, changed: &[&Assignment]) -> Result<
     let web_server = identity::web_server_account().ok();
     acl::readable_by_web_server(file, web_server.as_ref())
         .with_context(|| format!("{} is written, but its permissions are not: run alyvix-server --fix-permissions", file.display()))?;
+    leave_for_installer(text, file);
     for assignment in changed {
         println!("Changed {}", assignment.describe());
     }
     println!("Written {}.", file.display());
     println!("{}", next_steps());
     Ok(())
+}
+
+/// Windows: the installer proposes the values of `text`, the content of `file`, when it runs
+/// again, also when the orchestrator has not started with them yet. A content that would not
+/// start the server (a file that is still empty) leaves nothing.
+fn leave_for_installer(text: &str, file: &Path) {
+    #[cfg(windows)]
+    if let Ok(settings) = Settings::from_text(text, file)
+        && let Err(err) = write_installer_values(&settings)
+    {
+        eprintln!("warning: {err:#}");
+    }
+    #[cfg(unix)]
+    let _ = (text, file);
 }
 
 /// The `KEY=VALUE` lines of `input`, one per line; empty lines are skipped. `--configure -` reads
@@ -509,7 +548,7 @@ fn interview(questions: &[Question], out: &mut impl Write, mut answer: impl FnMu
             out.flush()?;
             match question.take(&answer(question.key.kind == Kind::Password)?) {
                 Ok(value) => {
-                    assignments.extend(value.map(|value| Assignment { key: question.key, value }));
+                    assignments.extend(value.map(|value| Assignment { key: question.key, value: Some(value) }));
                     break;
                 }
                 Err(reason) => writeln!(out, "{reason}")?,
@@ -630,9 +669,9 @@ mod tests {
             "server.database.password= with blanks ",
         ]))
         .unwrap();
-        let values: Vec<&Value> = taken.iter().map(|assignment| &assignment.value).collect();
+        let values: Vec<&Value> = taken.iter().filter_map(|assignment| assignment.value.as_ref()).collect();
         assert_eq!(values, [&Value::from(8443), &Value::from("debug"), &Value::Bool(true), &Value::from("C:\\Program Files\\Python314"), &Value::from(" with blanks ")]);
-        assert_eq!(parse_arguments(&arguments(&["alpha.enabled=0"])).unwrap()[0].value, Value::Bool(false));
+        assert_eq!(parse_arguments(&arguments(&["alpha.enabled=0"])).unwrap()[0].value, Some(Value::Bool(false)));
 
         assert!(refusal(&["server.port=0"]).contains("server.port must be a port number"));
         assert!(refusal(&["orchestrator.port=65536"]).contains("orchestrator.port must be a port number"));
@@ -657,18 +696,26 @@ mod tests {
         let lines = read_lines("server.port=8443\r\n\nserver.database.password=a = b \nsystem.python_home=\n".as_bytes()).unwrap();
         assert_eq!(lines, ["server.port=8443", "server.database.password=a = b ", "system.python_home="]);
         let assignments = parse_arguments(&lines).unwrap();
-        assert_eq!(assignments.len(), 2);
-        assert_eq!(assignments[1].value, Value::from("a = b "));
+        assert_eq!(assignments.len(), 3);
+        assert_eq!(assignments[1].value, Some(Value::from("a = b ")));
+        assert_eq!(assignments[2].value, None);
         let lines = read_lines("server.port=8443\nserver.port\n".as_bytes()).unwrap();
         assert!(format!("{:#}", parse_arguments(&lines).err().unwrap()).contains("entry 2 of --configure has no '='"));
     }
 
     #[test]
-    fn an_empty_value_leaves_the_member_as_it_is() {
-        let (folder, file) = config(Some(r#"{"server": {"port": 8443, "database": {"username": "alyvix"}}}"#));
+    fn an_empty_value_takes_the_member_away() {
+        let (folder, file) = config(Some(r#"{"server": {"port": 8443, "database": {"username": "alyvix"}}, "other": 1}"#));
         let before = std::fs::read_to_string(&file).unwrap();
-        assert_eq!(configure_file(&file, &["server.port=", "system.python_home=", "server.database.username=alyvix"]).unwrap(), Vec::<&str>::new());
+        // A member that is not there, and a key that is not given: nothing changes.
+        assert_eq!(configure_file(&file, &["system.python_home=", "server.database.username=alyvix"]).unwrap(), Vec::<&str>::new());
         assert_eq!(std::fs::read_to_string(&file).unwrap(), before);
+        assert_eq!(configure_file(&file, &["server.port="]).unwrap(), ["server.port"]);
+        let written: Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+        assert_eq!(written, serde_json::json!({"server": {"database": {"username": "alyvix"}}, "other": 1}));
+        // The server does not start without the role, and the password is given or left out.
+        assert!(format!("{:#}", configure_file(&file, &["server.database.username="]).err().unwrap()).contains("nothing was written"));
+        assert!(refusal(&["server.database.password="]).contains("give the new password"));
         std::fs::remove_dir_all(&folder).unwrap();
     }
 
@@ -818,7 +865,7 @@ mod tests {
                 "server.log_level = debug",
             ]
         );
-        assert_eq!(assignments[4].value, Value::from(" example "));
+        assert_eq!(assignments[4].value, Some(Value::from(" example ")));
         assert!(out.contains(r"Found on this machine: C:\Python314, C:\Python312"), "{out}");
         assert!(out.contains("The value must be a port number from 1 to 65535: type it again."), "{out}");
         assert!(out.contains("The server needs this value"), "{out}");
