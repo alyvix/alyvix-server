@@ -92,7 +92,7 @@ async fn close_connections(state: &AppState, runner: Model) -> RunnerChanged {
 
 #[utoipa::path(
     get, path = "/super-admin/runners", tag = "runners", summary = "List the runners, revoked ones too",
-    responses((status = 200, body = Vec<RunnerListed>), (status = 401, body = ErrorBody))
+    responses((status = 200, body = Vec<RunnerListed>), (status = 401, body = ErrorBody), (status = 403, body = ErrorBody))
 )]
 pub async fn list_runners(_: RequireAdmin, State(state): State<AppState>) -> ApiResult<Json<Vec<RunnerListed>>> {
     let registered = runners::list(&state.db).await?;
@@ -118,7 +118,7 @@ pub async fn list_runners(_: RequireAdmin, State(state): State<AppState>) -> Api
     post, path = "/super-admin/runners", tag = "runners", summary = "Create a runner and its one-time enrolment token",
     request_body = RunnerCreate,
     responses(
-        (status = 201, body = RunnerCreated), (status = 401, body = ErrorBody),
+        (status = 201, body = RunnerCreated), (status = 401, body = ErrorBody), (status = 403, body = ErrorBody),
         (status = 409, description = "A runner with this name exists", body = ErrorBody),
         (status = 422, description = "The body is not valid, or no tenant has the id", body = ErrorBody)
     )
@@ -132,7 +132,7 @@ pub async fn create_runner(_: RequireAdmin, State(state): State<AppState>, Valid
     params(("runner_id" = i64, Path)),
     request_body = RunnerUpdate,
     responses(
-        (status = 200, body = RunnerChanged), (status = 401, body = ErrorBody), (status = 404, body = ErrorBody),
+        (status = 200, body = RunnerChanged), (status = 401, body = ErrorBody), (status = 403, body = ErrorBody), (status = 404, body = ErrorBody),
         (status = 409, description = "The runner is revoked", body = ErrorBody),
         (status = 422, description = "The body is not valid, or no tenant has the id", body = ErrorBody)
     )
@@ -146,7 +146,7 @@ pub async fn update_runner(_: RequireAdmin, ValidPath(path): ValidPath<RunnerPat
     post, path = "/super-admin/runners/{runner_id}/enrolment-token", tag = "runners", summary = "Make a new one-time enrolment token for a runner",
     params(("runner_id" = i64, Path)),
     responses(
-        (status = 200, body = EnrolmentToken), (status = 401, body = ErrorBody), (status = 404, body = ErrorBody),
+        (status = 200, body = EnrolmentToken), (status = 401, body = ErrorBody), (status = 403, body = ErrorBody), (status = 404, body = ErrorBody),
         (status = 409, description = "The runner is revoked", body = ErrorBody)
     )
 )]
@@ -157,7 +157,7 @@ pub async fn new_enrolment_token(_: RequireAdmin, ValidPath(path): ValidPath<Run
 #[utoipa::path(
     delete, path = "/super-admin/runners/{runner_id}", tag = "runners", summary = "Revoke a runner and close its connections",
     params(("runner_id" = i64, Path)),
-    responses((status = 200, body = RunnerChanged), (status = 401, body = ErrorBody), (status = 404, body = ErrorBody))
+    responses((status = 200, body = RunnerChanged), (status = 401, body = ErrorBody), (status = 403, body = ErrorBody), (status = 404, body = ErrorBody))
 )]
 pub async fn revoke_runner(_: RequireAdmin, ValidPath(path): ValidPath<RunnerPath>, State(state): State<AppState>) -> ApiResult<Json<RunnerChanged>> {
     let runner = revoke(&state.db, path.runner_id).await?;

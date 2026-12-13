@@ -19,7 +19,16 @@ pub enum AppError {
     Db(#[from] DbErr),
     #[error(transparent)]
     Internal(#[from] anyhow::Error),
+    /// The token is valid, but the role or the tenants of the caller do not allow the request.
+    /// The answer is the 401 of [`AppError::unauthorized`], marked with [`CallerNotAllowed`] so
+    /// that `/alpha/v1` can tell it apart.
+    #[error("the caller is not allowed")]
+    NotAllowed,
 }
+
+/// Among the extensions of the answer of [`AppError::NotAllowed`].
+#[derive(Debug, Clone, Copy)]
+pub struct CallerNotAllowed;
 
 pub type AppResult<T> = Result<T, AppError>;
 
@@ -114,6 +123,11 @@ impl IntoResponse for AppError {
                     Json(legacy_error_body("InternalError", 500)),
                 )
                     .into_response()
+            }
+            Self::NotAllowed => {
+                let mut response = Self::unauthorized().into_response();
+                response.extensions_mut().insert(CallerNotAllowed);
+                response
             }
         }
     }

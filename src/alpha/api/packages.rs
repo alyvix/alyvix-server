@@ -92,7 +92,7 @@ async fn replace(db: &DatabaseConnection, tenant_id: i32, body: PackagesBody) ->
     get, path = "/super-admin/tenants/{tenant_id}/packages", tag = "packages", summary = "The allow list of the Python packages of a tenant",
     description = "With `Accept: text/plain` the list is a requirements file with hashes: each package as `name==version`, then one `--hash=sha256:` on a line.",
     params(("tenant_id" = i32, Path)),
-    responses((status = 200, content((PackageList = "application/json"), (String = "text/plain"))), (status = 401, body = ErrorBody), (status = 404, body = ErrorBody))
+    responses((status = 200, content((PackageList = "application/json"), (String = "text/plain"))), (status = 401, body = ErrorBody), (status = 403, body = ErrorBody), (status = 404, body = ErrorBody))
 )]
 pub async fn list_packages(_: RequireAdmin, ValidPath(path): ValidPath<TenantPath>, State(state): State<AppState>, headers: HeaderMap) -> ApiResult<Response> {
     Ok(answer(read(&state.db, path.tenant_id).await?, &headers))
@@ -103,7 +103,7 @@ pub async fn list_packages(_: RequireAdmin, ValidPath(path): ValidPath<TenantPat
     description = "The body is JSON, or with `Content-Type: text/plain` a requirements file with hashes as `pip-compile --generate-hashes` and `uv pip compile --generate-hashes` write it; a line that cannot be used is 422 with its number in the details. The answer follows `Accept`, as for `GET`. The test cases that are stored stay as they are; a run whose packages are no longer in the list fails with `package_not_allowed`.",
     params(("tenant_id" = i32, Path)),
     request_body(content((PackagesBody = "application/json"), (String = "text/plain"))),
-    responses((status = 200, content((PackageList = "application/json"), (String = "text/plain"))), (status = 401, body = ErrorBody), (status = 404, body = ErrorBody), (status = 422, body = ErrorBody))
+    responses((status = 200, content((PackageList = "application/json"), (String = "text/plain"))), (status = 401, body = ErrorBody), (status = 403, body = ErrorBody), (status = 404, body = ErrorBody), (status = 422, body = ErrorBody))
 )]
 pub async fn replace_packages(_: RequireAdmin, ValidPath(path): ValidPath<TenantPath>, State(state): State<AppState>, headers: HeaderMap, NewList(body): NewList) -> ApiResult<Response> {
     Ok(answer(replace(&state.db, path.tenant_id, body).await?, &headers))

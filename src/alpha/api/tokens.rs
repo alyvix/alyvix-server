@@ -83,7 +83,7 @@ async fn revoke(db: &impl ConnectionTrait, scope: Scope<'_>, token_id: i64) -> A
 #[utoipa::path(
     get, path = "/super-admin/tokens", tag = "tokens", summary = "List the personal access tokens of everybody, the newest first",
     params(Paging),
-    responses((status = 200, body = TokenPage), (status = 401, body = ErrorBody), (status = 403, description = "The request came with a personal access token (`user_required`)", body = ErrorBody))
+    responses((status = 200, body = TokenPage), (status = 401, body = ErrorBody), (status = 403, description = "The role or the tenants of the caller do not allow the request (`forbidden`), or the request came with a personal access token (`user_required`)", body = ErrorBody))
 )]
 pub async fn list_tokens(_: RequireAdmin, Caller(principal): Caller, ValidQuery(paging): ValidQuery<Paging>, State(state): State<AppState>) -> ApiResult<Json<TokenPage>> {
     user(&principal)?;
@@ -96,7 +96,7 @@ pub async fn list_tokens(_: RequireAdmin, Caller(principal): Caller, ValidQuery(
     request_body = TokenCreate,
     responses(
         (status = 201, body = TokenCreated), (status = 401, body = ErrorBody),
-        (status = 403, description = "The request came with a personal access token (`user_required`)", body = ErrorBody),
+        (status = 403, description = "The role or the tenants of the caller do not allow the request (`forbidden`), or the request came with a personal access token (`user_required`)", body = ErrorBody),
         (status = 422, description = "The body is not valid, no tenant has the id (`tenant_unknown`), or the role admin with a tenant (`role_not_allowed`)", body = ErrorBody)
     )
 )]
@@ -118,7 +118,7 @@ pub async fn revoke_token(_: RequireAdmin, Caller(principal): Caller, ValidPath(
 #[utoipa::path(
     get, path = "/{tenant_name}/tokens", tag = "tokens", summary = "List the personal access tokens that the user made for the tenant",
     params(("tenant_name" = String, Path), Paging),
-    responses((status = 200, body = TokenPage), (status = 401, body = ErrorBody), (status = 403, description = "The request came with a personal access token (`user_required`)", body = ErrorBody))
+    responses((status = 200, body = TokenPage), (status = 401, body = ErrorBody), (status = 403, description = "The role or the tenants of the caller do not allow the request (`forbidden`), or the request came with a personal access token (`user_required`)", body = ErrorBody))
 )]
 pub async fn list_own_tokens(scope: Tenant<Read>, Caller(principal): Caller, ValidQuery(paging): ValidQuery<Paging>, State(state): State<AppState>) -> ApiResult<Json<TokenPage>> {
     let own = Scope::Own { tenant_id: scope.tenant.id, user: user(&principal)? };
@@ -132,7 +132,7 @@ pub async fn list_own_tokens(scope: Tenant<Read>, Caller(principal): Caller, Val
     request_body = OwnTokenCreate,
     responses(
         (status = 201, body = TokenCreated), (status = 401, body = ErrorBody),
-        (status = 403, description = "The request came with a personal access token (`user_required`)", body = ErrorBody),
+        (status = 403, description = "The role or the tenants of the caller do not allow the request (`forbidden`), or the request came with a personal access token (`user_required`)", body = ErrorBody),
         (status = 422, description = "The body is not valid, or the role is above the one of the user (`role_not_allowed`)", body = ErrorBody)
     )
 )]

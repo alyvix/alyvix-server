@@ -213,6 +213,8 @@ async fn the_routes_answer_over_http_only_to_who_may_ask() {
     assert_eq!(refused(answer(server.request(Method::GET, "/alpha/v1/server", None)).await), (StatusCode::UNAUTHORIZED, "unauthorized".to_owned()));
     assert_eq!(refused(server.get("/alpha/v1/server", "not-a-token").await), (StatusCode::UNAUTHORIZED, "unauthorized".to_owned()));
     assert_eq!(refused(server.get("/alpha/v1/ours/nothing-here", &admin).await), (StatusCode::NOT_FOUND, "not_found".to_owned()));
+    // A tenant that does not exist is one that nobody may use, an administrator neither.
+    assert_eq!(refused(server.get("/alpha/v1/nowhere/testcases", &admin).await), (StatusCode::FORBIDDEN, "forbidden".to_owned()));
     assert_eq!(refused(answer(server.request(Method::DELETE, "/alpha/v1/ours/runs", Some(&admin))).await), (StatusCode::METHOD_NOT_ALLOWED, "method_not_allowed".to_owned()));
     // The other versions keep their own errors.
     let (status, body) = server.get("/v6/nothing-here", &admin).await;
@@ -224,7 +226,12 @@ async fn the_routes_answer_over_http_only_to_who_may_ask() {
     let (testcase, revision) = (created.1["id"].as_str().unwrap().to_owned(), created.1["head"]["id"].as_str().unwrap().to_owned());
     let (status, listed) = server.get("/alpha/v1/ours/testcases", &viewer).await;
     assert_eq!((status, listed["testcases"][0]["name"].as_str()), (StatusCode::OK, Some("portal_login")));
-    assert_eq!(refused(answer(server.request(Method::DELETE, &format!("/alpha/v1/ours/testcases/{testcase}"), Some(&viewer))).await).0, StatusCode::UNAUTHORIZED);
+    // Each item of the list is the test case as its own address gives it: with its head and its lease.
+    let (_, one) = server.get(&format!("/alpha/v1/ours/testcases/{testcase}"), &viewer).await;
+    assert!(one["head"]["id"] == revision.as_str() && one["lease"].is_null(), "{one}");
+    assert_eq!(listed["testcases"], json!([one]));
+    // A viewer is known: it is not told to sign in again, but that its role does not allow it.
+    assert_eq!(refused(answer(server.request(Method::DELETE, &format!("/alpha/v1/ours/testcases/{testcase}"), Some(&viewer))).await), (StatusCode::FORBIDDEN, "forbidden".to_owned()));
     // A request that is not valid says where.
     let (status, body) = server.get("/alpha/v1/ours/testcases?limit=0", &viewer).await;
     assert!(status == StatusCode::UNPROCESSABLE_ENTITY && body["code"] == "invalid_request" && body["details"].is_array(), "{body}");
@@ -238,29 +245,35 @@ async fn the_routes_answer_over_http_only_to_who_may_ask() {
     let uploaded = answer(server.request(Method::POST, "/alpha/v1/ours/runs", Some(&pipeline)).body(report_file(run))).await;
     assert_eq!((uploaded.0, uploaded.1["run_id"].as_str()), (StatusCode::CREATED, Some(run.to_string().as_str())), "{}", uploaded.1);
     assert_eq!(answer(server.request(Method::POST, "/alpha/v1/ours/runs", Some(&pipeline)).body(report_file(run))).await.0, StatusCode::OK);
-    assert_eq!(refused(answer(server.request(Method::POST, "/alpha/v1/others/runs", Some(&pipeline)).body(report_file(Uuid::new_v4()))).await).0, StatusCode::UNAUTHORIZED);
+    assert_eq!(refused(answer(server.request(Method::POST, "/alpha/v1/others/runs", Some(&pipeline)).body(report_file(Uuid::new_v4()))).await).0, StatusCode::FORBIDDEN);
     assert_eq!(refused(answer(server.request(Method::POST, "/alpha/v1/ours/runs", Some(&editor)).body("not a report")).await), (StatusCode::UNPROCESSABLE_ENTITY, "report_invalid".to_owned()));
 
-    // Every route of the tenant refuses who has no token, an editor of another tenant, and the
-    // token of the pipeline, which only uploads. The list is the one of the OpenAPI document.
+    // Every route of the tenant refuses who has no token (401), an editor of another tenant and
+    // the token of the pipeline, which only uploads (403). The list is the one of the OpenAPI
+    // document.
     let routes = tenant_routes(&testcase, &revision, &run.to_string());
     let document = serde_json::to_value(AlphaApi::openapi()).unwrap();
     let documented: usize = document["paths"].as_object().unwrap().iter().filter(|(path, _)| path.starts_with("/{tenant_name}/")).map(|(_, methods)| methods.as_object().unwrap().len()).sum();
     assert_eq!(routes.len(), documented);
     for (method, path) in &routes {
         let path = format!("/alpha/v1/ours{path}");
-        for token in [None, Some(stranger.as_str()), Some(pipeline.as_str())] {
+        for (token, expected) in [(None, (StatusCode::UNAUTHORIZED, "unauthorized")), (Some(stranger.as_str()), (StatusCode::FORBIDDEN, "forbidden")), (Some(pipeline.as_str()), (StatusCode::FORBIDDEN, "forbidden"))] {
             if token == Some(pipeline.as_str()) && (method, path.as_str()) == (&Method::POST, "/alpha/v1/ours/runs") {
                 continue;
             }
             let refusal = refused(answer(server.request(method.clone(), &path, token)).await);
-            assert_eq!(refusal, (StatusCode::UNAUTHORIZED, "unauthorized".to_owned()), "{method} {path} with {token:?}");
+            assert_eq!(refusal, (expected.0, expected.1.to_owned()), "{method} {path} with {token:?}");
         }
     }
     // A viewer changes nothing.
     for (method, path) in routes.iter().filter(|(method, path)| *method != Method::GET && !path.starts_with("/tokens")) {
         let refusal = refused(answer(server.request(method.clone(), &format!("/alpha/v1/ours{path}"), Some(&viewer))).await);
-        assert_eq!(refusal, (StatusCode::UNAUTHORIZED, "unauthorized".to_owned()), "{method} {path} with a viewer");
+        assert_eq!(refusal, (StatusCode::FORBIDDEN, "forbidden".to_owned()), "{method} {path} with a viewer");
+    }
+    // The other versions answer the same callers as before, byte for byte.
+    for token in [&stranger, &viewer] {
+        let old = server.request(Method::POST, "/v6/ours/testcases", Some(token)).json(&json!({"name": "x", "filename": "x.alyvix"})).send().await.unwrap();
+        assert_eq!((old.status(), old.text().await.unwrap()), (StatusCode::UNAUTHORIZED, r#"{"result":"unauthorized"}"#.to_owned()));
     }
 
     // The run of the pipeline, as a viewer reads it.
@@ -301,7 +314,7 @@ async fn the_routes_answer_over_http_only_to_who_may_ask() {
     assert_eq!(server.get("/api_versions", &viewer).await.0, StatusCode::OK);
     assert_eq!(server.get("/api_versions", &robot).await.0, StatusCode::UNAUTHORIZED);
     assert_eq!(refused(server.get("/alpha/v1/super-admin/tokens", &robot).await), (StatusCode::FORBIDDEN, "user_required".to_owned()));
-    assert_eq!(refused(server.get("/alpha/v1/super-admin/tokens", &editor).await).0, StatusCode::UNAUTHORIZED);
+    assert_eq!(refused(server.get("/alpha/v1/super-admin/tokens", &editor).await), (StatusCode::FORBIDDEN, "forbidden".to_owned()));
     // A user makes and sees the own tokens; a revoked token is refused at once.
     let own = answer(server.request(Method::POST, "/alpha/v1/ours/tokens", Some(&viewer)).json(&json!({"name": "my laptop", "role": "viewer"}))).await;
     assert_eq!((own.0, own.1["created_by"].as_str()), (StatusCode::CREATED, Some("vera")));
@@ -315,7 +328,7 @@ async fn the_routes_answer_over_http_only_to_who_may_ask() {
     let claims = |audience: &str| json!({"iss": ISSUER, "aud": audience, "exp": jsonwebtoken::get_current_timestamp() + 600, "preferred_username": "paolo", "groups": ["alyvix-editors"], "alyvix_tenants": ["ours"]});
     let signed_in = signed(&provider_key, Some("k1"), &claims(AUDIENCE));
     assert_eq!(server.get("/alpha/v1/ours/testcases", &signed_in).await.0, StatusCode::OK);
-    assert_eq!(refused(server.get("/alpha/v1/others/testcases", &signed_in).await).0, StatusCode::UNAUTHORIZED);
+    assert_eq!(refused(server.get("/alpha/v1/others/testcases", &signed_in).await).0, StatusCode::FORBIDDEN);
     assert_eq!(server.get("/api_versions", &signed_in).await.0, StatusCode::UNAUTHORIZED);
     assert_eq!(refused(server.get("/alpha/v1/ours/testcases", &signed(&provider_key, Some("k1"), &claims("another-client"))).await).0, StatusCode::UNAUTHORIZED);
 
@@ -348,14 +361,14 @@ async fn parameters_secrets_files_and_packages_answer_over_http_and_no_secret_co
     let put = |token: &str, body: Value| server.request(Method::PUT, "/alpha/v1/ours/parameters", Some(token)).json(&body);
     assert_eq!(answer(put(&editor, json!({"parameters": {"city": "Rome", "retries": 3}}))).await.0, StatusCode::NO_CONTENT);
     assert_eq!(server.get("/alpha/v1/ours/parameters", &viewer).await, (StatusCode::OK, json!({"parameters": {"city": "Rome", "retries": 3}})));
-    assert_eq!(refused(answer(put(&viewer, json!({"parameters": {}}))).await).0, StatusCode::UNAUTHORIZED);
+    assert_eq!(refused(answer(put(&viewer, json!({"parameters": {}}))).await).0, StatusCode::FORBIDDEN);
     assert_eq!(refused(answer(put(&editor, json!({"parameters": {"big": "x".repeat(64 * 1024)}}))).await), (StatusCode::UNPROCESSABLE_ENTITY, "invalid_request".to_owned()));
     assert_eq!(server.get("/alpha/v1/others/parameters", &admin).await, (StatusCode::OK, json!({"parameters": {}})));
 
     // A viewer does not even see the names of the secrets. A body that is not valid is refused
     // without being quoted; a valid one needs the orchestrator, which is not there. No answer
     // holds a value.
-    assert_eq!(refused(server.get("/alpha/v1/ours/secrets", &viewer).await).0, StatusCode::UNAUTHORIZED);
+    assert_eq!(refused(server.get("/alpha/v1/ours/secrets", &viewer).await).0, StatusCode::FORBIDDEN);
     let secret = |body: &str| server.request(Method::PUT, "/alpha/v1/ours/secrets/password", Some(&editor)).header(header::CONTENT_TYPE, "application/json").body(body.to_owned());
     let long = format!(r#"{{"value": "s3cret{}"}}"#, "x".repeat(8192));
     for body in [r#"{"value": "s3cret", "other": 1}"#, r#"{"value": ""}"#, "s3cret", long.as_str()] {
@@ -374,7 +387,7 @@ async fn parameters_secrets_files_and_packages_answer_over_http_and_no_secret_co
     let stored = &listed["files"][0];
     assert_eq!((status, stored["name"].as_str(), stored["file_name"].as_str(), stored["size_bytes"].as_i64()), (StatusCode::OK, Some("customers"), Some("customers.csv"), Some(7)));
     assert!(stored["sha256"].as_str().is_some_and(|sha256| sha256.len() == 64) && !listed.to_string().contains("id;name"), "{listed}");
-    assert_eq!(refused(server.get("/alpha/v1/ours/files", &viewer).await).0, StatusCode::UNAUTHORIZED);
+    assert_eq!(refused(server.get("/alpha/v1/ours/files", &viewer).await).0, StatusCode::FORBIDDEN);
     assert_eq!(server.get("/alpha/v1/others/files", &admin).await, (StatusCode::OK, json!({"files": []})));
     // A file over 10 MiB, a file name that is a path, an empty file and no file name are refused.
     let largest = 10 * 1024 * 1024;
@@ -390,7 +403,7 @@ async fn parameters_secrets_files_and_packages_answer_over_http_and_no_secret_co
     // Only an administrator sets the allow list of a tenant, which then decides what a test case may ask for.
     let packages = format!("/alpha/v1/super-admin/tenants/{}/packages", server.ours);
     let list = json!({"packages": [{"name": "NumPy", "version": "2.0.0", "hashes": ["ab".repeat(32)]}]});
-    assert_eq!(refused(answer(server.request(Method::PUT, &packages, Some(&editor)).json(&list)).await).0, StatusCode::UNAUTHORIZED);
+    assert_eq!(refused(answer(server.request(Method::PUT, &packages, Some(&editor)).json(&list)).await).0, StatusCode::FORBIDDEN);
     let (status, stored) = answer(server.request(Method::PUT, &packages, Some(&admin)).json(&list)).await;
     assert_eq!((status, stored["packages"][0]["name"].as_str()), (StatusCode::OK, Some("numpy")));
     assert_eq!(server.get(&packages, &admin).await.1, stored);

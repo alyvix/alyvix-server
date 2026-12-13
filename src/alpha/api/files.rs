@@ -44,7 +44,7 @@ async fn store(db: &DatabaseConnection, tenant_id: i32, name: ParameterName, fil
 #[utoipa::path(
     get, path = "/{tenant_name}/files", tag = "parameters", summary = "The files of the tenant, without their content",
     params(("tenant_name" = String, Path)),
-    responses((status = 200, body = FileList), (status = 401, body = ErrorBody))
+    responses((status = 200, body = FileList), (status = 401, body = ErrorBody), (status = 403, body = ErrorBody))
 )]
 pub async fn list_files(scope: Tenant<Write>, State(state): State<AppState>) -> ApiResult<Json<FileList>> {
     Ok(Json(FileList { files: files::list(&state.db, scope.tenant.id).await?.into_iter().map(Into::into).collect() }))
@@ -55,7 +55,7 @@ pub async fn list_files(scope: Tenant<Write>, State(state): State<AppState>) -> 
     params(("tenant_name" = String, Path), ("name" = String, Path), FileUpload),
     request_body(content = Vec<u8>, content_type = "application/octet-stream", description = "The bytes of the file, 1 byte to 10 MiB"),
     responses(
-        (status = 204), (status = 401, body = ErrorBody), (status = 413, body = ErrorBody),
+        (status = 204), (status = 401, body = ErrorBody), (status = 403, body = ErrorBody), (status = 413, body = ErrorBody),
         (status = 422, description = "The name, the file name or the file is not valid; or the tenant has 100 files already (`too_many_files`), or its files would take more than 64 MiB (`files_too_large`)", body = ErrorBody)
     )
 )]
@@ -67,7 +67,7 @@ pub async fn put_file(scope: Tenant<Write>, ValidPath(path): ValidPath<FilePath>
 #[utoipa::path(
     delete, path = "/{tenant_name}/files/{name}", tag = "parameters", summary = "Delete a file of the tenant",
     params(("tenant_name" = String, Path), ("name" = String, Path)),
-    responses((status = 204), (status = 401, body = ErrorBody), (status = 404, body = ErrorBody), (status = 422, body = ErrorBody))
+    responses((status = 204), (status = 401, body = ErrorBody), (status = 403, body = ErrorBody), (status = 404, body = ErrorBody), (status = 422, body = ErrorBody))
 )]
 pub async fn delete_file(scope: Tenant<Write>, ValidPath(path): ValidPath<FilePath>, State(state): State<AppState>) -> ApiResult<StatusCode> {
     if files::delete(&state.db, scope.tenant.id, &path.name.into_inner()).await? { Ok(StatusCode::NO_CONTENT) } else { Err(ApiError::not_found()) }

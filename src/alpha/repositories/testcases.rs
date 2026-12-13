@@ -5,6 +5,8 @@
 //! tenant: a test case of another tenant, or a deleted one, is not found ([`owned`] alone finds a
 //! deleted one).
 
+use std::collections::HashMap;
+
 use chrono::{DateTime, Utc};
 use sea_orm::sea_query::{Expr, OnConflict, Query, SelectStatement};
 use sea_orm::{
@@ -130,6 +132,19 @@ pub async fn list(db: &impl ConnectionTrait, tenant_id: i32, offset: u64, limit:
         .limit(limit)
         .all(db)
         .await
+}
+
+/// The head revisions and the leases that have not ended of test cases of a list, by the id of
+/// the test case: two queries for a whole page.
+pub async fn heads_and_leases(db: &impl ConnectionTrait, listed: &[testcases::Model]) -> Result<(HashMap<Uuid, Revision>, HashMap<Uuid, edit_leases::Model>), DbErr> {
+    let head_ids = listed.iter().filter_map(|testcase| testcase.head_revision_id);
+    let heads = without_content(testcase_revisions::Entity::find().filter(testcase_revisions::Column::Id.is_in(head_ids))).all(db).await?;
+    let leases = edit_leases::Entity::find()
+        .filter(edit_leases::Column::TestcaseId.is_in(listed.iter().map(|testcase| testcase.id)))
+        .filter(edit_leases::Column::ExpiresAt.gt(Utc::now()))
+        .all(db)
+        .await?;
+    Ok((heads.into_iter().map(|head| (head.testcase_id, head)).collect(), leases.into_iter().map(|lease| (lease.testcase_id, lease)).collect()))
 }
 
 /// Stores a revision made in an editor. Nothing is read back: the database would send the file.

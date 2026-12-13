@@ -247,7 +247,7 @@ async fn upload(db: &DatabaseConnection, tenant_id: i32, server_id: &str, bytes:
 #[utoipa::path(
     get, path = "/{tenant_name}/runs", tag = "runs", summary = "List the runs of the tenant, the newest first",
     params(("tenant_name" = String, Path), RunQuery),
-    responses((status = 200, body = RunPage), (status = 401, body = ErrorBody), (status = 422, body = ErrorBody))
+    responses((status = 200, body = RunPage), (status = 401, body = ErrorBody), (status = 403, body = ErrorBody), (status = 422, body = ErrorBody))
 )]
 pub async fn list_runs(scope: Tenant<Read>, ValidQuery(query): ValidQuery<RunQuery>, State(state): State<AppState>) -> ApiResult<Json<RunPage>> {
     let (filter, paging) = query.split();
@@ -264,7 +264,7 @@ pub async fn list_runs(scope: Tenant<Read>, ValidQuery(query): ValidQuery<RunQue
     responses(
         (status = 201, description = "The run is stored", body = RunUploaded),
         (status = 200, description = "The tenant has the run already: nothing changed", body = RunUploaded),
-        (status = 401, body = ErrorBody),
+        (status = 401, body = ErrorBody), (status = 403, body = ErrorBody),
         (status = 409, description = "A run with the identifier of the report is stored already, not in this tenant (`run_exists`)", body = ErrorBody),
         (status = 413, body = ErrorBody),
         (status = 422, description = "The report is not valid or cannot be true (`report_invalid`), or the tenant has no test case with its identifier (`testcase_unknown`)", body = ErrorBody)
@@ -279,7 +279,7 @@ pub async fn upload_run(scope: Tenant<Upload>, State(state): State<AppState>, by
 #[utoipa::path(
     get, path = "/{tenant_name}/runs/{run_id}", tag = "runs", summary = "A run, its artifacts and a page of its spans",
     params(("tenant_name" = String, Path), ("run_id" = Uuid, Path), Paging),
-    responses((status = 200, body = RunInfo), (status = 401, body = ErrorBody), (status = 404, body = ErrorBody), (status = 422, body = ErrorBody))
+    responses((status = 200, body = RunInfo), (status = 401, body = ErrorBody), (status = 403, body = ErrorBody), (status = 404, body = ErrorBody), (status = 422, body = ErrorBody))
 )]
 pub async fn read_run(scope: Tenant<Read>, ValidPath(path): ValidPath<RunPath>, ValidQuery(paging): ValidQuery<Paging>, State(state): State<AppState>) -> ApiResult<Json<RunInfo>> {
     Ok(Json(read(&state.db, scope.tenant.id, path.run_id, &paging).await?))
@@ -288,7 +288,7 @@ pub async fn read_run(scope: Tenant<Read>, ValidPath(path): ValidPath<RunPath>, 
 #[utoipa::path(
     get, path = "/{tenant_name}/runs/{run_id}/values", tag = "runs", summary = "The values of a run, in its order",
     params(("tenant_name" = String, Path), ("run_id" = Uuid, Path), Paging),
-    responses((status = 200, body = ValuePage), (status = 401, body = ErrorBody), (status = 404, body = ErrorBody), (status = 422, body = ErrorBody))
+    responses((status = 200, body = ValuePage), (status = 401, body = ErrorBody), (status = 403, body = ErrorBody), (status = 404, body = ErrorBody), (status = 422, body = ErrorBody))
 )]
 pub async fn list_values(scope: Tenant<Read>, ValidPath(path): ValidPath<RunPath>, ValidQuery(paging): ValidQuery<Paging>, State(state): State<AppState>) -> ApiResult<Json<ValuePage>> {
     Ok(Json(read_values(&state.db, scope.tenant.id, path.run_id, &paging).await?))
@@ -303,7 +303,7 @@ pub async fn list_values(scope: Tenant<Read>, ValidPath(path): ValidPath<RunPath
     responses(
         (status = 200, description = "The picture; ETag is its identity", content((Vec<u8> = "image/webp"), (Vec<u8> = "image/png"))),
         (status = 304, description = "The picture has the tag of If-None-Match"),
-        (status = 401, body = ErrorBody), (status = 404, body = ErrorBody), (status = 422, body = ErrorBody)
+        (status = 401, body = ErrorBody), (status = 403, body = ErrorBody), (status = 404, body = ErrorBody), (status = 422, body = ErrorBody)
     )
 )]
 pub async fn read_screenshot(
@@ -325,7 +325,7 @@ pub async fn read_screenshot(
     responses(
         (status = 200, description = "The artifact, with its media type", body = Vec<u8>, content_type = "application/octet-stream"),
         (status = 206, description = "The range of Range, with Content-Range", body = Vec<u8>, content_type = "application/octet-stream"),
-        (status = 401, body = ErrorBody), (status = 404, body = ErrorBody),
+        (status = 401, body = ErrorBody), (status = 403, body = ErrorBody), (status = 404, body = ErrorBody),
         (status = 416, description = "The range is outside the artifact (`range_not_satisfiable`)", body = ErrorBody),
         (status = 422, body = ErrorBody)
     )

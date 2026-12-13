@@ -133,7 +133,7 @@ fn queued(asked: Asked) -> ApiResult<StatusCode> {
 #[utoipa::path(
     get, path = "/{tenant_name}/schedules", tag = "schedules", summary = "List the schedules of the tenant, the oldest first",
     params(("tenant_name" = String, Path), Paging),
-    responses((status = 200, body = SchedulePage), (status = 401, body = ErrorBody), (status = 422, body = ErrorBody))
+    responses((status = 200, body = SchedulePage), (status = 401, body = ErrorBody), (status = 403, body = ErrorBody), (status = 422, body = ErrorBody))
 )]
 pub async fn list_schedules(scope: Tenant<Write>, ValidQuery(paging): ValidQuery<Paging>, State(state): State<AppState>) -> ApiResult<Json<SchedulePage>> {
     let rows = schedules::list(&state.db, scope.tenant.id, paging.offset(), paging.rows()).await?;
@@ -146,7 +146,7 @@ pub async fn list_schedules(scope: Tenant<Write>, ValidQuery(paging): ValidQuery
     params(("tenant_name" = String, Path)),
     request_body = ScheduleBody,
     responses(
-        (status = 201, description = "The schedule, and what may go wrong with its runs", body = ScheduleSaved), (status = 401, body = ErrorBody),
+        (status = 201, description = "The schedule, and what may go wrong with its runs", body = ScheduleSaved), (status = 401, body = ErrorBody), (status = 403, body = ErrorBody),
         (status = 422, description = "The body is not valid, or the test case, the revision or the timeperiod is not of the tenant", body = ErrorBody)
     )
 )]
@@ -160,7 +160,7 @@ pub async fn create_schedule(scope: Tenant<Write>, State(state): State<AppState>
     params(("tenant_name" = String, Path), ("schedule_id" = i64, Path)),
     request_body = ScheduleBody,
     responses(
-        (status = 200, description = "The schedule, and what may go wrong with its runs", body = ScheduleSaved), (status = 401, body = ErrorBody), (status = 404, body = ErrorBody),
+        (status = 200, description = "The schedule, and what may go wrong with its runs", body = ScheduleSaved), (status = 401, body = ErrorBody), (status = 403, body = ErrorBody), (status = 404, body = ErrorBody),
         (status = 422, description = "The body is not valid, or the test case, the revision or the timeperiod is not of the tenant", body = ErrorBody)
     )
 )]
@@ -172,7 +172,7 @@ pub async fn update_schedule(scope: Tenant<Write>, ValidPath(path): ValidPath<Sc
 #[utoipa::path(
     delete, path = "/{tenant_name}/schedules/{schedule_id}", tag = "schedules", summary = "Delete a schedule; its runs stay",
     params(("tenant_name" = String, Path), ("schedule_id" = i64, Path)),
-    responses((status = 204), (status = 401, body = ErrorBody), (status = 404, body = ErrorBody))
+    responses((status = 204), (status = 401, body = ErrorBody), (status = 403, body = ErrorBody), (status = 404, body = ErrorBody))
 )]
 pub async fn delete_schedule(scope: Tenant<Write>, ValidPath(path): ValidPath<SchedulePath>, State(state): State<AppState>) -> ApiResult<StatusCode> {
     if schedules::delete(&state.db, scope.tenant.id, path.schedule_id).await? { Ok(StatusCode::NO_CONTENT) } else { Err(ApiError::not_found()) }
@@ -182,7 +182,7 @@ pub async fn delete_schedule(scope: Tenant<Write>, ValidPath(path): ValidPath<Sc
     post, path = "/{tenant_name}/schedules/{schedule_id}/run-now", tag = "schedules", summary = "Run what a schedule runs once, now, with the trigger manual",
     params(("tenant_name" = String, Path), ("schedule_id" = i64, Path)),
     responses(
-        (status = 202, description = "The run is in the queue of the scheduler"), (status = 401, body = ErrorBody), (status = 404, body = ErrorBody),
+        (status = 202, description = "The run is in the queue of the scheduler"), (status = 401, body = ErrorBody), (status = 403, body = ErrorBody), (status = 404, body = ErrorBody),
         (status = 409, description = "The test case of the schedule is deleted or has no revision (`testcase_unavailable`)", body = ErrorBody),
         (status = 503, description = "Too many runs wait already (`queue_full`)", body = ErrorBody)
     )
@@ -195,7 +195,7 @@ pub async fn run_schedule_now(scope: Tenant<Write>, ValidPath(path): ValidPath<S
 #[utoipa::path(
     get, path = "/{tenant_name}/locations", tag = "schedules", summary = "The locations that a schedule of the tenant can ask for",
     params(("tenant_name" = String, Path)),
-    responses((status = 200, body = LocationList), (status = 401, body = ErrorBody))
+    responses((status = 200, body = LocationList), (status = 401, body = ErrorBody), (status = 403, body = ErrorBody))
 )]
 pub async fn list_locations(scope: Tenant<Write>, State(state): State<AppState>) -> ApiResult<Json<LocationList>> {
     let capacity = state.orchestrator.alpha_capacity().await?;

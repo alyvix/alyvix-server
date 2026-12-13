@@ -325,7 +325,7 @@ async fn tenant_name(parts: &mut Parts, state: &AppState) -> Result<String, AppE
 async fn load_tenant(state: &AppState, name: &str) -> Result<tenants::Model, AppError> {
     repositories::tenants::by_name(&state.db, name)
         .await?
-        .ok_or_else(AppError::unauthorized)
+        .ok_or(AppError::NotAllowed)
 }
 
 pub trait AccessLevel {
@@ -354,8 +354,8 @@ impl AccessLevel for Upload {
     const ACCESS: TenantAccess = TenantAccess::Upload;
 }
 
-/// The tenant of the route, once `A` access is authorized; an unknown tenant is reported as
-/// unauthorized.
+/// The tenant of the route, once `A` access is authorized; an unknown tenant is refused as one
+/// that the caller may not use.
 pub struct Tenant<A> {
     pub tenant: tenants::Model,
     access: PhantomData<A>,

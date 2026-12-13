@@ -111,6 +111,17 @@ async fn read(db: &impl ConnectionTrait, tenant_id: i32, testcase_id: Uuid) -> A
     Ok(TestcaseInfo { testcase: testcase.into(), head: head.map(Into::into), lease: lease.map(Into::into) })
 }
 
+/// A page of the test cases of the tenant, each as [`read`] gives it.
+async fn list(db: &impl ConnectionTrait, tenant_id: i32, paging: &Paging) -> ApiResult<TestcasePage> {
+    let (page, next_offset) = paging.cut(testcases::list(db, tenant_id, paging.offset(), paging.rows()).await?);
+    let (mut heads, mut leases) = testcases::heads_and_leases(db, &page).await?;
+    let testcases = page
+        .into_iter()
+        .map(|testcase| TestcaseInfo { head: heads.remove(&testcase.id).map(Into::into), lease: leases.remove(&testcase.id).map(Into::into), testcase: testcase.into() })
+        .collect();
+    Ok(TestcasePage { testcases, next_offset })
+}
+
 async fn save(db: &DatabaseConnection, tenant_id: i32, testcase_id: Uuid, headers: &HeaderMap, bytes: Bytes) -> ApiResult<RevisionInfo> {
     let based_on = based_on(headers)?;
     let (archive_id, new) = read_archive(bytes).await?;
@@ -136,12 +147,10 @@ async fn take_lease(db: &DatabaseConnection, tenant_id: i32, testcase_id: Uuid, 
 #[utoipa::path(
     get, path = "/{tenant_name}/testcases", tag = "testcases", summary = "List the test cases of the tenant, by name",
     params(("tenant_name" = String, Path), Paging),
-    responses((status = 200, body = TestcasePage), (status = 401, body = ErrorBody), (status = 422, body = ErrorBody))
+    responses((status = 200, body = TestcasePage), (status = 401, body = ErrorBody), (status = 403, body = ErrorBody), (status = 422, body = ErrorBody))
 )]
 pub async fn list_testcases(scope: Tenant<Read>, ValidQuery(paging): ValidQuery<Paging>, State(state): State<AppState>) -> ApiResult<Json<TestcasePage>> {
-    let rows = testcases::list(&state.db, scope.tenant.id, paging.offset(), paging.rows()).await?;
-    let (page, next_offset) = paging.cut(rows);
-    Ok(Json(TestcasePage { testcases: page.into_iter().map(Into::into).collect(), next_offset }))
+    Ok(Json(list(&state.db, scope.tenant.id, &paging).await?))
 }
 
 #[utoipa::path(
@@ -149,7 +158,7 @@ pub async fn list_testcases(scope: Tenant<Read>, ValidQuery(paging): ValidQuery<
     params(("tenant_name" = String, Path), TestcaseCreate),
     request_body(content = Vec<u8>, content_type = "application/vnd.alyvix.testcase+zip", description = "The .alyvix file, at most 64 MiB"),
     responses(
-        (status = 201, body = TestcaseInfo), (status = 401, body = ErrorBody),
+        (status = 201, body = TestcaseInfo), (status = 401, body = ErrorBody), (status = 403, body = ErrorBody),
         (status = 409, description = "The name is taken (`name_taken`), or a test case has the identifier of the file (`testcase_exists`)", body = ErrorBody),
         (status = 413, body = ErrorBody),
         (status = 422, description = "The name or the file is not valid, or its requirements.txt asks for packages that the allow list of the tenant does not have (`package_not_allowed`, `requirements_invalid`): the details name them", body = ErrorBody)
@@ -162,7 +171,7 @@ pub async fn create_testcase(scope: Tenant<Write>, ValidQuery(query): ValidQuery
 #[utoipa::path(
     get, path = "/{tenant_name}/testcases/{testcase_id}", tag = "testcases", summary = "A test case, its head revision and who is editing it",
     params(("tenant_name" = String, Path), ("testcase_id" = Uuid, Path)),
-    responses((status = 200, body = TestcaseInfo), (status = 401, body = ErrorBody), (status = 404, body = ErrorBody))
+    responses((status = 200, body = TestcaseInfo), (status = 401, body = ErrorBody), (status = 403, body = ErrorBody), (status = 404, body = ErrorBody))
 )]
 pub async fn read_testcase(scope: Tenant<Read>, ValidPath(path): ValidPath<TestcasePath>, State(state): State<AppState>) -> ApiResult<Json<TestcaseInfo>> {
     Ok(Json(read(&state.db, scope.tenant.id, path.testcase_id).await?))
@@ -173,7 +182,7 @@ pub async fn read_testcase(scope: Tenant<Read>, ValidPath(path): ValidPath<Testc
     params(("tenant_name" = String, Path), ("testcase_id" = Uuid, Path)),
     request_body = TestcaseRename,
     responses(
-        (status = 200, body = TestcaseListed), (status = 401, body = ErrorBody), (status = 404, body = ErrorBody),
+        (status = 200, body = TestcaseListed), (status = 401, body = ErrorBody), (status = 403, body = ErrorBody), (status = 404, body = ErrorBody),
         (status = 409, description = "The tenant has another test case with the name (`name_taken`)", body = ErrorBody),
         (status = 422, body = ErrorBody)
     )
@@ -186,7 +195,7 @@ pub async fn rename_testcase(scope: Tenant<Write>, ValidPath(path): ValidPath<Te
 #[utoipa::path(
     delete, path = "/{tenant_name}/testcases/{testcase_id}", tag = "testcases", summary = "Delete a test case; its revisions and runs stay, and its name is free again",
     params(("tenant_name" = String, Path), ("testcase_id" = Uuid, Path)),
-    responses((status = 204), (status = 401, body = ErrorBody), (status = 404, body = ErrorBody))
+    responses((status = 204), (status = 401, body = ErrorBody), (status = 403, body = ErrorBody), (status = 404, body = ErrorBody))
 )]
 pub async fn delete_testcase(scope: Tenant<Write>, ValidPath(path): ValidPath<TestcasePath>, State(state): State<AppState>) -> ApiResult<StatusCode> {
     if testcases::delete(&state.db, scope.tenant.id, path.testcase_id).await? { Ok(StatusCode::NO_CONTENT) } else { Err(ApiError::not_found()) }
@@ -195,7 +204,7 @@ pub async fn delete_testcase(scope: Tenant<Write>, ValidPath(path): ValidPath<Te
 #[utoipa::path(
     get, path = "/{tenant_name}/testcases/{testcase_id}/revisions", tag = "testcases", summary = "The revisions of a test case, the newest first",
     params(("tenant_name" = String, Path), ("testcase_id" = Uuid, Path), Paging),
-    responses((status = 200, body = RevisionPage), (status = 401, body = ErrorBody), (status = 404, body = ErrorBody), (status = 422, body = ErrorBody))
+    responses((status = 200, body = RevisionPage), (status = 401, body = ErrorBody), (status = 403, body = ErrorBody), (status = 404, body = ErrorBody), (status = 422, body = ErrorBody))
 )]
 pub async fn list_revisions(scope: Tenant<Read>, ValidPath(path): ValidPath<TestcasePath>, ValidQuery(paging): ValidQuery<Paging>, State(state): State<AppState>) -> ApiResult<Json<RevisionPage>> {
     let rows = testcases::revisions(&state.db, scope.tenant.id, path.testcase_id, paging.offset(), paging.rows()).await?.ok_or_else(ApiError::not_found)?;
@@ -206,7 +215,7 @@ pub async fn list_revisions(scope: Tenant<Read>, ValidPath(path): ValidPath<Test
 #[utoipa::path(
     get, path = "/{tenant_name}/testcases/{testcase_id}/revisions/{revision_id}", tag = "testcases", summary = "What a revision is, without its file and its graph",
     params(("tenant_name" = String, Path), ("testcase_id" = Uuid, Path), ("revision_id" = Uuid, Path)),
-    responses((status = 200, body = RevisionInfo), (status = 401, body = ErrorBody), (status = 404, body = ErrorBody))
+    responses((status = 200, body = RevisionInfo), (status = 401, body = ErrorBody), (status = 403, body = ErrorBody), (status = 404, body = ErrorBody))
 )]
 pub async fn read_revision(scope: Tenant<Read>, ValidPath(path): ValidPath<RevisionPath>, State(state): State<AppState>) -> ApiResult<Json<RevisionInfo>> {
     let revision = testcases::revision(&state.db, scope.tenant.id, path.testcase_id, path.revision_id).await?.ok_or_else(ApiError::not_found)?;
@@ -218,7 +227,7 @@ pub async fn read_revision(scope: Tenant<Read>, ValidPath(path): ValidPath<Revis
     params(("tenant_name" = String, Path), ("testcase_id" = Uuid, Path), ("revision_id" = Uuid, Path)),
     responses(
         (status = 200, body = Vec<u8>, content_type = "application/vnd.alyvix.testcase+zip", description = "The .alyvix file; its name is the name of the test case"),
-        (status = 401, body = ErrorBody), (status = 404, body = ErrorBody)
+        (status = 401, body = ErrorBody), (status = 403, body = ErrorBody), (status = 404, body = ErrorBody)
     )
 )]
 pub async fn read_archive_file(scope: Tenant<Read>, ValidPath(path): ValidPath<RevisionPath>, State(state): State<AppState>) -> ApiResult<([(header::HeaderName, HeaderValue); 1], Vec<u8>)> {
@@ -229,7 +238,7 @@ pub async fn read_archive_file(scope: Tenant<Read>, ValidPath(path): ValidPath<R
 #[utoipa::path(
     get, path = "/{tenant_name}/testcases/{testcase_id}/revisions/{revision_id}/graph", tag = "testcases", summary = "The graph of a revision: testcase.json and layout.json",
     params(("tenant_name" = String, Path), ("testcase_id" = Uuid, Path), ("revision_id" = Uuid, Path)),
-    responses((status = 200, body = Object, description = "`{\"testcase\": ..., \"layout\": ...}`"), (status = 401, body = ErrorBody), (status = 404, body = ErrorBody))
+    responses((status = 200, body = Object, description = "`{\"testcase\": ..., \"layout\": ...}`"), (status = 401, body = ErrorBody), (status = 403, body = ErrorBody), (status = 404, body = ErrorBody))
 )]
 pub async fn read_graph(scope: Tenant<Read>, ValidPath(path): ValidPath<RevisionPath>, State(state): State<AppState>) -> ApiResult<Json<Value>> {
     let graph = testcases::graph(&state.db, scope.tenant.id, path.testcase_id, path.revision_id).await?.ok_or_else(ApiError::not_found)?;
@@ -245,7 +254,7 @@ pub async fn read_graph(scope: Tenant<Read>, ValidPath(path): ValidPath<Revision
     request_body(content = Vec<u8>, content_type = "application/vnd.alyvix.testcase+zip", description = "The .alyvix file, at most 64 MiB"),
     responses(
         (status = 200, description = "The head revision: a new one, or the one with the same content", body = RevisionInfo),
-        (status = 401, body = ErrorBody), (status = 404, body = ErrorBody),
+        (status = 401, body = ErrorBody), (status = 403, body = ErrorBody), (status = 404, body = ErrorBody),
         (status = 412, description = "The head is not the revision of If-Match: someone else saved in the meantime (`head_changed`)", body = ErrorBody),
         (status = 413, body = ErrorBody),
         (status = 422, description = "The file is not valid, of another test case, or its requirements.txt asks for packages that the allow list of the tenant does not have (`package_not_allowed`, `requirements_invalid`): the details name them", body = ErrorBody),
@@ -261,7 +270,7 @@ pub async fn save_head(scope: Tenant<Write>, ValidPath(path): ValidPath<Testcase
     params(("tenant_name" = String, Path), ("testcase_id" = Uuid, Path)),
     request_body = LeaseTake,
     responses(
-        (status = 200, body = LeaseInfo), (status = 401, body = ErrorBody), (status = 404, body = ErrorBody),
+        (status = 200, body = LeaseInfo), (status = 401, body = ErrorBody), (status = 403, body = ErrorBody), (status = 404, body = ErrorBody),
         (status = 409, description = "Another editor holds the lease (`lease_held`): the message says who", body = ErrorBody),
         (status = 422, body = ErrorBody)
     )
@@ -273,7 +282,7 @@ pub async fn put_lease(scope: Tenant<Write>, ValidPath(path): ValidPath<Testcase
 #[utoipa::path(
     delete, path = "/{tenant_name}/testcases/{testcase_id}/lease", tag = "testcases", summary = "End the editing lease of the editor; a lease of another editor stays",
     params(("tenant_name" = String, Path), ("testcase_id" = Uuid, Path), LeaseRelease),
-    responses((status = 204), (status = 401, body = ErrorBody), (status = 404, body = ErrorBody), (status = 422, body = ErrorBody))
+    responses((status = 204), (status = 401, body = ErrorBody), (status = 403, body = ErrorBody), (status = 404, body = ErrorBody), (status = 422, body = ErrorBody))
 )]
 pub async fn delete_lease(scope: Tenant<Write>, ValidPath(path): ValidPath<TestcasePath>, ValidQuery(query): ValidQuery<LeaseRelease>, State(state): State<AppState>) -> ApiResult<StatusCode> {
     if testcases::release_lease(&state.db, scope.tenant.id, path.testcase_id, query.client_id.as_str()).await? { Ok(StatusCode::NO_CONTENT) } else { Err(ApiError::not_found()) }
@@ -372,11 +381,12 @@ mod tests {
         assert!(!testcases::delete(db, others, id).await.unwrap());
 
         let second = create(db, ours, &name("a_second"), variant(Some(Uuid::new_v4()), None)).await.unwrap().testcase.id;
-        let paging: Paging = serde_json::from_value(json!({"limit": 1})).unwrap();
-        let (page, next_offset) = paging.cut(testcases::list(db, ours, paging.offset(), paging.rows()).await.unwrap());
-        assert_eq!((page.len(), page[0].id, next_offset), (1, second, Some(1)));
-        let rest = testcases::list(db, ours, 1, paging.rows()).await.unwrap();
-        assert_eq!(paging.cut(rest).1, None);
+        let page = |query: Value| async move { list(db, ours, &serde_json::from_value(query).unwrap()).await.unwrap() };
+        let first = page(json!({"limit": 1})).await;
+        assert_eq!((first.testcases.len(), first.testcases[0].testcase.id, first.next_offset), (1, second, Some(1)));
+        assert!(first.testcases[0].head.as_ref().is_some_and(|head| head.testcase_id == second));
+        let rest = page(json!({"limit": 1, "offset": 1})).await;
+        assert_eq!((rest.testcases[0].testcase.id, rest.next_offset), (id, None));
 
         let renamed = testcases::rename(db, ours, id, "a_second").await;
         assert_eq!(clash(&renamed.unwrap_err()), Some(Clash::Name));
@@ -485,6 +495,11 @@ mod tests {
         assert_eq!(refused(take_lease(db, ours, id, &bob).await), (StatusCode::CONFLICT, "lease_held"));
         assert!(take_lease(db, ours, id, &ada).await.unwrap().expires_at >= taken.expires_at);
         assert_eq!(read(db, ours, id).await.unwrap().lease.unwrap().holder, "Ada");
+        // The list gives each test case as the read of one test case does: with its head and its lease.
+        let paging: Paging = serde_json::from_value(json!({})).unwrap();
+        let one = serde_json::to_value(read(db, ours, id).await.unwrap()).unwrap();
+        assert_eq!(serde_json::to_value(list(db, ours, &paging).await.unwrap().testcases).unwrap(), json!([one]));
+        assert!(list(db, others, &paging).await.unwrap().testcases.is_empty());
         assert_eq!(refused(take_lease(db, others, id, &bob).await), (StatusCode::NOT_FOUND, "not_found"));
         assert!(!testcases::release_lease(db, others, id, "studio-a").await.unwrap());
         assert!(testcases::lease(db, others, id).await.unwrap().is_none());
@@ -501,6 +516,7 @@ mod tests {
         ended.expires_at = ActiveValue::Set(Utc::now() - Duration::seconds(1));
         ended.update(db).await.unwrap();
         assert!(read(db, ours, id).await.unwrap().lease.is_none());
+        assert!(list(db, ours, &paging).await.unwrap().testcases[0].lease.is_none());
         assert_eq!(take_lease(db, ours, id, &ada).await.unwrap().client_id, "studio-a");
         database.drop().await;
     }

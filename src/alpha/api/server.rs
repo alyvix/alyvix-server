@@ -12,7 +12,7 @@ use crate::version::SERVER_VERSION;
 
 #[utoipa::path(
     get, path = "/server", tag = "server", summary = "Version, capabilities, slots and waiting runs of the server",
-    responses((status = 200, body = ServerInfo), (status = 401, body = ErrorBody))
+    responses((status = 200, body = ServerInfo), (status = 401, body = ErrorBody), (status = 403, body = ErrorBody))
 )]
 pub async fn server_info(_: RequireAnyRole, State(state): State<AppState>) -> ApiResult<Json<ServerInfo>> {
     // The orchestrator found them at its start, with its rights, and holds the pool and the

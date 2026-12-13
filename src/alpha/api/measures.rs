@@ -46,7 +46,7 @@ async fn summary(db: &impl ConnectionTrait, tenant_id: i32, testcase_id: Uuid, r
     get, path = "/{tenant_name}/testcases/{testcase_id}/measures", tag = "measures", summary = "The trend of one measure: its spans in the runs of a time range, the oldest run first",
     description = "Without `from` and `to` the range is the 24 hours before now; without `from` it is the 24 hours before `to`. The answer says the range it read.",
     params(("tenant_name" = String, Path), ("testcase_id" = Uuid, Path), MeasureQuery),
-    responses((status = 200, body = MeasurePage), (status = 401, body = ErrorBody), (status = 404, body = ErrorBody), (status = 422, body = ErrorBody))
+    responses((status = 200, body = MeasurePage), (status = 401, body = ErrorBody), (status = 403, body = ErrorBody), (status = 404, body = ErrorBody), (status = 422, body = ErrorBody))
 )]
 pub async fn list_measure_points(scope: Tenant<Read>, ValidPath(path): ValidPath<TestcasePath>, ValidQuery(query): ValidQuery<MeasureQuery>, State(state): State<AppState>) -> ApiResult<Json<MeasurePage>> {
     let (item, range, paging) = query.split(Utc::now());
@@ -57,7 +57,7 @@ pub async fn list_measure_points(scope: Tenant<Read>, ValidPath(path): ValidPath
     get, path = "/{tenant_name}/testcases/{testcase_id}/measures/summary", tag = "measures", summary = "The numbers of every measure of a test case in a time range: counts by status, durations and percentiles",
     description = "The durations are of the spans that were executed. Without `from` and `to` the range is the 24 hours before now; without `from` it is the 24 hours before `to`.",
     params(("tenant_name" = String, Path), ("testcase_id" = Uuid, Path), MeasureSummaryQuery),
-    responses((status = 200, body = MeasureSummaryPage), (status = 401, body = ErrorBody), (status = 404, body = ErrorBody), (status = 422, body = ErrorBody))
+    responses((status = 200, body = MeasureSummaryPage), (status = 401, body = ErrorBody), (status = 403, body = ErrorBody), (status = 404, body = ErrorBody), (status = 422, body = ErrorBody))
 )]
 pub async fn summarise_measures(scope: Tenant<Read>, ValidPath(path): ValidPath<TestcasePath>, ValidQuery(query): ValidQuery<MeasureSummaryQuery>, State(state): State<AppState>) -> ApiResult<Json<MeasureSummaryPage>> {
     let (range, paging) = query.split(Utc::now());

@@ -8,7 +8,8 @@
 //!
 //! A route answers with an [`ApiError`]. The answers made before the route, by the
 //! authentication, by an extractor or by the router, have the bodies of the other versions:
-//! [`structured`] gives them this body, chosen by their status.
+//! [`structured`] gives them this body, chosen by their status. The one exception is the 401 that
+//! refuses a known caller for its role or its tenants ([`CallerNotAllowed`]): here it is a 403.
 
 use std::borrow::Cow;
 
@@ -24,11 +25,13 @@ use serde_json::Value;
 use super::PREFIX;
 use crate::alpha::schemas::ErrorBody;
 use crate::api::RequestId;
+use crate::error::CallerNotAllowed;
 
 /// The largest body of an error of the other versions that is read for its `detail` list.
 const LEGACY_BODY_MAX: usize = 64 * 1024;
 const NOT_FOUND: &str = "Nothing was found at this address for the tenant.";
 const INTERNAL: &str = "The server could not complete the request. Give the request id to support.";
+const FORBIDDEN: &str = "Your role on this server, or the tenants you belong to, do not allow this request. Ask the administrator of the server.";
 
 /// An error of a route of `/alpha/v1`.
 #[derive(Debug, Clone)]
@@ -75,7 +78,7 @@ impl ApiError {
     fn of_status(status: StatusCode, details: Option<Value>) -> Self {
         let (code, message) = match status {
             StatusCode::BAD_REQUEST => ("bad_request", "The request cannot be read."),
-            StatusCode::UNAUTHORIZED => ("unauthorized", "The token is missing, not valid or expired, or it does not allow this request."),
+            StatusCode::UNAUTHORIZED => ("unauthorized", "The token is missing, not valid or expired. Sign in again."),
             StatusCode::NOT_FOUND => ("not_found", NOT_FOUND),
             StatusCode::METHOD_NOT_ALLOWED => ("method_not_allowed", "This address does not take this method."),
             StatusCode::PAYLOAD_TOO_LARGE => ("too_large", "The body of the request is too large."),
@@ -131,8 +134,11 @@ async fn finish(response: Response, request_id: String) -> Response {
     let (mut parts, body) = response.into_parts();
     let error = match parts.extensions.remove::<ApiError>() {
         Some(error) => error,
+        // The other versions answer a caller that is not allowed as one without a valid token.
+        None if parts.extensions.remove::<CallerNotAllowed>().is_some() => ApiError::new(StatusCode::FORBIDDEN, "forbidden", FORBIDDEN),
         None => ApiError::of_status(parts.status, legacy_details(parts.status, body).await),
     };
+    parts.status = error.status;
     if let Some(logged) = &error.logged {
         tracing::error!(request_id, "{logged}");
     }
@@ -187,6 +193,13 @@ mod tests {
         assert_eq!(invalid["details"][0]["loc"], json!(["body", "name"]));
         let (status, unauthorized) = body(finish(AppError::unauthorized().into_response(), "r4".to_owned()).await).await;
         assert_eq!((status, unauthorized["code"].as_str(), unauthorized.get("details")), (StatusCode::UNAUTHORIZED, Some("unauthorized"), None));
+        // A known caller whose role or tenants do not allow the request: 401 as before for the
+        // other versions, 403 here.
+        let legacy = AppError::NotAllowed.into_response();
+        assert_eq!(legacy.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(to_bytes(legacy.into_body(), usize::MAX).await.unwrap(), r#"{"result":"unauthorized"}"#);
+        let (status, forbidden) = body(finish(AppError::NotAllowed.into_response(), "r7".to_owned()).await).await;
+        assert_eq!((status, forbidden["code"].as_str(), forbidden["message"].as_str(), forbidden["request_id"].as_str()), (StatusCode::FORBIDDEN, Some("forbidden"), Some(FORBIDDEN), Some("r7")));
         let (_, internal) = body(finish(AppError::Internal(anyhow::anyhow!("secret path C:\\x")).into_response(), "r5".to_owned()).await).await;
         assert!(internal["code"] == "internal_error" && !internal.to_string().contains("secret"));
 

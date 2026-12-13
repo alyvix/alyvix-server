@@ -240,7 +240,7 @@ pub enum TenantAccess {
     Upload,
 }
 
-/// Fail with 401 unless `principal` may perform `access` on `tenant_name`.
+/// Fail with [`AppError::NotAllowed`] unless `principal` may perform `access` on `tenant_name`.
 ///
 /// Only an admin may act on a tenant that is not listed in its token.
 pub fn authorize_tenant(
@@ -251,7 +251,7 @@ pub fn authorize_tenant(
     let in_tenant = principal.has_tenant(tenant_name)?;
     let admin = principal.has_role(Role::Admin)?;
     if !in_tenant && !admin {
-        return Err(AppError::unauthorized());
+        return Err(AppError::NotAllowed);
     }
     let denied = match access {
         TenantAccess::Read => {
@@ -263,14 +263,14 @@ pub fn authorize_tenant(
         TenantAccess::Upload => !admin && !principal.has_role(Role::Editor)? && !principal.has_role(Role::Uploader)?,
     };
     if denied {
-        return Err(AppError::unauthorized());
+        return Err(AppError::NotAllowed);
     }
     Ok(())
 }
 
 pub fn authorize_admin(principal: &Principal) -> AppResult<()> {
     if !principal.has_role(Role::Admin)? {
-        return Err(AppError::unauthorized());
+        return Err(AppError::NotAllowed);
     }
     Ok(())
 }
@@ -281,7 +281,7 @@ pub fn authorize_any_role(principal: &Principal) -> AppResult<()> {
             return Ok(());
         }
     }
-    Err(AppError::unauthorized())
+    Err(AppError::NotAllowed)
 }
 
 #[cfg(test)]
@@ -324,6 +324,11 @@ mod tests {
         "tenants": "$.restrictions.neteye_tenants"
     }"#;
 
+    /// A refusal of a policy: the caller is known, so it is never told to sign in again.
+    fn not_allowed(result: AppResult<()>) -> bool {
+        matches!(result, Err(AppError::NotAllowed))
+    }
+
     fn principal(claims: Value) -> Principal {
         Principal::Claims {
             claims,
@@ -351,17 +356,17 @@ mod tests {
             "restrictions": {"neteye_tenants": ["master"]}
         }));
         assert!(authorize_tenant(&viewer, "master", TenantAccess::Read).is_ok());
-        assert!(authorize_tenant(&viewer, "master", TenantAccess::TagsRead).is_err());
-        assert!(authorize_tenant(&viewer, "master", TenantAccess::Write).is_err());
-        assert!(authorize_tenant(&viewer, "master", TenantAccess::SessionUpdate).is_err());
-        assert!(authorize_tenant(&viewer, "other", TenantAccess::Read).is_err());
-        assert!(authorize_admin(&viewer).is_err());
+        assert!(not_allowed(authorize_tenant(&viewer, "master", TenantAccess::TagsRead)));
+        assert!(not_allowed(authorize_tenant(&viewer, "master", TenantAccess::Write)));
+        assert!(not_allowed(authorize_tenant(&viewer, "master", TenantAccess::SessionUpdate)));
+        assert!(not_allowed(authorize_tenant(&viewer, "other", TenantAccess::Read)));
+        assert!(not_allowed(authorize_admin(&viewer)));
         assert!(authorize_any_role(&viewer).is_ok());
 
         let admin = principal(json!({"permissions": ["*"]}));
         assert!(authorize_tenant(&admin, "any", TenantAccess::Write).is_ok());
         assert!(authorize_admin(&admin).is_ok());
-        assert!(authorize_tenant(&viewer, "master", TenantAccess::Upload).is_err());
+        assert!(not_allowed(authorize_tenant(&viewer, "master", TenantAccess::Upload)));
         assert!(authorize_tenant(&admin, "any", TenantAccess::Upload).is_ok());
     }
 
@@ -376,7 +381,7 @@ mod tests {
         let uploader = token(Role::Uploader, Some("master"));
         assert_eq!(allowed(&uploader, "master"), [false, false, true, false]);
         assert_eq!(allowed(&uploader, "other"), [false; 4]);
-        assert!(authorize_any_role(&uploader).is_err() && authorize_admin(&uploader).is_err());
+        assert!(not_allowed(authorize_any_role(&uploader)) && not_allowed(authorize_admin(&uploader)));
 
         let viewer = token(Role::Viewer, Some("master"));
         assert_eq!(allowed(&viewer, "master"), [true, false, false, false]);
@@ -384,7 +389,7 @@ mod tests {
         let editor = token(Role::Editor, Some("master"));
         assert_eq!(allowed(&editor, "master"), [true; 4]);
         assert_eq!(allowed(&editor, "other"), [false; 4]);
-        assert!(authorize_admin(&editor).is_err());
+        assert!(not_allowed(authorize_admin(&editor)));
         // A token of every tenant.
         assert_eq!(allowed(&token(Role::Viewer, None), "other"), [true, false, false, false]);
 
@@ -393,7 +398,7 @@ mod tests {
         assert!(authorize_admin(&admin).is_ok());
         // An administrator of one tenant does not exist: such a token has no role at all.
         let bound = token(Role::Admin, Some("master"));
-        assert!(authorize_admin(&bound).is_err() && authorize_any_role(&bound).is_err());
+        assert!(not_allowed(authorize_admin(&bound)) && not_allowed(authorize_any_role(&bound)));
         assert_eq!(allowed(&bound, "master"), [false; 4]);
         assert_eq!(allowed(&bound, "other"), [false; 4]);
     }

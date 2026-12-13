@@ -33,7 +33,7 @@ const SECRET_INVALID: &str = "The body must be {\"value\": \"...\"}, with a valu
 #[utoipa::path(
     get, path = "/{tenant_name}/parameters", tag = "parameters", summary = "The parameters of the tenant that are not secret",
     params(("tenant_name" = String, Path)),
-    responses((status = 200, body = ParametersInfo), (status = 401, body = ErrorBody))
+    responses((status = 200, body = ParametersInfo), (status = 401, body = ErrorBody), (status = 403, body = ErrorBody))
 )]
 pub async fn read_parameters(scope: Tenant<Read>, State(state): State<AppState>) -> ApiResult<Json<ParametersInfo>> {
     Ok(Json(ParametersInfo { parameters: parameters::of_tenant(&state.db, scope.tenant.id).await? }))
@@ -43,7 +43,7 @@ pub async fn read_parameters(scope: Tenant<Read>, State(state): State<AppState>)
     put, path = "/{tenant_name}/parameters", tag = "parameters", summary = "Replace the parameters of the tenant that are not secret",
     params(("tenant_name" = String, Path)),
     request_body = ParametersBody,
-    responses((status = 204), (status = 401, body = ErrorBody), (status = 422, body = ErrorBody))
+    responses((status = 204), (status = 401, body = ErrorBody), (status = 403, body = ErrorBody), (status = 422, body = ErrorBody))
 )]
 pub async fn write_parameters(scope: Tenant<Write>, State(state): State<AppState>, ValidJson(body): ValidJson<ParametersBody>) -> ApiResult<StatusCode> {
     parameters::replace(&state.db, scope.tenant.id, body.parameters.into_inner()).await?;
@@ -53,7 +53,7 @@ pub async fn write_parameters(scope: Tenant<Write>, State(state): State<AppState
 #[utoipa::path(
     get, path = "/{tenant_name}/secrets", tag = "parameters", summary = "The names of the secrets of the tenant; never their values",
     params(("tenant_name" = String, Path)),
-    responses((status = 200, body = SecretList), (status = 401, body = ErrorBody))
+    responses((status = 200, body = SecretList), (status = 401, body = ErrorBody), (status = 403, body = ErrorBody))
 )]
 pub async fn list_secrets(scope: Tenant<Write>, State(state): State<AppState>) -> ApiResult<Json<SecretList>> {
     Ok(Json(SecretList { names: state.orchestrator.tenant_secret_names(scope.tenant.id).await? }))
@@ -64,7 +64,7 @@ pub async fn list_secrets(scope: Tenant<Write>, State(state): State<AppState>) -
     params(("tenant_name" = String, Path), ("name" = String, Path)),
     request_body = SecretBody,
     responses(
-        (status = 204), (status = 401, body = ErrorBody),
+        (status = 204), (status = 401, body = ErrorBody), (status = 403, body = ErrorBody),
         (status = 422, description = "The name or the body is not valid, or the tenant has 100 secrets already (`too_many_secrets`)", body = ErrorBody)
     )
 )]
@@ -81,7 +81,7 @@ pub async fn put_secret(scope: Tenant<Write>, ValidPath(path): ValidPath<SecretP
 #[utoipa::path(
     delete, path = "/{tenant_name}/secrets/{name}", tag = "parameters", summary = "Delete a secret of the tenant",
     params(("tenant_name" = String, Path), ("name" = String, Path)),
-    responses((status = 204), (status = 401, body = ErrorBody), (status = 404, body = ErrorBody), (status = 422, body = ErrorBody))
+    responses((status = 204), (status = 401, body = ErrorBody), (status = 403, body = ErrorBody), (status = 404, body = ErrorBody), (status = 422, body = ErrorBody))
 )]
 pub async fn delete_secret(scope: Tenant<Write>, ValidPath(path): ValidPath<SecretPath>, State(state): State<AppState>) -> ApiResult<StatusCode> {
     if state.orchestrator.delete_tenant_secret(scope.tenant.id, &path.name.into_inner()).await? { Ok(StatusCode::NO_CONTENT) } else { Err(ApiError::not_found()) }

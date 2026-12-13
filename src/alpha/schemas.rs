@@ -411,7 +411,7 @@ pub struct TestcaseRename {
     pub name: TestcaseName,
 }
 
-/// A test case of a list.
+/// A test case without its head and its lease: the answer of a rename.
 #[derive(Debug, Serialize, ToSchema)]
 pub struct TestcaseListed {
     /// The `testcase_id` of the manifest of its file.
@@ -432,8 +432,8 @@ impl From<testcases::Model> for TestcaseListed {
 /// Answer of `GET /alpha/v1/{tenant_name}/testcases`.
 #[derive(Debug, Serialize, ToSchema)]
 pub struct TestcasePage {
-    /// By name.
-    pub testcases: Vec<TestcaseListed>,
+    /// By name, each with its head revision and its lease as `GET .../testcases/{testcase_id}` gives them.
+    pub testcases: Vec<TestcaseInfo>,
     /// The `offset` of the next page; `null` on the last page.
     pub next_offset: Option<u64>,
 }
@@ -501,7 +501,8 @@ impl From<edit_leases::Model> for LeaseInfo {
     }
 }
 
-/// Answer of `GET /alpha/v1/{tenant_name}/testcases/{testcase_id}` and of a creation.
+/// Answer of `GET /alpha/v1/{tenant_name}/testcases/{testcase_id}` and of a creation, and an item
+/// of the list of the test cases.
 #[derive(Debug, Serialize, ToSchema)]
 pub struct TestcaseInfo {
     #[serde(flatten)]
