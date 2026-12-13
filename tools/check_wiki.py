@@ -253,7 +253,9 @@ def self_test() -> None:
     assert list(links_of('[a](Home "title") and [b](<Page-Name#x>)')) == ["Home", "Page-Name#x"]
 
     words = frozenset({hashlib.sha256(b"forbidden").hexdigest(), hashlib.sha256(b"two words").hexdigest()})
-    found = list(find_forbidden("ok\nA Forbidden word\nTwo\nwords, and P9-99 in C:\\Users\\x", words))
+    # Built at run time, so that the repository holds no such id written out.
+    plan_id = "P9" + "-99"
+    found = list(find_forbidden(f"ok\nA Forbidden word\nTwo\nwords, and {plan_id} in C:\\Users\\x", words))
     assert [(line, reason) for line, _, reason in found] == [
         (2, "a forbidden word"),
         (3, "a forbidden word"),
