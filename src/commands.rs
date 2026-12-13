@@ -320,7 +320,7 @@ mod windows_services {
     use crate::platform::identity::{
         self, ADMINISTRATORS_SID, ORCHESTRATOR_SERVICE_NAME, RUNNER_SERVICE_NAME, SYSTEM_SID, WEB_SERVICE_NAME,
     };
-    use crate::platform::{Paths, acl};
+    use crate::platform::{self, Paths, acl};
 
     /// `NT SERVICE\TrustedInstaller`, the installer of Windows: it owns what is under
     /// `Program Files`.
@@ -554,6 +554,10 @@ mod windows_services {
             if stop_and_delete(&manager, name)? {
                 println!("Removed the service {name}.");
             }
+        }
+        // Not a failed removal: the key only helps the installer propose the same values again.
+        if let Err(err) = platform::remove_installer_values() {
+            eprintln!("warning: {err:#}");
         }
         Ok(())
     }

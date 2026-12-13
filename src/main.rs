@@ -24,6 +24,7 @@ mod schemas;
 mod secrets;
 mod service;
 mod services;
+mod setup;
 mod state;
 mod version;
 mod webserver;
@@ -48,7 +49,7 @@ use crate::desktop::viewer::{self, KeyboardHookMode};
 #[command(name = "alyvix-server", version, about = "Alyvix Server: the Alyvix Orchestrator and the Alyvix Web Server")]
 #[command(group(ArgGroup::new("mode").args([
     "orchestrator", "webserver", "client_rdp", "rdp_sessions", "license_request", "import_license", "migrate_legacy",
-    "install_service", "uninstall_service", "fix_permissions", "db_tls_init", "new_master_key", "export_secrets",
+    "configure", "setup", "install_service", "uninstall_service", "fix_permissions", "db_tls_init", "new_master_key", "export_secrets",
     "import_secrets", "runner", "install_runner_service", "uninstall_runner_service",
 ])))]
 struct Cli {
@@ -83,11 +84,19 @@ struct Cli {
     /// With --migrate-legacy: overwrite a service database that already contains data.
     #[arg(long, requires = "migrate_legacy")]
     force: bool,
+    /// Set values of config.json, each as KEY=VALUE with the dotted name of the member (for example
+    /// server.database.host=db.example). KEY= leaves the value as it is; other members are kept.
+    /// A single - reads the KEY=VALUE lines from the standard input, one per line.
+    #[arg(long, value_name = "KEY=VALUE", num_args = 1..)]
+    configure: Option<Vec<String>>,
+    /// Ask the values of --configure one by one in this console, then write them.
+    #[arg(long)]
+    setup: bool,
     /// Windows: install the two services, and remove the services of the previous versions (the
     /// old Alyvix Service with its task alyvix_check_service included).
     #[arg(long)]
     install_service: bool,
-    /// Windows: remove the two services.
+    /// Windows: remove the two services and the values left for the installer in the registry.
     #[arg(long)]
     uninstall_service: bool,
     /// Windows: install the service of a runner, with the settings of `runner.json`.
@@ -172,6 +181,8 @@ fn main() -> ExitCode {
         || cli.license_request
         || cli.import_license.is_some()
         || cli.migrate_legacy
+        || cli.configure.is_some()
+        || cli.setup
         || cli.install_service
         || cli.uninstall_service
         || cli.install_runner_service
@@ -193,6 +204,12 @@ fn main() -> ExitCode {
     if cli.client_rdp {
         // Not inside the async runtime: the window needs the main thread.
         return report(client_rdp(cli.rdp));
+    }
+    if let Some(arguments) = &cli.configure {
+        return report(setup::configure(arguments));
+    }
+    if cli.setup {
+        return report(setup::setup());
     }
     run_async(dispatch(cli))
 }

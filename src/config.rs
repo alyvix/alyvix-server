@@ -23,7 +23,7 @@ use base64::Engine as _;
 #[cfg(windows)]
 use base64::engine::general_purpose::STANDARD as BASE64;
 use figment::Figment;
-use figment::providers::{Env, Format, Json};
+use figment::providers::{Data, Env, Format, Json};
 use indexmap::IndexMap;
 use serde::Deserialize;
 use serde_json::value::RawValue;
@@ -277,13 +277,7 @@ pub enum LogLevel {
 impl Settings {
     pub fn load(paths: &Paths, overrides: &Overrides) -> Result<Self> {
         let file = paths.config_file();
-        let environment = Env::prefixed("ALYVIX_").filter(|key| !key.as_str().contains("password")).split("__");
-        let mut settings: Self = Figment::new()
-            .merge(Json::file_exact(&file))
-            .merge(environment)
-            .extract()
-            .with_context(|| format!("invalid configuration in {}", file.display()))?;
-        settings.server.database.check_password_source().with_context(|| format!("invalid configuration in {}", file.display()))?;
+        let mut settings = Self::read(Json::file_exact(&file), &file)?;
         if let Some(port) = overrides.port {
             settings.server.port = port;
         }
@@ -293,6 +287,25 @@ impl Settings {
         if settings.server.jwt_bypass_address.is_some() {
             tracing::warn!("server.jwt_bypass_address in config.json is ignored: every request needs a valid token");
         }
+        Ok(settings)
+    }
+
+    /// `text` read as the content of `file` at a start of the server: `--configure` checks a new
+    /// configuration with it before writing it.
+    pub fn from_text(text: &str, file: &Path) -> Result<Self> {
+        Self::read(Json::string(text), file)
+    }
+
+    /// The members of `config.json`, with the `ALYVIX_` variables over them, and the checks that
+    /// do not fit in the types.
+    fn read(source: Data<Json>, file: &Path) -> Result<Self> {
+        let environment = Env::prefixed("ALYVIX_").filter(|key| !key.as_str().contains("password")).split("__");
+        let settings: Self = Figment::new()
+            .merge(source)
+            .merge(environment)
+            .extract()
+            .with_context(|| format!("invalid configuration in {}", file.display()))?;
+        settings.server.database.check_password_source().with_context(|| format!("invalid configuration in {}", file.display()))?;
         Ok(settings)
     }
 

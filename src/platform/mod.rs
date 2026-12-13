@@ -2,9 +2,11 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 //! Operating system specific parts: folders, permissions, accounts, the owner of a loopback
-//! connection, the server id used by the license and the host name.
+//! connection, the server id used by the license, the host name, and what the set-up finds on
+//! the machine.
 
 pub mod acl;
+pub mod detect;
 pub mod files;
 pub mod identity;
 mod paths;
@@ -20,7 +22,7 @@ pub use paths::Paths;
 #[cfg(unix)]
 pub use unix::{fqdn, hostname, read_server_id};
 #[cfg(windows)]
-pub use windows::{fqdn, hostname, read_server_id};
+pub use windows::{fqdn, hostname, read_server_id, remove_installer_values, write_installer_values};
 
 use anyhow::Result;
 

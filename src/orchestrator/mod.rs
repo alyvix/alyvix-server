@@ -208,6 +208,10 @@ fn prepare_store(paths: &Paths, overrides: &Overrides) -> Result<(Settings, Secr
         tracing::error!(class_name = "Permissions", "Unable to protect {problem}");
     }
     let settings = Settings::load(paths, overrides)?;
+    #[cfg(windows)]
+    if let Err(err) = crate::setup::write_installer_values(&settings) {
+        tracing::warn!("Unable to leave the values of the configuration for the installer in the registry: {err:#}");
+    }
     if let Some(file) = &settings.server.database.password_file {
         if config::encrypt_password_file(file)? {
             tracing::info!("The database password file is now encrypted");
