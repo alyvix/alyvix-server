@@ -1,0 +1,127 @@
+<!--
+SPDX-FileCopyrightText: 2026 Alan Pipitone
+SPDX-License-Identifier: AGPL-3.0-or-later
+-->
+
+# Upgrade
+
+## To a new version of this server
+
+The orchestrator upgrades the database by itself at its start; the web server waits for it. A
+runner and its server must speak the same version of the runner protocol, so upgrade them together.
+
+Before you start, back up the database and the state folder (see
+[Backup and restore](Backup-and-restore)).
+
+**Windows** (PowerShell as Administrator):
+
+```powershell
+Stop-Service AlyvixWebServer, AlyvixOrchestrator
+Copy-Item .\alyvix-server.exe "C:\Program Files\Alyvix\server\alyvix-server.exe"
+Copy-Item .\alyvix_client\alyvix_client.py "C:\Program Files\Alyvix\alyvix_client\alyvix_client.py"
+& "C:\Program Files\Alyvix\server\alyvix-server.exe" --install-service
+Start-Service AlyvixOrchestrator, AlyvixWebServer
+```
+
+`--install-service` sets the services again; running it on an installed server is safe.
+
+**Linux** (as root):
+
+```bash
+systemctl stop alyvix-web-server alyvix-orchestrator
+install -m 0755 alyvix-server /usr/lib/alyvix/server/alyvix-server
+install -m 0644 alyvix_client/alyvix_client.py /usr/lib/alyvix/alyvix_client/alyvix_client.py
+install -m 0644 packaging/linux/*.service /etc/systemd/system/
+systemctl daemon-reload
+systemctl start alyvix-orchestrator alyvix-web-server
+```
+
+**Containers:** build or pull the new images, then `docker compose up --detach` (or
+`helm upgrade` with the new `image.*.tag`). The server uses the strategy `Recreate` in the chart, so
+two orchestrators never use the same volumes.
+
+**Runners:** stop the runner, replace the executable and, when needed, the runtime, start it again.
+A runner of another protocol version is refused with the code `protocol_version`, and the server
+writes it in its log.
+
+The agents restart with their desktop. The orchestrator rewrites the logon tasks at its start.
+
+## From the old Python server or the C# service
+
+The old installations kept their data in the database **`alyvix_service`**, their secrets in clear
+columns of the database and in certificate files, and the test case folders in
+`<test_case_path>/<tenant>-<id>`. This server moves all of it.
+
+```mermaid
+flowchart LR
+    subgraph old["Old installation"]
+        olddb[("alyvix_service<br/>sessions, flow_ columns, secrets in columns")]
+        oldfiles["certs/nats, certs/otel<br/>channel_<id> files"]
+        oldfolders["test_case_path/<tenant>-<id>"]
+        oldsvc["Services: Alyvix Service, AlyvixServer, Alyvix Server"]
+    end
+    subgraph new["This server"]
+        newdb[("alyvix_server<br/>agents, agent_testcases, no secrets")]
+        store["Secrets store"]
+        newfolders["test_case_path/tenants/<tenant>"]
+        newsvc["AlyvixOrchestrator, AlyvixWebServer"]
+    end
+    olddb -->|"--migrate-legacy: one transaction"| newdb
+    olddb -->|"--migrate-legacy: secret columns"| store
+    oldfiles -->|"orchestrator at its start, then deleted"| store
+    oldfolders -->|"orchestrator, first folder pass"| newfolders
+    oldsvc -->|"--install-service removes AlyvixServer and Alyvix Server only"| newsvc
+```
+
+_What goes where. Only the service of the C# version, `Alyvix Service`, must be removed by hand._
+
+What stays as it was, on Windows:
+
+- the configuration and state folder `C:\ProgramData\Alyvix`, with `config.json`: the key
+  `sessions` is still read (now `agents`), `server.python_home` is still read when
+  `system.python_home` is empty, and `jwt_bypass_address` is ignored with a warning;
+- the license files and the registry value `HKLM\Software\Alyvix\server_id`;
+- the logon tasks `alyvix_client_<domain>_<user>`, which the orchestrator recognises and rewrites.
+
+What changes for the clients: every request needs a token, from every address. The API versions
+`/v0` to `/v3` are no longer served.
+
+### Steps on Windows
+
+1. **Back up** the database `alyvix_service` and the folder `C:\ProgramData\Alyvix`.
+2. **Start the old service once if it is older than 2.9.0**, so that it upgrades its database;
+   `--migrate-legacy` refuses older versions.
+3. **Stop and remove the old services.** `--install-service` removes `AlyvixServer` and
+   `Alyvix Server`. The service of the C# version, `Alyvix Service`, and its scheduled task
+   `alyvix_check_service` are not removed: look for them and remove them by hand.
+
+   ```powershell
+   Get-Service "Alyvix*"; Get-ScheduledTask -TaskName "alyvix_check*" -ErrorAction SilentlyContinue
+   Stop-Service "Alyvix Service" -ErrorAction SilentlyContinue
+   sc.exe delete "Alyvix Service"
+   Unregister-ScheduledTask -TaskName alyvix_check_service -Confirm:$false -ErrorAction SilentlyContinue
+   ```
+
+4. **Turn TLS on in PostgreSQL**, as in [Install on Windows](Install-on-Windows#1-postgresql-with-tls),
+   with the lines for `alyvix_service` in `pg_hba.conf` too (the command `--db-tls-init` prints them).
+5. **Put the new files in place** (steps 2 and 4 of [Install on Windows](Install-on-Windows)), and add
+   to `config.json`: `server.database.ssl_root_cert`, and a `host` that the certificate names.
+6. **Copy the database**, before the first start of the new services:
+
+   ```powershell
+   & "C:\Program Files\Alyvix\server\alyvix-server.exe" --migrate-legacy --dry-run
+   & "C:\Program Files\Alyvix\server\alyvix-server.exe" --migrate-legacy
+   ```
+
+   See [Database](Database#the-move-from-the-old-database) for what it does.
+7. **Install and start** the new services (step 6 of [Install on Windows](Install-on-Windows)). At
+   its start the orchestrator moves the secrets of the old certificate files into the store and
+   deletes the files, encrypts the database password of `config.json`, and moves the test case
+   folders into `tenants/`.
+8. **Check** that `config.json` has `encrypted_password` and no `password`, that the agents connect,
+   and that each tenant folder was moved. When both an old and a new folder exist for a tenant,
+   the orchestrator moves nothing and writes an error: move the test cases by hand.
+9. **Remove** the `alyvix_service` lines from `pg_hba.conf`, and export the secrets
+   (see [Backup and restore](Backup-and-restore)).
+
+On Linux the steps are the same with the paths of [Install on Linux](Install-on-Linux).
