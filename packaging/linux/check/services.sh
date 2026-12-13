@@ -4,8 +4,9 @@
 
 # Check of the .deb on an Ubuntu machine with a running systemd (workflow packages.yml):
 #
-#  1. The package installs; PostgreSQL gets TLS from `alyvix-server --db-tls-init`, config.json
-#     is written as an administrator does, and the command the installation printed starts the
+#  1. The package installs and prints its next step, `alyvix-server --setup`; PostgreSQL gets TLS
+#     from `alyvix-server --db-tls-init`; config.json is written by `alyvix-server --configure`
+#     (the same code as `--setup`, without questions), and the command it printed starts the
 #     orchestrator and the web server. The web server answers on HTTPS.
 #  2. The same package with a higher release installs over it: the services that ran are
 #     restarted and answer again.
@@ -75,8 +76,8 @@ log "first installation of $(basename "$package")"
 sudo apt-get update
 sudo DEBIAN_FRONTEND=noninteractive apt-get install --yes --no-install-recommends "$package" 2>&1 | tee "$work/output"
 next_step=$(grep --fixed-strings 'Next step:' "$work/output") || fail "the installation did not print the next step"
-grep --quiet --fixed-strings 'systemctl enable --now alyvix-orchestrator alyvix-web-server' <<< "$next_step" ||
-    fail "the next step does not give the command that starts the services: $next_step"
+grep --quiet --fixed-strings 'alyvix-server --setup' <<< "$next_step" ||
+    fail "the next step does not give the set-up command: $next_step"
 ok "the installation printed the next step: $next_step"
 for unit in alyvix-orchestrator alyvix-web-server alyvix-runner; do
     [ "$(systemctl is-enabled "$unit" || true)" = disabled ] || fail "the installation enabled $unit"
@@ -104,29 +105,35 @@ HBA
     -c ssl_cert_file=$work/pgtls/server.crt -c ssl_key_file=$work/pgtls/server.key" --wait start
 ok "PostgreSQL listens on 127.0.0.1:$pg_port with TLS"
 
-log "config.json, as an administrator writes it"
+log "config.json, written by alyvix-server --configure"
 sudo install --mode 0644 "$work/pgtls/root.crt" /etc/alyvix/db-root.crt
-(
-    umask 0077
-    cat > "$work/config.json" << JSON
-{
-  "server": {
-    "database": {
-      "username": "alyvix",
-      "password": "$password",
-      "host": "127.0.0.1",
-      "port": $pg_port,
-      "ssl_root_cert": "/etc/alyvix/db-root.crt"
-    }
-  }
-}
-JSON
-)
-sudo install --mode 0600 "$work/config.json" /etc/alyvix/config.json
-rm "$work/config.json"
+if sudo alyvix-server --configure server.database.username=alyvix server.port=0 > "$work/output" 2>&1; then
+    fail "--configure took the port 0"
+fi
+grep --quiet --fixed-strings 'server.port must be a port number' "$work/output" || fail "--configure did not name the wrong value: $(cat "$work/output")"
+sudo test ! -e /etc/alyvix/config.json || fail "--configure wrote config.json after a wrong value"
+ok "--configure refuses a wrong value and writes nothing"
+# The pairs on the standard input, so that the password is not on a command line. An empty value
+# leaves the member as it is: the installers pass every key, filled or not.
+printf '%s\n' server.database.username=alyvix "server.database.password=$password" server.database.host=127.0.0.1 \
+    "server.database.port=$pg_port" server.database.ssl_root_cert=/etc/alyvix/db-root.crt system.python_home= |
+    sudo alyvix-server --configure - > "$work/output" 2>&1 || fail "--configure failed: $(cat "$work/output")"
+cat "$work/output"
+if grep --quiet --fixed-strings "$password" "$work/output"; then
+    fail "--configure printed the password"
+fi
+grep --quiet --fixed-strings 'systemctl enable --now alyvix-orchestrator alyvix-web-server' "$work/output" ||
+    fail "--configure did not print the command that starts the services"
+config_stat=$(sudo stat --format '%U:%G %a' /etc/alyvix/config.json)
+[ "$config_stat" = "root:alyvix-web 640" ] || fail "config.json is $config_stat, not root:alyvix-web 640"
+ok "config.json is root:alyvix-web 640"
+sudo grep --quiet '"password"' /etc/alyvix/config.json || fail "config.json has no password"
+if sudo grep --quiet '"python_home"' /etc/alyvix/config.json; then
+    fail "--configure wrote system.python_home, which was given empty"
+fi
 ok "config.json holds the database, its authority and the password in clear text"
 
-log "first start, with the command of the next step"
+log "first start, with the command that --configure printed"
 sudo systemctl enable --now alyvix-orchestrator alyvix-web-server
 wait_until 180 "GET /v6/openapi.json answers 200" openapi_answers
 expect_active alyvix-orchestrator alyvix-web-server

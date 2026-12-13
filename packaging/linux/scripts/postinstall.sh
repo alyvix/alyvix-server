@@ -11,9 +11,7 @@
 # rpm gives the number of versions installed once this one is (1 on a first installation).
 set -eu
 
-# shortcut: the steps by hand; replace them with "Next step: run alyvix-server --setup" when
-# the server has a set-up command.
-NEXT_STEP='Next step: write /etc/alyvix/config.json (database and TLS: https://github.com/alyvix/alyvix-server/blob/main/SECURITY.md#17-installation-checklist), then run: systemctl enable --now alyvix-orchestrator alyvix-web-server'
+NEXT_STEP='Next step: run alyvix-server --setup'
 
 case "${1:-}" in
     configure)

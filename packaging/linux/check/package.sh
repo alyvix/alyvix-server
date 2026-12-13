@@ -32,7 +32,7 @@ case "$package" in
     *) fail "not a .deb or an .rpm: $package" ;;
 esac
 work=$(mktemp -d)
-next_step='Next step:'
+next_step='Next step: run alyvix-server --setup'
 
 # Installs a package file with the package manager of the system; its output is in $work/output.
 install_file() {
