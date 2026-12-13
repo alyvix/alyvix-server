@@ -53,7 +53,7 @@ flowchart LR
     web -->|"HTTPS 127.0.0.1:7443, internal CA, caller checked by the OS"| orch
     web -->|"SQL over TLS"| db
     orch -->|"SQL over TLS, migrations"| db
-    orch -->|"RDP with TLS/CredSSP, one connection per agent"| rdp
+    orch -->|"RDP, one connection per agent"| rdp
     rdp -->|"opens the desktop"| desktop
     orch -->|"HTTPS to the agent port: run, stop, screenshot"| agent
     web -->|"HTTPS to the agent port: stop, break, screenshot"| agent

@@ -131,7 +131,7 @@ More on the database, a remote PostgreSQL and the move from the old database:
 ## 3. Remote Desktop
 
 The orchestrator opens one Remote Desktop session for each agent, from this machine to
-`127.0.0.2:3389`, with Network Level Authentication.
+`127.0.0.2:3389`, with the user name and password of the agent account.
 
 1. Allow Remote Desktop connections:
 

@@ -1,0 +1,319 @@
+<!--
+SPDX-FileCopyrightText: 2026 Alan Pipitone
+SPDX-License-Identifier: AGPL-3.0-or-later
+-->
+
+# Install with containers
+
+This page installs **shape 2**: the server and its runners in containers, first with Docker
+Compose, then with Kubernetes and Helm. This shape runs **only the new test cases**: a container
+keeps no desktop sessions.
+
+Read [Requirements](Requirements) first.
+
+## The two images
+
+Both images are built from `packaging/container/Dockerfile` on Ubuntu 24.04, with the same
+executable.
+
+| Image | What runs in it | User |
+| --- | --- | --- |
+| `alyvix-server` | The orchestrator, and the web server as a second process | Orchestrator: root, with six capabilities. Web server: `alyvix-web`, with none |
+| `alyvix-runner` | `alyvix-server --runner`, the Alyvix runtime in `/opt/alyvix/runtime`, its browsers in `/opt/alyvix/browsers`, a fixed set of fonts | `10001`, no capability |
+
+## With the installer
+
+> No image is published yet. When images are published, this section will name them and you will
+> skip "Build the images". Until then, build them as below.
+
+## Build the images
+
+You need the executable built on Ubuntu 24.04 and the wheel of the Alyvix runtime
+(`alyvix_alpha-*.whl`); see [Requirements](Requirements#the-program). From the folder that holds
+the repository `alyvix-server` and the runtime repository `alyvix-alpha`:
+
+```bash
+(cd alyvix-server && cargo build --release --locked)
+python3 -m pip wheel ./alyvix-alpha --no-deps --wheel-dir context/wheels
+
+install -D --mode 0755 alyvix-server/target/release/alyvix-server context/alyvix-server
+cp alyvix-server/packaging/container/entrypoint.sh alyvix-server/packaging/container/runner.json context/
+cp --recursive alyvix-server/packaging/certs context/certs
+
+docker build --file alyvix-server/packaging/container/Dockerfile --target server --tag alyvix-server:latest context
+docker build --file alyvix-server/packaging/container/Dockerfile --target runner --tag alyvix-runner:latest context
+```
+
+The folder `context/certs` holds the two public keys of the license; the server image needs them.
+
+## Compose
+
+`packaging/container/compose.yaml` starts PostgreSQL 18 with TLS, the server and one runner.
+
+```mermaid
+flowchart LR
+    admin["Administrator<br/>(curl, browser)"]
+    subgraph host["Docker host"]
+        files["Files of the host:<br/>DB_PASSWORD_FILE, AUTHORITY_FILE, RUNNER_TOKEN_FILE"]
+        subgraph network["Compose network"]
+            init["pg-tls-init<br/>runs once"]
+            postgres["postgres<br/>PostgreSQL 18, TLS only"]
+            subgraph server["server (alyvix-server image)"]
+                orch["orchestrator<br/>root, six capabilities"]
+                web["web server<br/>alyvix-web"]
+            end
+            runner["runner (alyvix-runner image)<br/>user 10001"]
+        end
+    end
+    collector["Your OpenTelemetry collector<br/>or NATS server"]
+
+    init -->|"writes certificates and pg_hba.conf to the volume pgtls"| postgres
+    admin -->|"HTTPS 127.0.0.1:8443"| web
+    web -->|"HTTPS loopback 7443"| orch
+    orch -->|"TLS verify-full"| postgres
+    web -->|"TLS verify-full"| postgres
+    runner -->|"TLS 1.3 to server:7444"| orch
+    orch -->|"OTLP over HTTPS, NATS over TLS"| collector
+    files -.->|"mounted in /run/secrets"| server
+    files -.->|"mounted in /run/secrets"| runner
+```
+
+_The services of `compose.yaml`. Only port 8443 of the web server is published, and only on the
+loopback address of the host. The runner endpoint (7444) and PostgreSQL stay inside the Compose
+network. Dotted lines are mounted files._
+
+### The files of the host
+
+Compose mounts three files of the host as secrets. You name them with variables:
+
+| Variable | Content | Owner and mode on the host |
+| --- | --- | --- |
+| `DB_PASSWORD_FILE` | The password of the database user `alyvix`. PostgreSQL takes it at its first start, the orchestrator at every start | root, `0600` or `0400`: the orchestrator refuses any other |
+| `AUTHORITY_FILE` | The certificate of the internal authority of the server, for the runner | readable by user 10001; nobody else may change it |
+| `RUNNER_TOKEN_FILE` | The one-time enrolment token of the runner | user 10001, `0400` |
+
+Compose refuses to start any service while one of the three is not set. Create the two files of
+the runner empty at first, and fill them later.
+
+Optional variables: `ALYVIX_SERVER_IMAGE`, `ALYVIX_RUNNER_IMAGE` (default `alyvix-server:latest`
+and `alyvix-runner:latest`) and `ALYVIX_LOG_LEVEL` (default `error`).
+
+### First start, step by step
+
+Run the commands in `packaging/container` of the repository.
+
+1. **The files.**
+
+   ```bash
+   export DB_PASSWORD_FILE=/srv/alyvix/db-password AUTHORITY_FILE=/srv/alyvix/authority.crt RUNNER_TOKEN_FILE=/srv/alyvix/runner-token
+   sudo install -d -m 0755 /srv/alyvix
+   openssl rand -hex 24 | sudo install -m 0600 -o root -g root /dev/stdin "$DB_PASSWORD_FILE"
+   sudo touch "$AUTHORITY_FILE" "$RUNNER_TOKEN_FILE"
+   ```
+
+2. **The database.** `docker compose up --detach --wait postgres`. The service `pg-tls-init` runs
+   once before it and makes the certificates of PostgreSQL for the host name `postgres`, with an
+   access file that accepts TLS only.
+3. **The token key and the role mapping.** Make `certs/jwt/public.pem` and `mapping.json` as in
+   [APIs and sign-in](APIs-and-sign-in#make-your-own-administrator-token), in a folder
+   `seed/etc/alyvix/`, and copy them into the configuration volume before the first start of the
+   server:
+
+   ```bash
+   tar --create --file - --directory seed etc |
+       docker compose run --rm --no-deps -T --entrypoint tar server \
+           --extract --file - --no-same-owner --no-overwrite-dir --directory /
+   ```
+
+   Without them every request gets 401.
+4. **The server.** `docker compose up --detach server`. At its first start the orchestrator
+   creates the master key, the internal authority and the server id, and writes a small
+   `config.json` with `password_file` (the password is never read from the environment).
+5. **The license.** Stop the server, ask for the license, and import it, with one-time
+   containers on the same volumes:
+
+   ```bash
+   docker compose stop server
+   docker compose run --rm --no-deps -T server --license-request > license-request.txt
+   # send license-request.txt to Alyvix, receive license.txt
+   docker compose run --rm --no-deps --volume "$PWD/license.txt:/tmp/license.txt:ro" server --import-license /tmp/license.txt
+   docker compose up --detach server
+   ```
+
+   The license is bound to the host name `alyvix-server` of the container and to the volumes
+   (see [License](License)). These two commands in a one-time container are not yet tried by the
+   automatic checks of the repository: check with `--import-license` that it says `valid: true`.
+6. **Call the API.** Take the self-signed certificate of the web server and your token:
+
+   ```bash
+   docker compose exec -T server cat /etc/alyvix/certs/webserver/self_signed/cert.crt > web.crt
+   export TOKEN=$(cat /path/to/admin.token)
+   api() { curl --silent --show-error --cacert web.crt --header "Authorization: Bearer $TOKEN" --header "Content-Type: application/json" "$@"; }
+   api https://localhost:8443/v6/super-admin/license_status
+   ```
+
+7. **The tenant and the runner.**
+
+   ```bash
+   tenant_id=$(api --data '{"name": "demo"}' https://localhost:8443/v6/super-admin/tenants | jq .id)
+   api --data "{\"name\": \"runner-1\", \"tenant_id\": $tenant_id, \"slots\": 2}" \
+       https://localhost:8443/alpha/v1/super-admin/runners > runner.json
+   ```
+
+   The answer holds the enrolment token. It is shown once, works once, and only for one hour.
+8. **Give the token and the authority to the runner.**
+
+   ```bash
+   jq --raw-output --join-output '.enrolment.token' runner.json | sudo tee "$RUNNER_TOKEN_FILE" > /dev/null
+   sudo chown 10001:10001 "$RUNNER_TOKEN_FILE" && sudo chmod 0400 "$RUNNER_TOKEN_FILE"
+   docker compose exec -T server cat /var/lib/alyvix/certs/internal/ca.crt | sudo tee "$AUTHORITY_FILE" > /dev/null
+   rm runner.json
+   ```
+
+9. **The runner.** `docker compose up --detach runner`. It enrols with the token, keeps its key
+   and certificate in its volume, and connects once for each slot. Check it:
+
+   ```bash
+   api https://localhost:8443/alpha/v1/super-admin/runners | jq
+   ```
+
+   The runner is `enrolled`, with its open connections and `browser_sandbox: true`.
+
+Then send a test case and a schedule: see [Running new test cases](Running-new-test-cases). To send
+the measures to your monitoring, add a channel:
+[Performance data](Performance-data#where-the-channels-are-configured).
+
+### What Compose sets up for security
+
+- **Server:** every capability dropped, then only `CHOWN`, `DAC_OVERRIDE`, `FOWNER`, `SETGID`,
+  `SETUID` and `SYS_PTRACE` added, with `no-new-privileges`. `SYS_PTRACE` lets the orchestrator
+  find which process holds a loopback connection in `/proc`; without it every request of the web
+  server is refused. Never start the server with `pid: host`.
+- **Runner:** user 10001, no capability, `no-new-privileges`, a read-only root file system, `/tmp`
+  in memory, and the system call filter `runner-seccomp.json`. The filter is the default filter of
+  Docker plus one rule that lets the browser build its sandbox. Without it the browser starts
+  without its sandbox, and the runner says `browser_sandbox: false`.
+- **Do not mount `config.json` read-only:** the orchestrator sets its owner and mode at every
+  start.
+
+### Volumes
+
+| Volume | Path | Content |
+| --- | --- | --- |
+| `alyvix-state` | `/var/lib/alyvix` | The raw master key, the secrets store, the license and its local key, the internal authority. **The most sensitive volume** |
+| `alyvix-config` | `/etc/alyvix` | `config.json` (no password), `mapping.json`, the token key, `server_id` |
+| `runner-state` | `/var/lib/alyvix-runner` | The key and certificate of the runner, the Python packages of the test cases |
+| `pgdata` | `/var/lib/postgresql` | The database |
+| `pgtls` | `/pgtls` | The certificates and key of PostgreSQL, `pg_hba.conf` |
+
+How to back them up: [Backup and restore](Backup-and-restore).
+
+### One-time commands
+
+The commands that need the volumes of the server (`--new-master-key`, `--export-secrets`,
+`--import-secrets`, `--license-request`, `--import-license`, `--migrate-legacy`) run in a one-time
+container. **Stop the server first:** inside its own container a command cannot see that the server
+container is running.
+
+```bash
+docker compose stop server
+docker compose run --rm --no-deps server --new-master-key
+docker compose up --detach server
+```
+
+`--export-secrets` and `--import-secrets` ask for a passphrase: leave out `-T`, and mount the
+file into the container.
+
+## Kubernetes with Helm
+
+The chart `packaging/helm/alyvix` applies the same rules as Compose.
+
+> **The chart has not been installed in a cluster yet.** It is checked with `helm lint` and
+> `helm template` only. Try it in a test cluster first.
+
+It makes one server Deployment with one replica (strategy `Recreate`), its two volumes, a Service
+`<release>-server` with port 8443 (HTTPS) and port 7444 (runners), and one Deployment with one
+replica and one volume for **each runner** of the list `runners`. PostgreSQL is not part of the
+chart: bring your own, with TLS and a certificate that names `server.database.host`.
+
+No value of the chart holds a secret. You create these first:
+
+| Value | Kind | Key | Content |
+| --- | --- | --- | --- |
+| `server.database.passwordSecret` | Secret | `password` | The password of the database user |
+| `server.database.rootCertSecret` | Secret | `root.crt` | The CA certificate of PostgreSQL |
+| `runners[].tokenSecret` | Secret | `token` | The one-time enrolment token of that runner |
+| `runner.authorityConfigMap` | ConfigMap | `ca.crt` | `/var/lib/alyvix/certs/internal/ca.crt` of the server pod |
+
+Steps, with the release name `alyvix` in the namespace `alyvix`:
+
+1. **Database Secrets and the chart without runners.**
+
+   ```bash
+   kubectl create namespace alyvix
+   kubectl --namespace alyvix create secret generic alyvix-db --from-file=password=./db-password
+   kubectl --namespace alyvix create secret generic alyvix-db-ca --from-file=root.crt=./root.crt
+   helm install alyvix packaging/helm/alyvix --namespace alyvix \
+       --set server.database.host=postgres.example.com \
+       --set server.database.passwordSecret=alyvix-db \
+       --set server.database.rootCertSecret=alyvix-db-ca
+   ```
+
+   The images must be in a registry that the cluster can pull from: set `image.server.repository`,
+   `image.runner.repository` and their `tag`.
+2. **Token key and role mapping.** Copy `public.pem` and `mapping.json` into the configuration
+   volume, then restart the server so that the web server reads them:
+
+   ```bash
+   pod=$(kubectl --namespace alyvix get pod -l app.kubernetes.io/instance=alyvix -o name | grep server)
+   kubectl --namespace alyvix exec "$pod" -- install -d -m 0755 /etc/alyvix/certs/jwt
+   kubectl --namespace alyvix cp seed/etc/alyvix/certs/jwt/public.pem "${pod#pod/}:/etc/alyvix/certs/jwt/public.pem"
+   kubectl --namespace alyvix cp seed/etc/alyvix/mapping.json "${pod#pod/}:/etc/alyvix/mapping.json"
+   kubectl --namespace alyvix rollout restart deployment/alyvix-server
+   ```
+
+3. **License.** The license is bound to `server.hostname` (default `alyvix-server`), to the server
+   id in the configuration volume and to the local key in the state volume. Ask for it and import
+   it with `kubectl exec` into the server pod:
+
+   ```bash
+   kubectl --namespace alyvix exec "$pod" -- /usr/lib/alyvix/server/alyvix-server --license-request > license-request.txt
+   kubectl --namespace alyvix cp license.txt "${pod#pod/}:/tmp/license.txt"
+   kubectl --namespace alyvix exec "$pod" -- /usr/lib/alyvix/server/alyvix-server --import-license /tmp/license.txt
+   ```
+
+   The running orchestrator reads the new license within 10 minutes.
+4. **The authority for the runners.**
+
+   ```bash
+   kubectl --namespace alyvix exec "$pod" -- cat /var/lib/alyvix/certs/internal/ca.crt > ca.crt
+   kubectl --namespace alyvix create configmap alyvix-authority --from-file=ca.crt=./ca.crt
+   ```
+
+5. **Each runner.** Create it in the API (step 7 of Compose, through the Service on port 8443),
+   store its token, and add it to the list:
+
+   ```bash
+   kubectl --namespace alyvix create secret generic alyvix-runner-1 --from-file=token=./runner-token
+   ```
+
+   ```yaml
+   # runners.yaml
+   runner:
+     authorityConfigMap: alyvix-authority
+   runners:
+     - name: runner-1
+       tenant: demo
+       tokenSecret: alyvix-runner-1
+   ```
+
+   ```bash
+   helm upgrade alyvix packaging/helm/alyvix --namespace alyvix --reuse-values --values runners.yaml
+   ```
+
+6. **The system call filter of the runners.** Copy `packaging/container/runner-seccomp.json` to
+   `/var/lib/kubelet/seccomp/alyvix/runner-seccomp.json` on every node that may run a runner. A
+   runner pod whose filter file is missing on its node does not start.
+
+A runner can never have more than one replica: each runner has one token and one key. To add
+capacity, register a new runner and add one more entry to `runners`.

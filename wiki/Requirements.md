@@ -59,13 +59,13 @@ The runners do not use this Python: a runner uses the Python of the Alyvix runti
 ## Remote Desktop or xrdp (shape 1 only)
 
 The orchestrator keeps one desktop session open for each agent. It connects with its own RDP
-client to **`127.0.0.2`, port 3389**, with TLS and CredSSP (Network Level Authentication), as the
-account of the agent with its password.
+client to **`127.0.0.2`, port 3389**, as the account of the agent with its password. It uses
+`127.0.0.2` and not `127.0.0.1` because some RDP servers refuse a client on `127.0.0.1`.
 
 What you must provide:
 
-- **Windows:** Remote Desktop enabled, listening on the loopback addresses (the default), with
-  Network Level Authentication allowed. Each agent account must be allowed to log on through
+- **Windows:** Remote Desktop enabled, listening on the loopback addresses (the default). Each
+  agent account must be allowed to log on through
   Remote Desktop (for example as a member of "Remote Desktop Users"). The machine must accept one
   session at the same time for each agent: on Windows Server more than two sessions need the
   Remote Desktop Session Host role and its client access licenses from Microsoft. The server does
