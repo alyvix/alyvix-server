@@ -277,7 +277,8 @@ The database password is the exception: it is never read from the environment, a
 
 The agent script is `<service home>/alyvix_client/alyvix_client.py`. On Windows the service home is
 the parent of the folder of the executable, on Linux `/usr/lib/alyvix`; `ALYVIX_SERVICE_HOME`
-overrides both.
+overrides both. Its source is the folder `alyvix_client` of this repository, with the list of the
+Python packages it needs beside Alyvix (`requirements.txt`); the Linux packages install it.
 
 ## Installing the services
 

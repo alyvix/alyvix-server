@@ -1,0 +1,10 @@
+# SPDX-FileCopyrightText: 2026 Alan Pipitone
+# SPDX-License-Identifier: AGPL-3.0-or-later
+
+# What the agent imports beside the Alyvix package itself, which must be installed in the same
+# Python (it brings numpy and OpenCV). Install with:
+#   <python_home>/python -m pip install -r requirements.txt
+cryptography
+Flask
+gevent
+requests
