@@ -37,18 +37,27 @@ pub fn remove_leftover(path: &Path) {
 
 #[cfg(windows)]
 fn replace(from: &Path, to: &Path) -> Result<()> {
+    use windows::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION};
     use windows::Win32::Storage::FileSystem::{MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW};
     use windows::core::HSTRING;
 
-    // SAFETY: two NUL-terminated paths that live for the whole call.
-    unsafe {
-        MoveFileExW(
-            &HSTRING::from(from.as_os_str()),
-            &HSTRING::from(to.as_os_str()),
-            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
-        )
+    // Windows refuses the move while another program has the old file open, even for a moment: a
+    // reader of this server, a virus scanner, a backup. The move is tried again for half a second.
+    const TRIES: u64 = 10;
+    let busy = [ERROR_ACCESS_DENIED.to_hresult(), ERROR_SHARING_VIOLATION.to_hresult()];
+    let (from, to) = (HSTRING::from(from.as_os_str()), HSTRING::from(to.as_os_str()));
+    let mut tried = 0;
+    loop {
+        // SAFETY: two NUL-terminated paths that live for the whole call.
+        let moved = unsafe { MoveFileExW(&from, &to, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) };
+        match moved {
+            Err(error) if tried < TRIES && busy.contains(&error.code()) => {
+                tried += 1;
+                std::thread::sleep(std::time::Duration::from_millis(10 * tried));
+            }
+            moved => return moved.context("MoveFileExW failed"),
+        }
     }
-    .context("MoveFileExW failed")
 }
 
 #[cfg(unix)]
@@ -74,6 +83,28 @@ mod tests {
         write_atomic(&file, b"second").unwrap();
         assert_eq!(std::fs::read(&file).unwrap(), b"second");
         assert!(!dir.join("value.txt.tmp").exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn replaces_a_file_that_another_program_has_open_for_a_moment() {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows::Win32::Storage::FileSystem::FILE_SHARE_READ;
+
+        let dir = std::env::temp_dir().join(format!("alyvix-atomic-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("value.txt");
+        write_atomic(&file, b"first").unwrap();
+        // As a scanner opens it: others may read the file, not move or delete it.
+        let reader = std::fs::OpenOptions::new().read(true).share_mode(FILE_SHARE_READ.0).open(&file).unwrap();
+        let closes = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            drop(reader);
+        });
+        write_atomic(&file, b"second").unwrap();
+        closes.join().unwrap();
+        assert_eq!(std::fs::read(&file).unwrap(), b"second");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }
