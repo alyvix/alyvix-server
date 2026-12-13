@@ -11,10 +11,10 @@
 //! pictures are encoded again into one store: their pixels are the ones of the run, their bytes
 //! are not. `flow.jsonl`, `log.jsonl` and the files of `artifacts/` are the stored artifacts.
 //!
-//! What a stored run does not hold cannot come back: the videos of the pages after the first one,
-//! the frames of the store that no span names, whether a loop key was a number or a text that
-//! looks like one. A run stored before the server kept the whole log, the name of the test case
-//! and the trigger of its report gets a first line in its log that says so.
+//! What a stored run does not hold cannot come back: the frames of the store that no span names.
+//! A run stored before the server kept the whole log, the name of the test case and the trigger
+//! of its report gets a first line in its log that says so; its loop keys that are texts of
+//! digits come back as numbers.
 
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
@@ -64,6 +64,8 @@ pub struct Gathered {
     chains: HashMap<i64, Vec<FrameRow>>,
     values: Vec<RunValue>,
     artifacts: Vec<(RunArtifact, Vec<u8>)>,
+    /// By span: the places of the loop keys that the report wrote as texts of digits.
+    text_keys: HashMap<i32, Vec<i16>>,
 }
 
 impl Gathered {
@@ -113,7 +115,7 @@ pub async fn gather(db: &impl ConnectionTrait, tenant_id: i32, run_id: Uuid) -> 
     }
     let mut artifacts = Vec::with_capacity(listed.len());
     for listed in listed {
-        let stored = runs::artifact(db, tenant_id, run.id, listed.kind).await?.ok_or_else(|| DbErr::RecordNotFound(format!("the artifact {:?} of the run {}", listed.kind, run.id)))?;
+        let stored = runs::artifact(db, tenant_id, run.id, listed.kind, listed.number).await?.ok_or_else(|| DbErr::RecordNotFound(format!("the artifact {:?} of the run {}", listed.kind, run.id)))?;
         let mut data = Vec::with_capacity(usize::try_from(stored.size_bytes).unwrap_or(0));
         for (&seq, &length) in stored.seqs.iter().zip(&stored.sizes) {
             let piece = runs::artifact_bytes(db, tenant_id, (stored.id, stored.started_at), seq, 0, length).await?;
@@ -134,7 +136,8 @@ pub async fn gather(db: &impl ConnectionTrait, tenant_id: i32, run_id: Uuid) -> 
         }
     }
     let values = runs::values(db, tenant_id, &run, 0, u64::MAX).await?;
-    Ok(Gathered { run, parts, spans, shots, chains, values, artifacts })
+    let text_keys = runs::text_keys(db, tenant_id, &run).await?.into_iter().map(|keys| (keys.span_id, keys.text_keys)).collect();
+    Ok(Gathered { run, parts, spans, shots, chains, values, artifacts, text_keys })
 }
 
 fn codec(codec: BlobCodec) -> Codec {
@@ -174,8 +177,8 @@ struct Browser<'a> {
 }
 
 #[derive(Serialize)]
-struct Video {
-    file: &'static str,
+struct Video<'a> {
+    file: &'a str,
     start_us: i64,
 }
 
@@ -202,7 +205,7 @@ struct RunLine<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     browser: Option<Browser<'a>>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
-    videos: Vec<Video>,
+    videos: Vec<Video<'a>>,
 }
 
 /// One line of `spans.jsonl`.
@@ -294,10 +297,10 @@ fn reference(graph_ref: Option<&str>, item_ref: &str) -> anyhow::Result<Map<Stri
 }
 
 /// A loop key as the report wrote it. The column keeps texts: a key that reads as a whole number
-/// is given back as a number.
-fn loop_key(key: &str) -> Value {
+/// is given back as a number, unless the report wrote it as a text.
+fn loop_key(key: &str, text: bool) -> Value {
     match key.parse::<i64>() {
-        Ok(number) if number.to_string() == key => Value::from(number),
+        Ok(number) if !text && number.to_string() == key => Value::from(number),
         _ => Value::from(key),
     }
 }
@@ -352,18 +355,19 @@ pub fn write(gathered: &Gathered) -> anyhow::Result<Vec<u8>> {
     for (artifact, data) in &gathered.artifacts {
         let path = match artifact.kind {
             ArtifactKind::Video => {
-                videos.extend(artifact.start_offset_us.map(|start_us| Video { file: "video.webm", start_us }));
-                "artifacts/video.webm"
+                let file = artifact.file_name.as_deref().with_context(|| format!("the video {} has no file name", artifact.number))?;
+                videos.extend(artifact.start_offset_us.map(|start_us| Video { file, start_us }));
+                format!("artifacts/{file}")
             }
-            ArtifactKind::NetworkLog => "artifacts/network.har",
-            ArtifactKind::DiagnosticTrace => "artifacts/diagnostic.zip",
-            ArtifactKind::Flow => "flow.jsonl",
+            ArtifactKind::NetworkLog => "artifacts/network.har".to_owned(),
+            ArtifactKind::DiagnosticTrace => "artifacts/diagnostic.zip".to_owned(),
+            ArtifactKind::Flow => "flow.jsonl".to_owned(),
             ArtifactKind::Log => {
                 log_kept = true;
-                "log.jsonl"
+                "log.jsonl".to_owned()
             }
         };
-        report.insert(path, data.clone())?;
+        report.insert(&path, data.clone())?;
     }
 
     let platform = run.platform.ok_or_else(|| anyhow!("the run has no platform"))?;
@@ -419,7 +423,7 @@ pub fn write(gathered: &Gathered) -> anyhow::Result<Vec<u8>> {
             kind: span.kind,
             reference: reference(span.graph_ref.as_deref(), &span.item_ref)?,
             name: &span.name,
-            iteration: span.iteration.iter().map(|key| loop_key(key)).collect(),
+            iteration: span.iteration.iter().zip(0_i16..).map(|(key, place)| loop_key(key, gathered.text_keys.get(&span.span_id).is_some_and(|texts| texts.contains(&place)))).collect(),
             start_offset_us: span.start_offset_us,
             wall_us: span.wall_us,
             duration_us: span.duration_us,
@@ -474,7 +478,8 @@ mod tests {
     }
 
     #[test]
-    fn a_loop_key_that_reads_as_a_whole_number_is_a_number() {
-        assert_eq!([loop_key("2"), loop_key("-3"), loop_key("b"), loop_key("02"), loop_key("2.5")], [Value::from(2), Value::from(-3), Value::from("b"), Value::from("02"), Value::from("2.5")]);
+    fn a_loop_key_that_reads_as_a_whole_number_is_a_number_unless_the_report_wrote_a_text() {
+        assert_eq!([loop_key("2", false), loop_key("-3", false), loop_key("b", false), loop_key("02", false), loop_key("2.5", false)], [Value::from(2), Value::from(-3), Value::from("b"), Value::from("02"), Value::from("2.5")]);
+        assert_eq!(loop_key("2", true), Value::from("2"));
     }
 }

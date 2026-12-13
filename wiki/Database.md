@@ -74,7 +74,7 @@ Only the orchestrator changes the database. The web server waits until no migrat
 | Schema | Migrations | When |
 | --- | --- | --- |
 | `public` | `m0001_baseline`, `m0002_agents`, `m0003_drop_secret_columns` | Always. Between `m0002` and `m0003` the orchestrator moves the secrets of the old columns into the secrets store |
-| `alpha` | `m0001_schema` to `m0009_whole_report_of_a_run` | Only while `alpha.enabled` is `true` |
+| `alpha` | `m0001_schema` to `m0010_videos_and_loop_keys` | Only while `alpha.enabled` is `true` |
 
 The connections use the search path `"$user",public,alpha`.
 

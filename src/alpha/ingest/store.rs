@@ -178,7 +178,10 @@ async fn pictures(db: &impl ConnectionTrait, tenant_id: i32, frames: Vec<Frame>)
 }
 
 fn span_row(run_id: &str, started_at: DateTime<Utc>, span: Span) -> Value {
+    // The column keeps texts: remember which keys were texts that read as whole numbers.
+    let text_keys: Vec<usize> = span.iteration.iter().enumerate().filter(|(_, key)| key.is_numeric_text()).map(|(place, _)| place).collect();
     json!({
+        "text_keys": (!text_keys.is_empty()).then_some(text_keys),
         "run_id": run_id,
         "span_id": span.span_id,
         "parent_span_id": span.parent_span_id,
@@ -308,7 +311,7 @@ pub async fn store(db: &DatabaseConnection, origin: &Origin<'_>, assigned: Optio
         let artifact_id = Uuid::new_v4();
         let row = json!({
             "id": artifact_id.to_string(), "run_id": id, "kind": artifact.kind.to_value(), "content_type": artifact.content_type,
-            "start_offset_us": artifact.start_offset_us, "size_bytes": artifact.data.len(), "sha256": bytea(&artifact.sha256), "started_at": started_at,
+            "start_offset_us": artifact.start_offset_us, "number": artifact.number, "file_name": artifact.file_name, "size_bytes": artifact.data.len(), "sha256": bytea(&artifact.sha256), "started_at": started_at,
         });
         runs::insert(&transaction, Table::Artifacts, &[row]).await?;
         for (piece, seq) in artifact.data.chunks(CHUNK_BYTES).zip(0_i32..) {

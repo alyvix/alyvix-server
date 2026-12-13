@@ -37,13 +37,13 @@ const SCREENSHOTS: &str = "screenshots/run.axs";
 const TESTCASE: &str = "testcase/";
 /// Where a report keeps the files that `run.json` names as its videos.
 const VIDEOS: &str = "artifacts/";
-/// The artifacts that are stored. The videos of the pages after the first one are not: a run
-/// has one artifact of each kind. The way of the run is one of them: the nodes that the flow
-/// reached, in order, which a replay of the run on its graph follows. The whole log is another,
-/// so that the run can be given back as a report file.
-const ARTIFACTS: [(&str, ArtifactKind, &str); 5] = [
+/// The video of a report of a runtime that does not write `videos` in `run.json`.
+const FIRST_VIDEO: &str = "video.webm";
+/// The other artifacts that are stored, each once. The way of the run is one of them: the nodes
+/// that the flow reached, in order, which a replay of the run on its graph follows. The whole log
+/// is another, so that the run can be given back as a report file.
+const ARTIFACTS: [(&str, ArtifactKind, &str); 4] = [
     (FLOW, ArtifactKind::Flow, "application/x-ndjson"),
-    ("artifacts/video.webm", ArtifactKind::Video, "video/webm"),
     ("artifacts/network.har", ArtifactKind::NetworkLog, "application/json"),
     ("artifacts/diagnostic.zip", ArtifactKind::DiagnosticTrace, "application/zip"),
     (LOG, ArtifactKind::Log, "application/x-ndjson"),
@@ -185,6 +185,11 @@ pub enum LoopKey {
 }
 
 impl LoopKey {
+    /// A text that reads as a whole number, such as `"2"`: kept as a text, it would come back as a number.
+    pub fn is_numeric_text(&self) -> bool {
+        matches!(self, Self::Text(text) if text.parse::<i64>().is_ok_and(|number| number.to_string() == *text))
+    }
+
     pub fn into_text(self) -> String {
         match self {
             Self::Number(number) => number.to_string(),
@@ -340,8 +345,23 @@ pub struct Artifact {
     /// When a video began, in microseconds from the start of the run on the clock of the
     /// machine; `None` for the other artifacts and for a video of an older runtime.
     pub start_offset_us: Option<i64>,
+    /// The place of a video in `videos`; 0 for the other artifacts.
+    pub number: i16,
+    /// The name of a video under `artifacts/`, one that [`video_file`] allows; `None` for the
+    /// other artifacts.
+    pub file_name: Option<String>,
     pub sha256: [u8; 32],
     pub data: Vec<u8>,
+}
+
+/// A name that the runtime gives a video: `video.webm`, or `video-<one or two digits>.webm`. Only
+/// such a name becomes the name of a file, so a report cannot name another entry or a path.
+fn video_file(name: &str) -> bool {
+    match name.strip_prefix("video").and_then(|rest| rest.strip_suffix(".webm")) {
+        Some("") => true,
+        Some(rest) => rest.strip_prefix('-').is_some_and(|digits| (1..=2).contains(&digits.len()) && digits.bytes().all(|byte| byte.is_ascii_digit())),
+        None => false,
+    }
 }
 
 /// The test case inside a report.
@@ -549,14 +569,30 @@ pub fn read(bytes: &[u8], limits: &Limits) -> Result<Report, Invalid> {
     check(&run, &mut spans, &values, frames.len())?;
     let definition = definition(&archive)?;
     lines::<FlowLine>(&archive, FLOW)?;
-    if let Some(video) = run.videos.iter().find(|video| archive.get(&format!("{VIDEOS}{}", video.file)).is_none()) {
-        return rule(format!("run.json names the video {:?}, which the report does not hold", video.file));
+    if let Some(video) = run.videos.iter().find(|video| !video_file(&video.file)) {
+        return rule(format!("run.json names the video {:?}, which is not the name of a video of a report", video.file));
+    }
+    if let Some((_, video)) = run.videos.iter().enumerate().find(|(number, video)| run.videos[..*number].iter().any(|before| before.file == video.file)) {
+        return rule(format!("run.json names the video {:?} twice", video.file));
     }
     let mut artifacts = Vec::new();
+    for (number, video) in run.videos.iter().enumerate() {
+        let Some(data) = archive.remove(&format!("{VIDEOS}{}", video.file)) else {
+            return rule(format!("run.json names the video {:?}, which the report does not hold", video.file));
+        };
+        // At most 111 names are allowed, so the place fits.
+        let number = i16::try_from(number).unwrap_or(i16::MAX);
+        artifacts.push(Artifact { kind: ArtifactKind::Video, content_type: "video/webm", start_offset_us: Some(video.start_us), number, file_name: Some(video.file.clone()), sha256: Sha256::digest(&data).into(), data });
+    }
+    // A runtime that does not write `videos` keeps the video of its first page only.
+    if run.videos.is_empty()
+        && let Some(data) = archive.remove(&format!("{VIDEOS}{FIRST_VIDEO}"))
+    {
+        artifacts.push(Artifact { kind: ArtifactKind::Video, content_type: "video/webm", start_offset_us: None, number: 0, file_name: Some(FIRST_VIDEO.to_owned()), sha256: Sha256::digest(&data).into(), data });
+    }
     for (path, kind, content_type) in ARTIFACTS {
         if let Some(data) = archive.remove(path) {
-            let start_offset_us = run.videos.iter().find(|video| path.strip_prefix(VIDEOS) == Some(video.file.as_str())).map(|video| video.start_us);
-            artifacts.push(Artifact { kind, content_type, start_offset_us, sha256: Sha256::digest(&data).into(), data });
+            artifacts.push(Artifact { kind, content_type, start_offset_us: None, number: 0, file_name: None, sha256: Sha256::digest(&data).into(), data });
         }
     }
     Ok(Report { manifest, run, spans, values, definition, frames, artifacts })
@@ -625,26 +661,38 @@ mod tests {
         }
     }
 
-    /// The start of the stored video comes from `run.json`; a video that `run.json` names and
-    /// the report does not hold refuses the report.
+    /// Every video that `run.json` names is kept, in its order, with its name and its start; a
+    /// video that `run.json` names and the report does not hold, a name that is not one of a
+    /// video and a name given twice refuse the report.
     #[test]
-    fn the_start_of_a_video_is_kept_with_the_video() {
+    fn every_video_is_kept_with_its_name_and_its_start() {
         let run_with = |videos: &str| {
             let archive = Archive::read(&fixture(), &Limits::default()).unwrap();
             let mut run: Value = serde_json::from_slice(archive.get(RUN).unwrap()).unwrap();
             run["videos"] = serde_json::from_str(videos).unwrap();
             run.to_string()
         };
-        let mut archive = Archive::read(&with_entry(RUN, &run_with(r#"[{"file":"video.webm","start_us":1500000}]"#)), &Limits::default()).unwrap();
-        assert!(refused(&archive.to_bytes().unwrap()).contains(r#"names the video "video.webm""#));
+        let mut archive = Archive::read(&with_entry(RUN, &run_with(r#"[{"file":"video.webm","start_us":1500000},{"file":"video-2.webm","start_us":4000000}]"#)), &Limits::default()).unwrap();
         archive.insert("artifacts/video.webm", b"video".to_vec()).unwrap();
+        assert!(refused(&archive.to_bytes().unwrap()).contains(r#"names the video "video-2.webm""#));
+        archive.insert("artifacts/video-2.webm", b"second".to_vec()).unwrap();
         archive.insert("artifacts/network.har", b"{}".to_vec()).unwrap();
         archive.seal().unwrap();
         let report = read(&archive.to_bytes().unwrap(), &Limits::default()).unwrap();
-        let starts: Vec<_> = report.artifacts.iter().map(|artifact| (artifact.kind, artifact.start_offset_us)).collect();
-        assert_eq!(starts, [(ArtifactKind::Video, Some(1_500_000)), (ArtifactKind::NetworkLog, None), (ArtifactKind::Log, None)]);
+        let kept: Vec<_> = report.artifacts.iter().map(|artifact| (artifact.kind, artifact.number, artifact.file_name.as_deref(), artifact.start_offset_us, artifact.data.len())).collect();
+        assert_eq!(
+            kept,
+            [(ArtifactKind::Video, 0, Some("video.webm"), Some(1_500_000), 5), (ArtifactKind::Video, 1, Some("video-2.webm"), Some(4_000_000), 6), (ArtifactKind::NetworkLog, 0, None, None, 2), (ArtifactKind::Log, 0, None, None, report.artifacts[3].data.len())]
+        );
 
-        for (videos, why) in [(r#"[{"file":"video.webm","start_us":-1}]"#, "invalid value"), (r#"[{"file":"video.webm"}]"#, "missing field"), (r#"[{"file":"video.webm","start_us":0,"more":1}]"#, "unknown field")] {
+        for (videos, why) in [
+            (r#"[{"file":"video.webm","start_us":-1}]"#, "invalid value"),
+            (r#"[{"file":"video.webm"}]"#, "missing field"),
+            (r#"[{"file":"video.webm","start_us":0,"more":1}]"#, "unknown field"),
+            (r#"[{"file":"../run.json","start_us":0}]"#, "not the name of a video"),
+            (r#"[{"file":"video-123.webm","start_us":0}]"#, "not the name of a video"),
+            (r#"[{"file":"video.webm","start_us":0},{"file":"video.webm","start_us":1}]"#, "twice"),
+        ] {
             let refusal = refused(&with_entry(RUN, &run_with(videos)));
             assert!(refusal.contains(why), "{refusal}");
         }

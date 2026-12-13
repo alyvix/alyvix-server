@@ -142,7 +142,7 @@ channels (see [Performance data](Performance-data)).
 | List the runs of a tenant | `GET /alpha/v1/{tenant_name}/runs` |
 | One run, its spans and artifacts | `GET /alpha/v1/{tenant_name}/runs/{run_id}` |
 | A screenshot of a span | `GET .../runs/{run_id}/screenshots/{span_id}/{role}` |
-| An artifact (video, network log, trace, way of the run, log) | `GET .../runs/{run_id}/artifacts/{kind}` |
+| An artifact (video, network log, trace, way of the run, log); `?number=<n>` for the video of a later page, as the run lists it | `GET .../runs/{run_id}/artifacts/{kind}` |
 | The run as one report file, to open in Alyvix Studio or with `alyvix report show` | `GET .../runs/{run_id}/report` |
 | The trend and summary of the measures | `GET /alpha/v1/{tenant_name}/testcases/{testcase_id}/measures`, `.../measures/summary` |
 | Upload a report of a run made elsewhere | `POST /alpha/v1/{tenant_name}/runs` (role `editor` or `uploader`) |

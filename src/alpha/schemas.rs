@@ -772,6 +772,17 @@ pub struct ScreenshotQuery {
     pub format: ImageFormat,
 }
 
+/// Query of `GET /alpha/v1/{tenant_name}/runs/{run_id}/artifacts/{kind}`.
+#[derive(Debug, Deserialize, IntoParams)]
+#[into_params(parameter_in = Query)]
+#[serde(deny_unknown_fields)]
+pub struct ArtifactQuery {
+    /// Which video, as `number` in the artifacts of the run says; 0, the first one, when it is
+    /// left out. The other kinds have only 0.
+    #[serde(default)]
+    pub number: u8,
+}
+
 /// The longest item of a measure that a query takes.
 const ITEM_MAX: usize = 1024;
 /// The time of the measures when a query does not give `from`: the 24 hours before `to`, which is

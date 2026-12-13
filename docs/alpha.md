@@ -780,10 +780,10 @@ of it.
 | Route | Does |
 | --- | --- |
 | `GET /alpha/v1/{tenant_name}/runs` | The runs, the newest first, in pages (`limit`, `offset`, `next_offset` as for the test cases). Filters: `testcase_id`, `from` (included), `to` (not included), `exit` (`ok`, `warning`, `critical`, `failed`) |
-| `GET .../runs/{run_id}` | The run, its artifacts (kind, media type, size, SHA-256, and for a video `start_offset_us`: when it began) and one page of its spans, with the same `limit` and `offset` |
+| `GET .../runs/{run_id}` | The run, its artifacts (kind, media type, size, SHA-256, and for a video `start_offset_us`: when it began, `number`: its place in the order the pages opened, and `file_name`: its name in the report) and one page of its spans, with the same `limit` and `offset` |
 | `GET .../runs/{run_id}/values` | Its values (variables, outputs, texts, lines of the console), in the order of the run, in pages |
 | `GET .../runs/{run_id}/screenshots/{span_id}/{role}` | A screenshot of a span (`success`, `failure` or `annotation`) as one image file: WebP, or PNG with `?format=png` |
-| `GET .../runs/{run_id}/artifacts/{kind}` | An artifact (`video`, `network_log`, `diagnostic_trace`, `flow` or `log`), whole or one range of its bytes |
+| `GET .../runs/{run_id}/artifacts/{kind}` | An artifact (`video`, `network_log`, `diagnostic_trace`, `flow` or `log`), whole or one range of its bytes. `?number=<n>` picks a video of a later page: the `number` that the run lists for it; without it, the first one |
 | `GET .../runs/{run_id}/report` | The run as one report file (`.report.alyvix`), which the runtime and the editor open as a file of `alyvix run`, see [The report file of a run](#the-report-file-of-a-run) |
 | `POST /alpha/v1/{tenant_name}/runs` | Editors only: stores the report file of a run made outside the server, see [Uploading a report](#uploading-a-report) |
 
@@ -903,15 +903,17 @@ viewer may ask; a run of another tenant is 404.
 - **What does not come back as it was sent.** The values are the same, the bytes may not be:
   numbers come back as decimals (`2000.0`), the attributes of a span in another order, and a
   `"truncated": false` is left out. The pictures have the same pixels but other bytes: they are
-  encoded again, without loss. A key of a loop that is a text of digits comes back as a number.
-  The videos of the pages that opened after the first one, and the frames of `run.axs` that no
-  span shows, were never stored. A run uploaded with the logic of a revision that the server has
-  already holds the test case of that revision.
+  encoded again, without loss. The frames of `run.axs` that no span shows were never stored. A
+  run uploaded with the logic of a revision that the server has already holds the test case of
+  that revision. Every video comes back byte for byte under its name, with `videos` of `run.json`
+  as the report had it, and a key of a loop comes back as a number or a text, as it was written
+  (`run_spans.text_keys` keeps the places of the keys that are texts of digits).
 - **A run stored before the server kept whole reports** (before `m0009`) has no `log` artifact
   and no `testcase_name`, `report_trigger` or `browser_headless`. Its `log.jsonl` starts with a
   warning line that says so, then has the lines of the console of the browser; the name is the
   one of the test case now, the trigger is `schedule` for a run of a schedule and `manual` for
-  the others, and the browser is taken as headless.
+  the others, and the browser is taken as headless. A run stored before `m0010` gives a key of a
+  loop that is a text of digits back as a number.
 
 ```mermaid
 sequenceDiagram
@@ -931,12 +933,16 @@ _The report file of a run. Every read takes the tenant; the archive is written o
 everything it needs is read and under the limit._
 
 One test needs the database (`cargo test -- --ignored alpha::api::runs::tests::an_uploaded_report_comes_back`):
-the report of the fixtures, with a video, a network log, a way of the run, a metric and a line of
-the console, is uploaded and read back as a file. The two files hold the same members; the
-members of `testcase/`, `manifest.json`, the artifacts, `flow.jsonl` and `log.jsonl` are equal
-byte for byte, and `run.json`, the lines of `spans.jsonl` and `values.jsonl` and the pictures of
-`run.axs` are equal in content. The same run with the new columns emptied and its `log` deleted
-gives the warning line; a run without a report gives 409, another tenant and an unknown run 404.
+the report of the fixtures, with the videos of two pages, a network log, a way of the run,
+metrics whose names have a dot (`score.c1`), loop keys `2`, `"2"` and `"b"` and a line of the
+console, is uploaded and read back as a file. The two files hold the same members; the members
+of `testcase/`, `manifest.json`, the artifacts (both videos), `flow.jsonl` and `log.jsonl` are
+equal byte for byte, and `run.json` (with its `videos`), the lines of `spans.jsonl` (with the
+three keys as they were written) and `values.jsonl` and the pictures of `run.axs` are equal in
+content. `GET .../runs/{run_id}` lists both videos with their `number` and `file_name`, and the
+metrics with their names; `?number=1` gives the second video, `?number=2` is 404. The same run
+with the new columns emptied and its `log` deleted gives the warning line and the key `"2"` as a
+number; a run without a report gives 409, another tenant and an unknown run 404.
 
 ## Measures in the API
 
@@ -1251,9 +1257,11 @@ left out: nothing uses it yet. The columns are in `migration/src/alpha/m0001_sch
 `m0005_package_hashes.sql` gives a package of `tenant_packages` several hashes,
 `m0006_runner_browser_sandbox.sql` adds the column `browser_sandbox` of `runners`, and
 `m0007_way_of_a_run.sql` adds the artifact kind `flow`, `m0008_start_of_a_video.sql` adds the
-column `start_offset_us` of `run_artifacts`, and `m0009_whole_report_of_a_run.sql` adds the artifact kind `log` and the columns `testcase_name`,
-`report_trigger` and `browser_headless` of `runs`, which the
-[report file of a run](#the-report-file-of-a-run) needs._
+column `start_offset_us` of `run_artifacts`, `m0009_whole_report_of_a_run.sql` adds the artifact
+kind `log` and the columns `testcase_name`, `report_trigger` and `browser_headless` of `runs`,
+which the [report file of a run](#the-report-file-of-a-run) needs, and
+`m0010_videos_and_loop_keys.sql` adds the columns `number` and `file_name` of `run_artifacts`
+(every video of a run, one row each) and `text_keys` of `run_spans`._
 
 - **Made only with the switch on.** The orchestrator makes the schema and applies its migrations
   at its start (`alpha::db::migrate`), after the ones of the public schema. The web server waits
@@ -1656,13 +1664,19 @@ of a refused file is kept._
   shown is never stored. The identity of a frame (`Frame::sha256`) is the hash of its payload; for
   a delta frame the hash of its base comes first, because the same difference from another base is
   another picture.
-- **Artifacts**: the first video, the network log, the diagnostic trace and the log. The videos of the
-  pages that opened later are not stored: the table has one artifact of each kind for a run.
-  When `run.json` says when the video began (`videos`, in reports of a runtime that writes it),
-  that start is kept with the video (`run_artifacts.start_offset_us`, microseconds from the start
-  of the run on the clock of the machine), so that a viewer shows the video in step with the
-  replay of the run. A video that `run.json` names and the report does not hold refuses the
-  report.
+- **Artifacts**: every video, the network log, the diagnostic trace and the log. The videos are
+  the files that `videos` of `run.json` names (in reports of a runtime that writes it), and only
+  those, each with its place in the list (`run_artifacts.number`, 0 for the first page), its name
+  (`file_name`) and when it began (`start_offset_us`, microseconds from the start of the run on
+  the clock of the machine), so that a viewer shows each video in step with the replay of the
+  run. A name must be one that the runtime gives, `video.webm` or `video-<one or two
+  digits>.webm`, so a report cannot name another entry or a path, and there are at most 111
+  videos; a name given twice, or a video that `run.json` names and the report does not hold,
+  refuses the report. Their bytes count against the limit of the whole report (64 MiB). A report
+  without `videos` keeps `artifacts/video.webm` only, without a start.
+- **Loop keys** are kept as texts (`run_spans.iteration`); a key that the report wrote as a text
+  although it reads as a whole number, such as `"2"`, has its place in `text_keys`, so that the
+  report file of the run gives it back as a text.
 - **The way of the run** (`flow.jsonl`, in reports of a runtime that writes it): one line for
   each node that the flow reached, in the order they began, measured or not. Every line is
   read, and a line that is not such a step refuses the report; the lines are then stored as
@@ -1895,7 +1909,7 @@ the attribute `status`.
 | `iteration` | measure | The keys of the loops around it, the outermost first, joined with `/`; only inside a loop |
 | `duration_us`, `wall_us`, `timing_source` | measure | The measure and the time on the wall |
 | `warning_ms`, `critical_ms`, `timeout_ms` | measure | The limits that the measure has |
-| `metric.<name>` | measure | Each metric of the span, for example `metric.ttfb` |
+| `metric.<name>` | measure | Each metric of the span, for example `metric.ttfb`, or `metric.score.c1` for the score of a component of a step of vision: the name of the metric is kept as it is, dots included |
 
 The resource of each signal is the one of the traces of Alyvix 4: `service.name`,
 `service.version`, `host.name`, `deployment.environment` and `tenant_secret` of the channel.
@@ -1967,7 +1981,7 @@ named after its test case.
 | Tag | `testcase`, `testcase_id` | The name and the id of the test case |
 | Field | `duration_us`, `wall_us` | Integers; left out for a measure that was not executed |
 | Field | `warning_ms`, `critical_ms`, `timeout_ms` | Floats, the limits that the measure has |
-| Field | `metric.<name>` | Floats, the metrics of the span |
+| Field | `metric.<name>` | Floats, the metrics of the span. A dot in a name, as in `metric.score.c1`, is written as it is: the line protocol escapes only commas, equal signs, spaces and backslashes |
 | Field | `run_id` | A string, the id of the run. Every line has it, so a line of a measure that was not executed still has a field |
 | Timestamp | | The start of the measure in nanoseconds; for a measure that was not executed, the start of the run |
 

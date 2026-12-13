@@ -470,6 +470,20 @@ mod tests {
         assert!(spans.iter().flat_map(|span| span.attributes.iter()).all(|attribute| !["url", "base_url", "password"].contains(&attribute.key.as_str())));
     }
 
+    /// The scores of a step of vision are metrics whose names have a dot (`score.<component>`):
+    /// they leave as they are, in the line protocol (which NATS sends) and in the trace.
+    #[test]
+    fn metric_names_with_a_dot_leave_as_they_are() {
+        let mut stored = fixed_run();
+        stored.spans[3].metrics = json!({"score": 0.92, "threshold": 0.8, "score.c1": 0.95});
+        let line = line_protocol_v2(&stored).into_iter().find(|line| line.contains("measure=open_login")).unwrap();
+        assert!(line.contains(",metric.score=0.92,metric.score.c1=0.95,metric.threshold=0.8,run_id="), "{line}");
+        let attributes = span_attributes(&stored.spans[3]);
+        for (key, value) in [("metric.score", 0.92), ("metric.score.c1", 0.95), ("metric.threshold", 0.8)] {
+            assert_eq!(value_of(&attributes, key), Some(&Value::F64(value)), "{key}");
+        }
+    }
+
     #[test]
     fn a_run_without_a_report_is_a_trace_of_one_span_marked_as_an_error() {
         let exporter = InMemorySpanExporter::default();

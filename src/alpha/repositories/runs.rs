@@ -180,6 +180,13 @@ pub struct RunArtifact {
     /// When a video began, in microseconds from the start of the run on the clock of the
     /// machine. `null` for the other artifacts, and for a video whose report did not say it.
     pub start_offset_us: Option<i64>,
+    /// The place of a video among the videos of the run, in the order their pages opened: 0 for
+    /// the first one and for the other artifacts. `GET .../artifacts/video?number=<number>`.
+    pub number: i16,
+    /// The name of a video in the report, for example `video-2.webm`; `null` for the other
+    /// artifacts.
+    #[schema(example = "video.webm")]
+    pub file_name: Option<String>,
 }
 
 /// An artifact whose bytes are about to be read, and its pieces in order.
@@ -210,6 +217,14 @@ pub struct ScreenshotRow {
     pub span_id: i32,
     pub role: ScreenshotRole,
     pub blob_id: i64,
+}
+
+/// The loop keys of a span that its report wrote as texts although they read as whole numbers.
+#[derive(Debug, Clone, FromQueryResult)]
+pub struct TextKeys {
+    pub span_id: i32,
+    /// Places in `iteration`, from 0.
+    pub text_keys: Vec<i16>,
 }
 
 /// What a report file of a run needs besides the rows that the API shows.
@@ -308,7 +323,7 @@ pub async fn values(db: &impl ConnectionTrait, tenant_id: i32, run: &Run, offset
 /// The artifacts of a run of the tenant, without their bytes.
 pub async fn artifacts(db: &impl ConnectionTrait, tenant_id: i32, run: &Run) -> Result<Vec<RunArtifact>, DbErr> {
     let sql = format!(
-        "SELECT kind::text AS kind, content_type, size_bytes, encode(sha256, 'hex') AS sha256, start_offset_us FROM alpha.run_artifacts WHERE run_id = $1 AND started_at = $2 AND {OF_TENANT} ORDER BY kind"
+        "SELECT kind::text AS kind, content_type, size_bytes, encode(sha256, 'hex') AS sha256, start_offset_us, number, file_name FROM alpha.run_artifacts WHERE run_id = $1 AND started_at = $2 AND {OF_TENANT} ORDER BY kind, number"
     );
     RunArtifact::find_by_statement(statement(sql, [run.id.into(), run.started_at.into(), tenant_id.into()])).all(db).await
 }
@@ -317,6 +332,12 @@ pub async fn artifacts(db: &impl ConnectionTrait, tenant_id: i32, run: &Run) -> 
 pub async fn screenshots(db: &impl ConnectionTrait, tenant_id: i32, run: &Run) -> Result<Vec<ScreenshotRow>, DbErr> {
     let sql = format!("SELECT span_id, role::text AS role, blob_id FROM alpha.run_span_screenshots WHERE run_id = $1 AND started_at = $2 AND {OF_TENANT} ORDER BY span_id, role");
     ScreenshotRow::find_by_statement(statement(sql, [run.id.into(), run.started_at.into(), tenant_id.into()])).all(db).await
+}
+
+/// The spans of a run of the tenant that have loop keys that are texts of digits.
+pub async fn text_keys(db: &impl ConnectionTrait, tenant_id: i32, run: &Run) -> Result<Vec<TextKeys>, DbErr> {
+    let sql = format!("SELECT span_id, text_keys FROM alpha.run_spans WHERE run_id = $1 AND started_at = $2 AND text_keys IS NOT NULL AND {OF_TENANT}");
+    TextKeys::find_by_statement(statement(sql, [run.id.into(), run.started_at.into(), tenant_id.into()])).all(db).await
 }
 
 /// The parts of the report file of a run of the tenant that the API does not show. The test case
@@ -354,14 +375,14 @@ pub async fn chain(db: &impl ConnectionTrait, tenant_id: i32, blob_id: i64) -> R
 }
 
 /// An artifact of a run of the tenant, with the number and the size of each of its pieces.
-pub async fn artifact(db: &impl ConnectionTrait, tenant_id: i32, run_id: Uuid, kind: ArtifactKind) -> Result<Option<StoredArtifact>, DbErr> {
+pub async fn artifact(db: &impl ConnectionTrait, tenant_id: i32, run_id: Uuid, kind: ArtifactKind, number: i16) -> Result<Option<StoredArtifact>, DbErr> {
     let sql = "SELECT a.id, a.started_at, a.content_type, a.size_bytes, \
                ARRAY(SELECT c.seq FROM alpha.run_artifact_chunks c WHERE c.artifact_id = a.id AND c.started_at = a.started_at ORDER BY c.seq) AS seqs, \
                ARRAY(SELECT octet_length(c.data) FROM alpha.run_artifact_chunks c WHERE c.artifact_id = a.id AND c.started_at = a.started_at ORDER BY c.seq) AS sizes \
                FROM alpha.runs r JOIN alpha.run_artifacts a ON a.run_id = r.id AND a.started_at = r.started_at \
-               WHERE r.id = $1 AND r.tenant_id = $2 AND a.kind::text = $3";
+               WHERE r.id = $1 AND r.tenant_id = $2 AND a.kind::text = $3 AND a.number = $4";
     let kind = sea_orm::ActiveEnum::to_value(&kind);
-    StoredArtifact::find_by_statement(statement(sql, [run_id.into(), tenant_id.into(), kind.into()])).one(db).await
+    StoredArtifact::find_by_statement(statement(sql, [run_id.into(), tenant_id.into(), kind.into(), number.into()])).one(db).await
 }
 
 /// One point of the trend of a measure: one span of one run. A span inside a loop has a point for

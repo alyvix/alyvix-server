@@ -35,7 +35,7 @@ use crate::alpha::report_file::{self, Unavailable};
 use crate::alpha::repositories::runs::{self, FrameRow};
 use crate::alpha::repositories::testcases;
 use crate::alpha::runs::run::REPORT_MAX_BYTES;
-use crate::alpha::schemas::{ErrorBody, ImageFormat, Paging, RunInfo, RunPage, RunQuery, RunUploaded, ScreenshotQuery, ValuePage};
+use crate::alpha::schemas::{ArtifactQuery, ErrorBody, ImageFormat, Paging, RunInfo, RunPage, RunQuery, RunUploaded, ScreenshotQuery, ValuePage};
 use crate::api::extract::{Read, Tenant, Upload, ValidPath, ValidQuery};
 use crate::platform::identity::hex;
 use crate::state::AppState;
@@ -172,8 +172,8 @@ fn pieces(seqs: &[i32], sizes: &[i32], first: u64, last: u64) -> Vec<(i32, i32, 
     read
 }
 
-async fn artifact(db: &DatabaseConnection, tenant_id: i32, path: &ArtifactPath, headers: &HeaderMap) -> ApiResult<Response> {
-    let stored = runs::artifact(db, tenant_id, path.run_id, path.kind).await?.ok_or_else(ApiError::not_found)?;
+async fn artifact(db: &DatabaseConnection, tenant_id: i32, path: &ArtifactPath, number: u8, headers: &HeaderMap) -> ApiResult<Response> {
+    let stored = runs::artifact(db, tenant_id, path.run_id, path.kind, number.into()).await?.ok_or_else(ApiError::not_found)?;
     let total: i64 = stored.sizes.iter().map(|&size| i64::from(size)).sum();
     if total != stored.size_bytes || stored.seqs.len() != stored.sizes.len() {
         return Err(anyhow::anyhow!("the pieces of the artifact {} have {total} bytes, not {}", stored.id, stored.size_bytes).into());
@@ -291,7 +291,7 @@ pub async fn read_run(scope: Tenant<Read>, ValidPath(path): ValidPath<RunPath>, 
 
 #[utoipa::path(
     get, path = "/{tenant_name}/runs/{run_id}/report", tag = "runs", summary = "The run as one report file, as the runtime writes it",
-    description = "The file opens in the runtime and in the report viewer of Studio as the file of the run. The test case is the revision of the run, the pictures are encoded again with the same pixels, and the videos of the pages after the first one are not there: the server does not keep them.",
+    description = "The file opens in the runtime and in the report viewer of Studio as the file of the run. The test case is the revision of the run, the pictures are encoded again with the same pixels. Every video of the run is there, as the report had it.",
     params(("tenant_name" = String, Path), ("run_id" = Uuid, Path)),
     responses(
         (status = 200, description = "The report file, with Content-Disposition and a name that ends with `.report.alyvix`", body = Vec<u8>, content_type = "application/vnd.alyvix.report+zip"),
@@ -343,7 +343,7 @@ pub async fn read_screenshot(
 #[utoipa::path(
     get, path = "/{tenant_name}/runs/{run_id}/artifacts/{kind}", tag = "runs", summary = "An artifact of a run, whole or one range of its bytes",
     params(
-        ("tenant_name" = String, Path), ("run_id" = Uuid, Path), ("kind" = ArtifactKind, Path),
+        ("tenant_name" = String, Path), ("run_id" = Uuid, Path), ("kind" = ArtifactKind, Path), ArtifactQuery,
         ("Range" = Option<String>, Header, description = "One range of bytes, for example `bytes=0-1048575`")
     ),
     responses(
@@ -354,8 +354,8 @@ pub async fn read_screenshot(
         (status = 422, body = ErrorBody)
     )
 )]
-pub async fn read_artifact(scope: Tenant<Read>, ValidPath(path): ValidPath<ArtifactPath>, State(state): State<AppState>, headers: HeaderMap) -> ApiResult<Response> {
-    artifact(&state.db, scope.tenant.id, &path, &headers).await
+pub async fn read_artifact(scope: Tenant<Read>, ValidPath(path): ValidPath<ArtifactPath>, ValidQuery(query): ValidQuery<ArtifactQuery>, State(state): State<AppState>, headers: HeaderMap) -> ApiResult<Response> {
+    artifact(&state.db, scope.tenant.id, &path, query.number, &headers).await
 }
 
 #[cfg(test)]
@@ -728,28 +728,28 @@ mod tests {
         // Listed by the name of their kind: the log, then the video.
         assert_eq!((listed.len(), listed[0].kind, listed[1].kind, listed[1].content_type.as_str(), listed[1].size_bytes), (2, ArtifactKind::Log, ArtifactKind::Video, "video/webm", i64::try_from(size).unwrap()));
 
-        let whole = artifact(db, ours, &kind, &HeaderMap::new()).await.unwrap();
+        let whole = artifact(db, ours, &kind, 0, &HeaderMap::new()).await.unwrap();
         let headers = whole.headers().clone();
         assert_eq!((whole.status(), &headers[header::CONTENT_TYPE], &headers[header::ACCEPT_RANGES]), (StatusCode::OK, &HeaderValue::from_static("video/webm"), &HeaderValue::from_static("bytes")));
         assert_eq!(headers[header::CONTENT_LENGTH], HeaderValue::from(size));
         assert!(body(whole).await == video);
 
         // A range across the two pieces, and the last bytes.
-        let across = artifact(db, ours, &kind, &with(header::RANGE, &format!("bytes={}-{}", PIECE - 5, PIECE + 4))).await.unwrap();
+        let across = artifact(db, ours, &kind, 0, &with(header::RANGE, &format!("bytes={}-{}", PIECE - 5, PIECE + 4))).await.unwrap();
         assert_eq!((across.status(), across.headers()[header::CONTENT_RANGE].to_str().unwrap()), (StatusCode::PARTIAL_CONTENT, format!("bytes {}-{}/{size}", PIECE - 5, PIECE + 4).as_str()));
         assert_eq!(across.headers()[header::CONTENT_LENGTH], HeaderValue::from(10));
         assert_eq!(body(across).await, video[PIECE - 5..PIECE + 5]);
-        let tail = artifact(db, ours, &kind, &with(header::RANGE, "bytes=-3")).await.unwrap();
+        let tail = artifact(db, ours, &kind, 0, &with(header::RANGE, "bytes=-3")).await.unwrap();
         assert_eq!(body(tail).await, video[size - 3..]);
 
-        let outside = artifact(db, ours, &kind, &with(header::RANGE, &format!("bytes={size}-"))).await.unwrap();
+        let outside = artifact(db, ours, &kind, 0, &with(header::RANGE, &format!("bytes={size}-"))).await.unwrap();
         assert_eq!((outside.status(), outside.headers()[header::CONTENT_RANGE].to_str().unwrap()), (StatusCode::RANGE_NOT_SATISFIABLE, format!("bytes */{size}").as_str()));
         assert_eq!(outside.extensions().get::<ApiError>().map(|error| error.code), Some("range_not_satisfiable"));
 
         // Another kind, another tenant, or the key of the artifact given to another tenant.
-        assert_eq!(refused(artifact(db, ours, &ArtifactPath { run_id, kind: ArtifactKind::NetworkLog }, &HeaderMap::new()).await), (StatusCode::NOT_FOUND, "not_found"));
-        assert_eq!(refused(artifact(db, others, &kind, &HeaderMap::new()).await), (StatusCode::NOT_FOUND, "not_found"));
-        let stored = runs::artifact(db, ours, run_id, ArtifactKind::Video).await.unwrap().unwrap();
+        assert_eq!(refused(artifact(db, ours, &ArtifactPath { run_id, kind: ArtifactKind::NetworkLog }, 0, &HeaderMap::new()).await), (StatusCode::NOT_FOUND, "not_found"));
+        assert_eq!(refused(artifact(db, others, &kind, 0, &HeaderMap::new()).await), (StatusCode::NOT_FOUND, "not_found"));
+        let stored = runs::artifact(db, ours, run_id, ArtifactKind::Video, 0).await.unwrap().unwrap();
         assert_eq!((stored.seqs.clone(), stored.sizes.clone()), (vec![0, 1], vec![i32::try_from(PIECE).unwrap(), 10]));
         assert!(runs::artifact_bytes(db, others, (stored.id, stored.started_at), 0, 0, 10).await.unwrap().is_none());
         assert_eq!(runs::artifact_bytes(db, ours, (stored.id, stored.started_at), 1, 2, 3).await.unwrap().unwrap(), video[PIECE + 2..PIECE + 5]);
@@ -800,16 +800,19 @@ mod tests {
         }
         let (ours, others) = (ids[0], ids[1]);
         let (now, run_id) = (Utc::now(), Uuid::new_v4());
-        // The report of the fixtures with what a runtime writes besides: the way of the run, a
-        // video with its start, a network log, a metric, a line of the browser console.
+        // The report of the fixtures with what a runtime writes besides: the way of the run, the
+        // videos of two pages with their starts, a network log, a metric, a line of the browser
+        // console, and loop keys that are a number, a text of digits and a text.
         let mut sent = Archive::read(&report_file(run_id, now - Duration::hours(1), None), &Limits::default()).unwrap();
         let mut run: Value = serde_json::from_slice(sent.get("run.json").unwrap()).unwrap();
-        run["videos"] = json!([{"file": "video.webm", "start_us": 1_500_000}]);
+        run["videos"] = json!([{"file": "video.webm", "start_us": 1_500_000}, {"file": "video-2.webm", "start_us": 4_250_000}]);
         sent.insert("run.json", serde_json::to_vec_pretty(&run).unwrap()).unwrap();
         sent.insert("artifacts/video.webm", (0..=255_u8).cycle().take(5000).collect()).unwrap();
+        let second: Vec<u8> = (0..=255_u8).rev().cycle().take(3000).collect();
+        sent.insert("artifacts/video-2.webm", second.clone()).unwrap();
         sent.insert("artifacts/network.har", br#"{"log":{"entries":[]}}"#.to_vec()).unwrap();
         sent.insert("flow.jsonl", br#"{"ref":{"graph":"main","node":"n2"},"iteration":[],"start_offset_us":312000,"unmeasured_us":1500000,"status":"timed_out","span_id":4}"#.to_vec()).unwrap();
-        let spans = String::from_utf8(sent.get("spans.jsonl").unwrap().to_vec()).unwrap().replacen(r#""attributes":{"#, r#""attributes":{"ttfb":12.5,"#, 1);
+        let spans = String::from_utf8(sent.get("spans.jsonl").unwrap().to_vec()).unwrap().replacen(r#""attributes":{"#, r#""attributes":{"ttfb":12.5,"score":0.92,"threshold":0.8,"score.c1":0.95,"#, 1).replacen(r#""iteration":[]"#, r#""iteration":[2,"2","b"]"#, 1);
         sent.insert("spans.jsonl", spans.into_bytes()).unwrap();
         let mut log = sent.get("log.jsonl").unwrap().to_vec();
         log.extend_from_slice(b"{\"offset_us\":10313000,\"source\":\"browser_console\",\"level\":\"error\",\"message\":\"Failed to load resource\",\"span_id\":4}\n");
@@ -847,12 +850,27 @@ mod tests {
                 }
             }
         }
-        let expected = ["artifacts/network.har", "artifacts/video.webm", "flow.jsonl", "log.jsonl", "manifest.json", "testcase/assets/screenshots/definition.axs", "testcase/assets/screenshots/index.json", "testcase/layout.json", "testcase/manifest.json", "testcase/testcase.json"];
+        let expected = ["artifacts/network.har", "artifacts/video-2.webm", "artifacts/video.webm", "flow.jsonl", "log.jsonl", "manifest.json", "testcase/assets/screenshots/definition.axs", "testcase/assets/screenshots/index.json", "testcase/layout.json", "testcase/manifest.json", "testcase/testcase.json"];
         assert_eq!(same_bytes, expected);
+        let keys = |archive: &Archive| json_lines(archive.get("spans.jsonl").unwrap(), "")[0]["iteration"].clone();
+        assert_eq!(keys(&back), json!([2.0, "2", "b"]));
+
+        // The scores of a step of vision are metrics whose names may have a dot.
+        let info = read(db, ours, run_id, &page(100, 0)).await.unwrap();
+        let measured = info.spans.iter().find(|span| span.metrics.get("ttfb").is_some()).unwrap();
+        assert_eq!(measured.metrics, json!({"ttfb": 12.5, "score": 0.92, "threshold": 0.8, "score.c1": 0.95}));
+
+        // Each video has its address: the run lists them in their order, with their names.
+        let listed: Vec<_> = info.artifacts.into_iter().filter(|listed| listed.kind == ArtifactKind::Video).map(|listed| (listed.number, listed.file_name, listed.start_offset_us)).collect();
+        assert_eq!(listed, [(0, Some("video.webm".to_owned()), Some(1_500_000)), (1, Some("video-2.webm".to_owned()), Some(4_250_000))]);
+        let video = ArtifactPath { run_id, kind: ArtifactKind::Video };
+        assert!(body(artifact(db, ours, &video, 1, &HeaderMap::new()).await.unwrap()).await == second);
+        assert_eq!(refused(artifact(db, ours, &video, 2, &HeaderMap::new()).await), (StatusCode::NOT_FOUND, "not_found"));
 
         // A run stored before the whole report was kept: its log says so and has the lines of
         // the console, and the name is the one of the test case on the server.
         db.execute_raw(statement("UPDATE alpha.runs SET testcase_name = NULL, report_trigger = NULL, browser_headless = NULL WHERE id = $1", [run_id.into()])).await.unwrap();
+        db.execute_raw(statement("UPDATE alpha.run_spans SET text_keys = NULL WHERE run_id = $1", [run_id.into()])).await.unwrap();
         db.execute_raw(statement("DELETE FROM alpha.run_artifacts WHERE run_id = $1 AND kind = 'log'", [run_id.into()])).await.unwrap();
         let (file_name, bytes) = report_of(db, ours, run_id).await.unwrap();
         assert!(file_name.starts_with("Portal_login_"), "{file_name}");
@@ -861,6 +879,8 @@ mod tests {
         let log = json_lines(Archive::read(&bytes, &Limits::default()).unwrap().get("log.jsonl").unwrap(), "");
         assert_eq!((log.len(), log[0]["level"].as_str(), log[1]["message"].as_str()), (2, Some("warning"), Some("Failed to load resource")));
         assert!(log[0]["message"].as_str().unwrap().contains("only the lines of the browser console"));
+        // Its loop keys are read as before: a text of digits is a number.
+        assert_eq!(keys(&Archive::read(&bytes, &Limits::default()).unwrap()), json!([2.0, 2.0, "b"]));
 
         // A run without a report, a run of another tenant, a run that does not exist.
         let revision_id = runs::find(db, ours, run_id).await.unwrap().unwrap().revision_id;
