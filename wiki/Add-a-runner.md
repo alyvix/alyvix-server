@@ -1,0 +1,301 @@
+<!--
+SPDX-FileCopyrightText: 2026 Alan Pipitone
+SPDX-License-Identifier: AGPL-3.0-or-later
+-->
+
+# Add a runner
+
+A runner executes the new test cases. This page adds one (**shape 3**) to a server of shape 1 or
+2: as a Windows service, as a Linux systemd unit, or as a container. A runner can run on the
+server machine itself or on another machine.
+
+What every runner needs:
+
+- The executable `alyvix-server` (the runner is one of its roles).
+- The **Alyvix runtime** (the Python package `alyvix_alpha`) with its browsers, in a folder that
+  only administrators or root can change. The runner starts its programs.
+- The **certificate of the internal authority** of the server, to know the server.
+- A **one-time enrolment token**, made by the server for this runner.
+- A network path to the **runner endpoint** of the server (`alpha.runner.listen`).
+
+A runner serves **one tenant**, chosen when it is created. It has no listening port: it only
+connects to the server.
+
+## How a runner joins the server
+
+```mermaid
+sequenceDiagram
+    participant A as Administrator
+    participant W as Web server
+    participant O as Orchestrator (runner endpoint)
+    participant R as Runner
+    A->>W: POST /alpha/v1/super-admin/runners (name, tenant_id, location, slots)
+    W-->>A: the runner and its enrolment token (shown once, valid 1 hour, works once)
+    A->>R: runner.json, ca.crt and the token file, then start the service
+    R->>O: TLS 1.3, no certificate yet: enrol (token, certificate request)
+    O-->>R: a client certificate valid 30 days, kept in identity.json of state_dir
+    R->>R: alyvix browsers check, once at each start
+    R->>O: TLS 1.3 with the client certificate: hello (versions, capabilities, browser sandbox)
+    O-->>R: welcome (slots, heartbeat), then the package lists of the tenant
+    loop while it runs
+        O->>R: start a run, then the test case file
+        R-->>O: the report file
+        O-->>R: a new certificate when less than 10 days are left
+    end
+```
+
+_Enrolment happens once. After it the token file is not read again, and the runner renews its
+certificate by itself. It opens one connection for each slot, and tries again by itself, with a
+pause of at most 30 seconds, when the server cannot be reached._
+
+## Step 1: open the runner endpoint on the server
+
+In `config.json` of the server (see [Configuration](Configuration)):
+
+```json
+{
+  "alpha": {
+    "enabled": true,
+    "runner": { "listen": "0.0.0.0:7444" }
+  }
+}
+```
+
+Restart the orchestrator and the web server. Use `127.0.0.1:7444` when the only runner is on the
+server machine. Otherwise let the runner machines reach port 7444 through the firewall. The
+containers of [Install with containers](Install-with-containers) have this already.
+
+## Step 2: create the runner and its token
+
+With an administrator token (see [APIs and sign-in](APIs-and-sign-in)):
+
+```bash
+curl --silent --show-error --cacert web.crt --header "Authorization: Bearer $TOKEN" \
+    --header "Content-Type: application/json" \
+    --data '{"name": "rome-1", "tenant_id": 1, "location": "rome", "slots": 2}' \
+    https://alyvix.example.com/alpha/v1/super-admin/runners
+```
+
+| Field | Rule |
+| --- | --- |
+| `name` | 1 to 64 letters, digits, `.`, `_` or `-`; unique |
+| `tenant_id` | The only tenant that the runner serves. It cannot be changed later |
+| `location` | Optional, default `default`. A label that a schedule can ask for. Same characters as `name`; `local` is not allowed |
+| `slots` | 1 to 64: how many runs at the same time |
+
+The answer holds `enrolment.token` and `enrolment.expires_at`. The server keeps only a hash of the
+token: copy it now. If it expires or is lost, make a new one:
+`POST /alpha/v1/super-admin/runners/{runner_id}/enrolment-token`.
+
+## Step 3: install the runtime
+
+The runtime comes as a wheel, `alyvix_alpha-<version>-*.whl`, built from the runtime repository
+(see [Requirements](Requirements#the-program)). Install it into its own virtual environment, with
+its browsers, as an administrator or root.
+
+Windows (PowerShell as Administrator):
+
+```powershell
+$runtime = "C:\Program Files\Alyvix\runtime"
+python -m venv $runtime
+& "$runtime\Scripts\python.exe" -m pip install C:\path\to\alyvix_alpha-<version>-win_amd64.whl
+$env:PLAYWRIGHT_BROWSERS_PATH = "$runtime\browsers"
+& "$runtime\Scripts\alyvix.exe" browsers install
+```
+
+Linux (as root):
+
+```bash
+python3 -m venv /opt/alyvix-runtime
+/opt/alyvix-runtime/bin/python -m pip install /path/to/alyvix_alpha-<version>-*.whl
+PLAYWRIGHT_BROWSERS_PATH=/opt/alyvix-runtime/browsers /opt/alyvix-runtime/bin/alyvix browsers install --with-deps
+chmod -R a+rX,go-w /opt/alyvix-runtime
+```
+
+Whoever can add or change a file in these folders runs code as the runner. Keep them closed to
+other users.
+
+## Step 4a: the runner as a Windows service
+
+The service is `AlyvixRunner` ("Alyvix Runner"). It runs as the virtual account
+`NT SERVICE\AlyvixRunner`, which has no password and no privilege but `SeChangeNotifyPrivilege`.
+
+1. Copy the executable to `C:\Program Files\Alyvix\server\alyvix-server.exe` (already there on a
+   server of shape 1).
+2. Put the certificate of the internal authority on the machine. On the server machine itself,
+   use it where it is: `C:\ProgramData\Alyvix\certs\internal\ca.crt`. On another machine, copy that
+   file to `C:\ProgramData\Alyvix\ca.crt`.
+3. Write `C:\ProgramData\Alyvix\runner.json`:
+
+   ```json
+   {
+     "orchestrator": "alyvix.example.com:7444",
+     "authority_file": "C:\\ProgramData\\Alyvix\\ca.crt",
+     "token_file": "C:\\ProgramData\\AlyvixRunner\\state\\token.txt",
+     "state_dir": "C:\\ProgramData\\AlyvixRunner\\state",
+     "work_dir": "C:\\ProgramData\\AlyvixRunner\\work",
+     "runtime_home": "C:\\Program Files\\Alyvix\\runtime\\Scripts",
+     "browsers": "C:\\Program Files\\Alyvix\\runtime\\browsers"
+   }
+   ```
+
+   Only the Administrators may own and change it:
+
+   ```powershell
+   $settings = "$env:ProgramData\Alyvix\runner.json"
+   icacls $settings /setowner '*S-1-5-32-544'
+   icacls $settings /inheritance:r /grant:r '*S-1-5-18:(F)' '*S-1-5-32-544:(F)' '*S-1-5-32-545:(R)'
+   ```
+
+4. Install the service:
+
+   ```powershell
+   & "C:\Program Files\Alyvix\server\alyvix-server.exe" --install-runner-service
+   ```
+
+   The command **refuses**, and names the path and the accounts, when:
+
+   - `runner.json` is missing, cannot be read, or is not the settings of a runner;
+   - `state_dir` or `work_dir` is not an absolute path, or holds `runner.json`;
+   - an account other than SYSTEM, the Administrators or TrustedInstaller can change `runner.json`,
+     the `authority_file`, the folder `runtime_home` or the folder `browsers` (only the folders
+     themselves are checked, not every file in them).
+
+   Then it creates `state_dir`, `work_dir` and `C:\ProgramData\Alyvix\logs\runner`, gives each one
+   a protected permission list (the runner may modify; the Administrators and SYSTEM have full
+   control), and registers the service with automatic start and a restart 60 seconds after a
+   crash. It does not start it. Run it again after a change: it sets everything again.
+5. Write the token into the file of `token_file`, inside `state_dir`, which only the runner, the
+   Administrators and SYSTEM can now read:
+
+   ```powershell
+   Set-Content -NoNewline -Encoding ascii "C:\ProgramData\AlyvixRunner\state\token.txt" "<enrolment token>"
+   ```
+
+6. Start it: `Start-Service AlyvixRunner`.
+
+Its messages are in `C:\ProgramData\Alyvix\logs\runner\YYYYMMDD_AlyvixService.log`. When it cannot
+start at all, the reason is in the Application event log, source `AlyvixRunner`. To remove it:
+`alyvix-server.exe --uninstall-runner-service` (its folders are kept: they hold its key and
+certificate).
+
+## Step 4b: the runner as a Linux unit
+
+The unit `alyvix-runner.service` runs `alyvix-server --runner` as the system user `alyvix-runner`,
+with no capability, `NoNewPrivileges`, its own `/tmp`, a read-only system except
+`/var/lib/alyvix-runner` (mode `0700`), and `UMask=0077`. It restarts 5 seconds after a failure.
+
+1. Install the executable, the user and the unit (on a server of shape 1 only the unit is new):
+
+   ```bash
+   install -D -m 0755 alyvix-server /usr/lib/alyvix/server/alyvix-server
+   install -m 0644 packaging/linux/sysusers.d/alyvix.conf /etc/sysusers.d/alyvix.conf
+   install -m 0644 packaging/linux/alyvix-runner.service /etc/systemd/system/
+   systemd-sysusers
+   systemctl daemon-reload
+   ```
+
+2. The certificate of the internal authority: on the server machine itself, use
+   `/var/lib/alyvix/certs/internal/ca.crt`; on another machine, copy it to `/etc/alyvix/ca.crt`
+   (owner root, mode `0644`).
+3. Write `/etc/alyvix/runner.json` (owner root, mode `0644`). The unit lets the runner write only
+   in `/var/lib/alyvix-runner`, so both folders are there:
+
+   ```json
+   {
+     "orchestrator": "alyvix.example.com:7444",
+     "authority_file": "/etc/alyvix/ca.crt",
+     "token_file": "/var/lib/alyvix-runner/token",
+     "state_dir": "/var/lib/alyvix-runner",
+     "work_dir": "/var/lib/alyvix-runner/work",
+     "runtime_home": "/opt/alyvix-runtime/bin",
+     "browsers": "/opt/alyvix-runtime/browsers"
+   }
+   ```
+
+4. The token:
+
+   ```bash
+   install -d -o alyvix-runner -g alyvix-runner -m 0700 /var/lib/alyvix-runner
+   printf '%s' '<enrolment token>' | install -o alyvix-runner -g alyvix-runner -m 0600 /dev/stdin /var/lib/alyvix-runner/token
+   ```
+
+5. Start it: `systemctl enable --now alyvix-runner`. Its messages: `journalctl -u alyvix-runner`.
+
+On Linux, `--install-runner-service` does nothing but print the `systemctl` command.
+
+## Step 4c: the runner as a container
+
+The runner image has its settings in `/etc/alyvix/runner.json`: the authority in
+`/run/secrets/alyvix_authority`, the token in `/run/secrets/alyvix_runner_token`, the state in
+`/var/lib/alyvix-runner`, and the runs in `/tmp/alyvix-runs`. It takes only the address of the
+server from the environment, `ALYVIX_RUNNER_ORCHESTRATOR`.
+
+With Compose, use the service `runner` of `packaging/container/compose.yaml` and its three files
+(see [Install with containers](Install-with-containers#first-start-step-by-step)). For a runner on
+another Docker host, the same settings with `docker run`:
+
+```bash
+sudo chown 10001:10001 runner-token && sudo chmod 0400 runner-token
+docker run --detach --name alyvix-runner-rome-1 --restart unless-stopped \
+    --read-only --tmpfs /tmp:mode=1777 --shm-size 1g \
+    --cap-drop ALL --security-opt no-new-privileges:true \
+    --security-opt seccomp=packaging/container/runner-seccomp.json \
+    --env ALYVIX_RUNNER_ORCHESTRATOR=alyvix.example.com:7444 \
+    --volume "$PWD/ca.crt:/run/secrets/alyvix_authority:ro" \
+    --volume "$PWD/runner-token:/run/secrets/alyvix_runner_token:ro" \
+    --volume alyvix-runner-rome-1:/var/lib/alyvix-runner \
+    alyvix-runner:latest
+```
+
+Each runner needs its own volume: it holds the key of that runner. With Kubernetes, add one entry
+to `runners` of the chart (see [Install with containers](Install-with-containers#kubernetes-with-helm)).
+
+## Step 5: check the runner
+
+```bash
+curl --silent --show-error --cacert web.crt --header "Authorization: Bearer $TOKEN" \
+    https://alyvix.example.com/alpha/v1/super-admin/runners
+```
+
+| Field | Good value |
+| --- | --- |
+| `enrolled` | `true` |
+| `open_connections` | The number of slots |
+| `runtime_version` | The version of the runtime |
+| `capabilities` | Includes `browser` |
+| `browser_sandbox` | `true`. `false`: the browser starts only without its sandbox. `null`: it does not start, or the runtime is missing |
+| `certificate_expires_at` | About 30 days ahead, renewed by itself |
+
+## The settings of a runner
+
+`runner.json` is in the configuration folder (`C:\ProgramData\Alyvix` or `/etc/alyvix`). Each key
+can be overridden by a variable `ALYVIX_RUNNER_<KEY>` (for example
+`ALYVIX_RUNNER_ORCHESTRATOR`); on Windows the service reads the variables of the machine.
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `orchestrator` | required | The runner endpoint of the server, `host:port` |
+| `authority_file` | required | The certificate of the internal authority of the server |
+| `token_file` | none | The enrolment token. Read only while the runner has no certificate |
+| `state_dir` | required | The key and certificate of the runner (`identity.json`) and the Python packages of the test cases. Only the runner may read it |
+| `runtime_home` | required | The folder of the Python executable of the runtime (`Scripts` or `bin`) |
+| `browsers` | required | The folder of the browsers of the runtime |
+| `work_dir` | required | Where the folder of each run is made. Nothing else is kept there |
+| `max_processes` | 200 | Processes of one run at the same time (Windows) |
+| `max_memory_mb` | 2048 | Memory of all the processes of one run (Windows) |
+| `max_report_mb` | 64 | A larger report is not sent |
+
+On Windows a run is a job object with these limits, and every process of the run ends with it.
+On Linux a run is a process group, and the runner sets no limit of processes or memory: set them
+for the whole service with a drop-in (`systemctl edit alyvix-runner`, then `TasksMax=` and
+`MemoryMax=`), or with the limits of the container.
+
+## Change, renew, remove
+
+| Task | How |
+| --- | --- |
+| Change the location or the slots | `PUT /alpha/v1/super-admin/runners/{runner_id}` with `location` and `slots`. The open connections are closed, and the runner connects again with the new values |
+| The state folder was lost | Make a new token (`POST .../runners/{runner_id}/enrolment-token`), write it into the token file, restart the runner |
+| Revoke a runner | `DELETE /alpha/v1/super-admin/runners/{runner_id}`. Its connections are closed and its certificate is refused from then on |
+| A run is going when the runner stops | The run is killed, and the server stores it as failed with the code `runner_lost` |
