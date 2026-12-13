@@ -288,11 +288,26 @@ Windows, from an elevated prompt (see [SECURITY.md](SECURITY.md#12-services) for
 Start-Service AlyvixOrchestrator, AlyvixWebServer
 ```
 
-Linux: the package installs [alyvix-orchestrator.service](packaging/linux/alyvix-orchestrator.service),
+Linux: the workflow [packages.yml](.github/workflows/packages.yml) builds a `.deb` and an `.rpm`
+([nfpm.yaml](packaging/linux/nfpm.yaml)) for Ubuntu 22.04 and 24.04, Debian 12 and 13 and
+Enterprise Linux 9, and keeps them for 7 days as artifacts of the run. Install the file with the
+package manager, which brings the libraries it needs:
+
+```sh
+sudo apt-get install ./alyvix-server_<version>-1_amd64.deb     # Ubuntu, Debian
+sudo dnf install ./alyvix-server-<version>-1.x86_64.rpm        # Enterprise Linux
+```
+
+The package installs the executable in `/usr/lib/alyvix/server` (and `/usr/bin/alyvix-server`),
+the agent, [alyvix-orchestrator.service](packaging/linux/alyvix-orchestrator.service),
 [alyvix-web-server.service](packaging/linux/alyvix-web-server.service),
-[sysusers.d/alyvix.conf](packaging/linux/sysusers.d/alyvix.conf) and
-[tmpfiles.d/alyvix.conf](packaging/linux/tmpfiles.d/alyvix.conf); then
-`systemctl enable --now alyvix-orchestrator alyvix-web-server`.
+[alyvix-runner.service](packaging/linux/alyvix-runner.service),
+[sysusers.d/alyvix.conf](packaging/linux/sysusers.d/alyvix.conf),
+[tmpfiles.d/alyvix.conf](packaging/linux/tmpfiles.d/alyvix.conf) and the public keys of the
+license service in `/etc/alyvix/certs/alyvix`; it creates the accounts and the folders and enables
+no service. Then `systemctl enable --now alyvix-orchestrator alyvix-web-server`. An upgrade
+restarts the services that were running; a removal keeps `/etc/alyvix` and `/var/lib/alyvix`, and
+only `apt-get purge` deletes them.
 
 Before the first start: enable TLS on PostgreSQL and fill `config.json` (see the
 [installation checklist](SECURITY.md#17-installation-checklist)).

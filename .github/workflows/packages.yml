@@ -1,0 +1,215 @@
+# SPDX-FileCopyrightText: 2026 Alan Pipitone
+# SPDX-License-Identifier: AGPL-3.0-or-later
+
+# The Linux packages: one executable built on Enterprise Linux 9 (the oldest C library of the
+# supported systems), packed by nfpm (packaging/linux/nfpm.yaml) into a .deb and an .rpm, then
+# installed, upgraded and removed in a container of each supported system, and started with
+# PostgreSQL and systemd on an Ubuntu machine. The packages are artifacts of the run, kept 7 days;
+# no release is published.
+#
+# The build needs two things next to the folder of this repository:
+#   alyvix-alpha                 the runtime, from the branch `alpha` of the public repository
+#                                `alyvix/alyvix`
+#   siwuerthphoenix-timeperiod   the private crate `timeperiod`, cloned with a read-only token
+#                                kept in the secrets of this repository:
+#     TIMEPERIOD_GIT_TOKEN  the token
+#     TIMEPERIOD_GIT_USER   the user name that goes with it; leave it out for a repository
+#                           access token of Bitbucket, whose user name is always `x-token-auth`
+
+name: Linux packages
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: packages-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  NFPM_VERSION: 2.49.2
+  # sha256 of nfpm_<version>_Linux_x86_64.tar.gz, from checksums.txt of the release.
+  NFPM_SHA256: 494554fc9105c0bcea5c5e8e6cb9b4ac155ff5b22f27501c9e9e8d8803ca1c15
+
+jobs:
+  build:
+    name: Build the packages (AlmaLinux 9)
+    runs-on: ubuntu-24.04
+    container: almalinux:9
+    timeout-minutes: 90
+    steps:
+      - name: Install the build tools and the libraries the executable links
+        # Git first, so that the checkouts below are clones. The -devel packages of Opus and of
+        # the access lists come from the repository crb. Sound and window libraries come in
+        # with the RDP client of the server.
+        run: |
+          dnf install --assumeyes dnf-plugins-core
+          dnf config-manager --set-enabled crb
+          dnf install --assumeyes --allowerasing curl git tar gzip gcc gcc-c++ make cmake \
+            pkgconf-pkg-config alsa-lib-devel opus-devel libacl-devel wayland-devel libxkbcommon-devel sqlite-devel
+          echo "== C library of the build: $(rpm --query glibc)"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: alyvix-server
+      - name: Check that the agent is in the repository
+        run: |
+          if [ ! -f alyvix-server/alyvix_client/alyvix_client.py ]; then
+            echo "::error file=alyvix_client/alyvix_client.py::The agent alyvix_client/alyvix_client.py is not in the repository. The packages install it in /usr/lib/alyvix/alyvix_client/ and cannot be made without it."
+            exit 1
+          fi
+          ls -l alyvix-server/alyvix_client
+      - name: Read the version of Cargo.toml
+        run: |
+          version=$(awk -F '"' '/^\[/ { section = $0 } section == "[package]" && /^version *=/ { print $2; exit }' alyvix-server/Cargo.toml)
+          if ! [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error file=Cargo.toml::The version of [package] in Cargo.toml is '$version'; the packages need a version made of three numbers, like 2.9.1."
+            exit 1
+          fi
+          echo "ALYVIX_VERSION=$version" >> "$GITHUB_ENV"
+          echo "== version of the packages: $version"
+      - name: Get the runtime
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: alyvix/alyvix
+          ref: alpha
+          path: alyvix-alpha
+      - name: Get the timeperiod crate
+        env:
+          TIMEPERIOD_GIT_TOKEN: ${{ secrets.TIMEPERIOD_GIT_TOKEN }}
+          TIMEPERIOD_GIT_USER: ${{ secrets.TIMEPERIOD_GIT_USER }}
+        run: |
+          if [ -z "$TIMEPERIOD_GIT_TOKEN" ]; then
+            echo "::error::The secret TIMEPERIOD_GIT_TOKEN is not set. See the top of this workflow file."
+            exit 1
+          fi
+          # The credentials go through a helper that reads the environment, so they are never
+          # part of a command line or of the saved configuration of the clone. The empty helper
+          # comes first: it takes away the helpers of the machine.
+          git -c credential.helper= -c credential.helper='!f() { echo "username=${TIMEPERIOD_GIT_USER:-x-token-auth}"; echo "password=${TIMEPERIOD_GIT_TOKEN}"; }; f' \
+            clone --quiet --depth 1 --branch develop \
+            https://bitbucket.org/siwuerthphoenix/timeperiod.git siwuerthphoenix-timeperiod
+      - name: Install the Rust toolchain
+        run: |
+          curl --proto '=https' --tlsv1.2 --fail --silent --show-error https://sh.rustup.rs |
+            sh -s -- -y --no-modify-path --profile minimal --default-toolchain stable
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+      - name: Build the executable
+        working-directory: alyvix-server
+        run: |
+          cargo build --release --locked
+          echo "== shared libraries the executable needs (nfpm.yaml must depend on their packages)"
+          ldd target/release/alyvix-server
+          if ldd target/release/alyvix-server | grep 'not found'; then
+            echo "::error::The executable needs a library that is not installed (above)."
+            exit 1
+          fi
+          echo "== newest version of the C library it asks for (nfpm.yaml: libc6 and glibc >= 2.34)"
+          objdump --dynamic-syms target/release/alyvix-server | grep --only-matching 'GLIBC_[0-9.]*' | sort --unique --version-sort | tail -n 1
+      - name: Install nfpm
+        run: |
+          archive="nfpm_${NFPM_VERSION}_Linux_x86_64.tar.gz"
+          curl --fail --silent --show-error --location --output "$RUNNER_TEMP/$archive" \
+            "https://github.com/goreleaser/nfpm/releases/download/v${NFPM_VERSION}/$archive"
+          echo "$NFPM_SHA256  $RUNNER_TEMP/$archive" | sha256sum --check
+          mkdir "$RUNNER_TEMP/nfpm"
+          tar --extract --gzip --file "$RUNNER_TEMP/$archive" --directory "$RUNNER_TEMP/nfpm" nfpm
+          "$RUNNER_TEMP/nfpm/nfpm" --version
+      - name: Make the packages
+        # Release 1 is the package of this version. Release 2 is the same package with a higher
+        # version, made only for the upgrade checks below; it goes with the check scripts, so the
+        # containers of the checks need no checkout (some base images have neither git nor tar).
+        working-directory: alyvix-server
+        run: |
+          mkdir -p "$GITHUB_WORKSPACE/packages" "$GITHUB_WORKSPACE/checks/upgrade"
+          for packager in deb rpm; do
+            ALYVIX_RELEASE=1 "$RUNNER_TEMP/nfpm/nfpm" package --config packaging/linux/nfpm.yaml \
+              --packager "$packager" --target "$GITHUB_WORKSPACE/packages/"
+            ALYVIX_RELEASE=2 "$RUNNER_TEMP/nfpm/nfpm" package --config packaging/linux/nfpm.yaml \
+              --packager "$packager" --target "$GITHUB_WORKSPACE/checks/upgrade/"
+          done
+          cp packaging/linux/check/package.sh packaging/linux/check/services.sh "$GITHUB_WORKSPACE/checks/"
+          ls -lR "$GITHUB_WORKSPACE/packages" "$GITHUB_WORKSPACE/checks"
+      - name: Keep the packages
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: alyvix-server-linux-packages
+          path: packages/
+          if-no-files-found: error
+          retention-days: 7
+      - name: Keep the check scripts and the packages of the upgrade checks
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: package-checks
+          path: checks/
+          if-no-files-found: error
+          retention-days: 7
+
+  # Install, upgrade and removal with the package manager of each system, in a container without
+  # a running systemd. The systems that are not supported yet are tried and reported, and their
+  # failure does not fail the workflow.
+  install:
+    name: Install, upgrade, remove (${{ matrix.image }})
+    needs: build
+    runs-on: ubuntu-24.04
+    container: ${{ matrix.image }}
+    timeout-minutes: 30
+    continue-on-error: ${{ matrix.experimental }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { image: "ubuntu:22.04", package: "*.deb", experimental: false }
+          - { image: "ubuntu:24.04", package: "*.deb", experimental: false }
+          - { image: "debian:12", package: "*.deb", experimental: false }
+          - { image: "debian:13", package: "*.deb", experimental: false }
+          - { image: "rockylinux:9", package: "*.rpm", experimental: false }
+          - { image: "almalinux:9", package: "*.rpm", experimental: false }
+          - { image: "ubuntu:26.04", package: "*.deb", experimental: true }
+          - { image: "rockylinux:10", package: "*.rpm", experimental: true }
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: alyvix-server-linux-packages
+          path: packages
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: package-checks
+          path: checks
+      - name: Install, upgrade and remove the package
+        env:
+          PACKAGE_GLOB: ${{ matrix.package }}
+        run: |
+          shopt -s failglob
+          bash checks/package.sh packages/$PACKAGE_GLOB checks/upgrade/$PACKAGE_GLOB
+      - name: Report a system that is not supported yet
+        if: failure() && matrix.experimental
+        run: echo "::warning::The package does not work on ${{ matrix.image }} yet. This system is not supported, so the workflow does not fail."
+
+  # The whole start on a machine with systemd: PostgreSQL with TLS, the two services, the upgrade
+  # that restarts them, the removal that stops them.
+  services:
+    name: Services with systemd (ubuntu-24.04)
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: alyvix-server-linux-packages
+          path: packages
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: package-checks
+          path: checks
+      - name: Install, start, upgrade and remove the server
+        run: |
+          shopt -s failglob
+          bash checks/services.sh packages/*.deb checks/upgrade/*.deb
