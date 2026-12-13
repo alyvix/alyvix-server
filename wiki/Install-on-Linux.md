@@ -198,8 +198,31 @@ echo 'PLAYWRIGHT_BROWSERS_PATH=/opt/alyvix4/ms-playwright' >> /etc/environment
 
 ## 6. config.json
 
-Write `/etc/alyvix/config.json`. Replace the password; the orchestrator encrypts it at its first
-start and removes it from the file.
+Let the server ask the settings and write `/etc/alyvix/config.json`:
+
+```bash
+alyvix-server --setup
+```
+
+It asks one value after the other. Enter takes the answer in brackets: the value already in the
+file, else one found on this machine, else the default of the server. For this guide answer
+`/opt/alyvix4/bin` for the Python, `/srv/alyvix/testcases` for the test cases, `alyvix` for the
+role, the password of step 2 (it does not show while you type it), and
+`/etc/alyvix/db-tls/root.crt` for the certificate authority. At the end it shows the changes and
+writes them when you confirm. The orchestrator encrypts the password at its first start and
+removes it from the file.
+
+In a script, give the same values on the command line instead (see
+[Configuration](Configuration#setting-the-values-with-a-command); a password there is seen by the
+other users while the command runs):
+
+```bash
+alyvix-server --configure system.python_home=/opt/alyvix4/bin system.test_case_path=/srv/alyvix/testcases \
+    server.database.username=alyvix server.database.ssl_root_cert=/etc/alyvix/db-tls/root.crt \
+    "server.database.password=<password of the role alyvix>"
+```
+
+Or write the file by hand, as root, with mode `0600`:
 
 ```json
 {

@@ -168,7 +168,9 @@ Details: [docs/desktop.md](docs/desktop.md#status-written-to-the-database) and
 | `alyvix-server --orchestrator` | The orchestrator in this terminal, until Ctrl+C. Elevated prompt / root only. On Linux the systemd unit runs it this way. |
 | `alyvix-server --webserver` | The web server in this terminal, until Ctrl+C. Elevated prompt / root (or, on Linux, the `alyvix-web` user of the unit). The orchestrator must be running. |
 | `alyvix-server --runner` | A runner of the new test cases in this terminal, until Ctrl+C: a place on another machine that executes the runs a server gives it. It needs no elevated prompt, no database and no `config.json`; its settings are in `runner.json`. On Windows and on Linux. See [Runners](docs/alpha.md#runners). The systemd unit of a runner runs it this way. |
-| `alyvix-server --install-service` / `--uninstall-service` | Windows: installs / removes the two services (and removes the service of the previous version). |
+| `alyvix-server --configure KEY=VALUE …` | Sets values of `config.json` (elevated / root), with the dotted names of the [table below](#setting-the-values-with-a-command); `KEY=` leaves a value as it is; `--configure -` reads the pairs from the standard input, one per line. Every other member and the order of the members are kept; the file is written whole, and only when a server would start with it. Prints each changed key (never the password) and how to start the services again. |
+| `alyvix-server --setup` | Asks the same keys one by one in the console (elevated / root): Enter takes the value in brackets (the current one, else one found on the machine, else the default), the password is typed without showing it. Shows the changes, asks to confirm, then writes as `--configure` does. Refused when the input is not a console. |
+| `alyvix-server --install-service` / `--uninstall-service` | Windows: installs / removes the two services. The installation also removes the services of the previous versions, the older `Alyvix Service` included (stopped first, its program folder kept) with its scheduled task `alyvix_check_service`; the tasks `alyvix_client_*` stay, the orchestrator rewrites them. The removal also deletes the values left for the installer in the registry. |
 | `alyvix-server --install-runner-service` / `--uninstall-runner-service` | Windows, elevated: installs / removes the service `AlyvixRunner`, a runner under its own virtual account. The installation checks `runner.json` and protects the folders it names; the removal keeps them. Not part of `--install-service`. See [A runner on a host](docs/alpha.md#a-runner-on-a-host). |
 | `alyvix-server --fix-permissions` | Applies again the permissions of every file and folder of Alyvix. |
 | `alyvix-server --db-tls-init DIR` | Certificates and configuration lines to turn TLS on in a local PostgreSQL. In the printed `pg_hba.conf` lines (`hostssl` for `<alyvix_server_db_name>`, `postgres` and, only until `--migrate-legacy` is done, `<alyvix_service_old_db_name>`, on `127.0.0.1/32` and `::1/128`), `<db_username>` is `server.database.username` of `config.json`, `<alyvix_server_db_name>` is `server.database.name` (default `alyvix_server`) and `<alyvix_service_old_db_name>` is `alyvix_service`. Details: [SECURITY.md](SECURITY.md#9-database). |
@@ -200,6 +202,7 @@ cargo run -- --client-rdp --username bot1 --width 1280 --height 800
 `config.json` with every key the services read. Only `server.database.username`, the database
 password (`server.database.password` the first time, or `server.database.password_file`) and
 `server.database.ssl_root_cert` are required; every other key has the default shown in the table.
+Write it with `alyvix-server --setup` or `--configure` (below), or by hand.
 
 ```json
 {
@@ -275,6 +278,43 @@ Every key can also be set with an environment variable: `ALYVIX_` plus the path 
 The database password is the exception: it is never read from the environment, and neither is
 `server.database.password_file`. The command line options win over both.
 
+### Setting the values with a command
+
+`alyvix-server --configure KEY=VALUE …` and `alyvix-server --setup` (from an elevated prompt or as
+root) set these keys, and no other ([src/setup.rs](src/setup.rs)). The Windows installer passes
+each one with the name of its property; on Windows the orchestrator writes, at every start, the
+same values but the password under `HKLM\SOFTWARE\Alyvix\Server\Setup`, so that the installer can
+propose them again (see [SECURITY.md](SECURITY.md#the-values-left-for-the-installer)).
+
+| Key | Value | Installer property |
+| --- | --- | --- |
+| `system.python_home` | text | `PYTHON_HOME` |
+| `system.test_case_path` | text | `TEST_CASE_PATH` |
+| `server.database.host` | text | `DB_HOST` |
+| `server.database.port` | port, 1 to 65535 | `DB_PORT` |
+| `server.database.name` | text | `DB_NAME` |
+| `server.database.username` | text | `DB_USERNAME` |
+| `server.database.password` | text, never printed; written in clear, encrypted by the orchestrator at its next start; it removes `encrypted_password` and `password_file` | `DB_PASSWORD` (not in the registry) |
+| `server.database.ssl_root_cert` | text | `DB_SSL_ROOT_CERT` |
+| `alpha.enabled` | `true` or `false` (`1` or `0` are taken too) | `ALPHA_ENABLED` (`1` or `0`) |
+| `alpha.runtime_home` | text | `RUNTIME_HOME` |
+| `alpha.runner.listen` | text | `RUNNER_LISTEN` |
+| `server.port` | port | `SERVER_PORT` |
+| `orchestrator.port` | port | `ORCHESTRATOR_PORT` |
+| `server.log_level` | `error`, `debug` or `off` | `LOG_LEVEL` |
+
+A key that is not in the table, a value of the wrong type or a text with a control character is
+refused, naming the key, and nothing is written. An empty value cannot clear a member: edit the
+file for that. A missing `config.json` is created. A password given on the command line is seen by
+the other local users while the command runs: `--setup` asks it without showing it, and
+`--configure -` reads the `KEY=VALUE` pairs from the standard input, one per line (the Windows
+installer passes its answers this way).
+
+```sh
+sudo alyvix-server --configure server.database.username=alyvix server.database.host=127.0.0.1 \
+    server.database.ssl_root_cert=/etc/alyvix/db-root.crt
+```
+
 The agent script is `<service home>/alyvix_client/alyvix_client.py`. On Windows the service home is
 the parent of the folder of the executable, on Linux `/usr/lib/alyvix`; `ALYVIX_SERVICE_HOME`
 overrides both. Its source is the folder `alyvix_client` of this repository, with the list of the
@@ -285,6 +325,7 @@ Python packages it needs beside Alyvix (`requirements.txt`); the Linux packages 
 Windows, from an elevated prompt (see [SECURITY.md](SECURITY.md#12-services) for what it sets):
 
 ```powershell
+& "C:\Program Files\Alyvix\server\alyvix-server.exe" --setup
 & "C:\Program Files\Alyvix\server\alyvix-server.exe" --install-service
 Start-Service AlyvixOrchestrator, AlyvixWebServer
 ```
@@ -305,13 +346,14 @@ the agent, [alyvix-orchestrator.service](packaging/linux/alyvix-orchestrator.ser
 [alyvix-runner.service](packaging/linux/alyvix-runner.service),
 [sysusers.d/alyvix.conf](packaging/linux/sysusers.d/alyvix.conf),
 [tmpfiles.d/alyvix.conf](packaging/linux/tmpfiles.d/alyvix.conf) and the public keys of the
-license service in `/etc/alyvix/certs/alyvix`; it creates the accounts and the folders and enables
-no service. Then `systemctl enable --now alyvix-orchestrator alyvix-web-server`. An upgrade
-restarts the services that were running; a removal keeps `/etc/alyvix` and `/var/lib/alyvix`, and
-only `apt-get purge` deletes them.
+license service in `/etc/alyvix/certs/alyvix`; it creates the accounts and the folders, enables
+no service and prints the next step, `alyvix-server --setup`. Then
+`systemctl enable --now alyvix-orchestrator alyvix-web-server`. An upgrade restarts the services
+that were running; a removal keeps `/etc/alyvix` and `/var/lib/alyvix`, and only `apt-get purge`
+deletes them.
 
-Before the first start: enable TLS on PostgreSQL and fill `config.json` (see the
-[installation checklist](SECURITY.md#17-installation-checklist)).
+Before the first start: enable TLS on PostgreSQL and write `config.json` with `--setup`,
+`--configure` or by hand (see the [installation checklist](SECURITY.md#17-installation-checklist)).
 
 A runner of the new test cases on a host that is not a container is a service of its own:
 `--install-runner-service` on Windows, [alyvix-runner.service](packaging/linux/alyvix-runner.service)

@@ -25,7 +25,7 @@ variables of the machine.
 
 | File | Folder | Written by | Content |
 | --- | --- | --- | --- |
-| `config.json` | Configuration | You. The orchestrator replaces the clear database password with `encrypted_password` | The settings below |
+| `config.json` | Configuration | You: with `--setup`, `--configure` or an editor. The orchestrator replaces the clear database password with `encrypted_password` | The settings below |
 | `mapping.json` | Configuration | You | How the claims of a signed token become roles and tenants (see [APIs and sign-in](APIs-and-sign-in)) |
 | `runner.json` | Configuration | You | The settings of a runner (see [Add a runner](Add-a-runner#the-settings-of-a-runner)) |
 | `certs/jwt/public.pem` | Configuration | You, or NetEye | The RSA public key that checks the signed tokens |
@@ -33,6 +33,7 @@ variables of the machine.
 | `certs/webserver/self_signed/cert.crt`, `cert.key` | Configuration | The orchestrator, once, when no certificate is there | A self-signed certificate for the name of the machine, its full name, `localhost` and `127.0.0.1`, valid 10 years |
 | `certs/alyvix/public.pem`, `certs/alyvix/signature/public.pem` | Configuration | You (from `packaging/certs/alyvix`), the container image | The public keys of the license service |
 | `server_id` (Linux) | Configuration | The orchestrator, once | The id of the installation. On Windows it is the registry value `HKLM\Software\Alyvix\server_id` |
+| `HKLM\SOFTWARE\Alyvix\Server\Setup` (Windows, a registry key) | | The orchestrator, at every start; deleted by `--uninstall-service` | The values of `config.json` that the installer proposes again, but the password (see [below](#what-the-installer-reads-on-windows)) |
 | `secrets/` | State | The orchestrator | The secrets store, with `master.key` |
 | `certs/internal/ca.crt` | State | The orchestrator | The certificate of the internal authority. Everybody may read it |
 | `certs/local/private.key`, `public.pem` | State | The orchestrator | The local key pair of the license |
@@ -46,6 +47,73 @@ The orchestrator sets the owning account and the permissions of these files at e
 ## config.json
 
 Only `server.database.username` is required. Every other key has a default.
+
+### Setting the values with a command
+
+Two commands write `config.json` for you, from an elevated prompt (Windows) or as root (Linux).
+Both keep every other key of the file and its order, and write the file whole, only when the
+server would start with it; then they give it its permissions.
+
+- **`alyvix-server --setup`** asks the keys of the table below one by one. The answer in brackets
+  is the value in the file, else one found on the machine, else the default; Enter takes it. Found
+  on the machine are: on Windows the Python folders and the PostgreSQL that their installers
+  registered (the port, and `root.crt` in the data folder) and `C:\alyvix_testcases`; on Linux
+  `/usr/bin` when `python3` is there and `root.crt` in the data folder of PostgreSQL. The password
+  is typed without showing it, and Enter keeps the one there is. At the end the command shows the
+  changes and asks before it writes.
+- **`alyvix-server --configure KEY=VALUE …`** sets the keys it is given, for scripts and
+  installers. `KEY=` with nothing after it leaves the value as it is, so an empty value cannot clear
+  a key: edit the file for that.
+
+| Key | Value | Installer property (Windows) |
+| --- | --- | --- |
+| `system.python_home` | a folder | `PYTHON_HOME` |
+| `system.test_case_path` | a folder | `TEST_CASE_PATH` |
+| `server.database.host` | text | `DB_HOST` |
+| `server.database.port` | a port, 1 to 65535 | `DB_PORT` |
+| `server.database.name` | text | `DB_NAME` |
+| `server.database.username` | text | `DB_USERNAME` |
+| `server.database.password` | text, never printed. It removes `encrypted_password` and `password_file`; the orchestrator encrypts it at its next start | `DB_PASSWORD` |
+| `server.database.ssl_root_cert` | a file | `DB_SSL_ROOT_CERT` |
+| `alpha.enabled` | `true` or `false` (`1` and `0` are taken too) | `ALPHA_ENABLED` |
+| `alpha.runtime_home` | a folder | `RUNTIME_HOME` |
+| `alpha.runner.listen` | address and port | `RUNNER_LISTEN` |
+| `server.port` | a port | `SERVER_PORT` |
+| `orchestrator.port` | a port | `ORCHESTRATOR_PORT` |
+| `server.log_level` | `error`, `debug` or `off` | `LOG_LEVEL` |
+
+A key that is not in the table, a value of the wrong type or a text with a control character is
+refused with the name of the key, and nothing is written. The command prints one line for each key
+that changes (the password as "not shown") and how to start the services again:
+
+```powershell
+& "C:\Program Files\Alyvix\server\alyvix-server.exe" --configure server.database.host=db.example `
+    server.database.port=5432 "server.database.ssl_root_cert=C:\ProgramData\Alyvix\db-tls\root.crt"
+Restart-Service AlyvixOrchestrator -Force; Start-Service AlyvixWebServer
+```
+
+```sh
+sudo alyvix-server --configure server.database.host=db.example server.database.port=5432
+sudo systemctl restart alyvix-orchestrator alyvix-web-server
+```
+
+A password on a command line can be seen by the other users of the machine while the command
+runs. Type it in `--setup` instead, or give the pairs on the standard input with
+`--configure -`, one `KEY=VALUE` per line, with the same rules (the Windows installer does so):
+
+```sh
+printf '%s\n' server.database.username=alyvix "server.database.password=$password" |
+    sudo alyvix-server --configure -
+```
+
+### What the installer reads on Windows
+
+The windows of the Windows installer run without administrator rights and cannot read
+`config.json`. So at every start the orchestrator writes the values of the table above, but the
+password, as text values under `HKLM\SOFTWARE\Alyvix\Server\Setup`, named as the installer
+properties (`ALPHA_ENABLED` is `1` or `0`). A change made with an editor is proposed there too,
+once the orchestrator has started with it. Every local account can read this key; no secret is in
+it. `--uninstall-service` deletes it.
 
 ### system
 

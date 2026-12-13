@@ -540,6 +540,7 @@ on demand. `<data>` is `%ProgramData%\Alyvix` on Windows; on Linux the configura
 | Data folders themselves | SYSTEM, Administrators full; Users read; owner Administrators | `root 0755` |
 | `config.json`, `mapping.json`, `certs/jwt/`, `certs/webserver/` | SYSTEM, Administrators full; web server account read | `root:alyvix-web 0640` (folders `0750`) |
 | `server_id` (a file on Linux only) | a registry value that every user reads | `root:alyvix-web 0640` |
+| [Values left for the installer](#the-values-left-for-the-installer) (Windows only) | `HKLM\SOFTWARE\Alyvix\Server\Setup`, readable by every user, no secret | none |
 | `certs/` (configuration and state), the folder itself | as the data folders | `root 0755` |
 | `certs/internal/ca.crt` | SYSTEM, Administrators full; Users and web server account read | `root 0644` |
 | `secrets/` | SYSTEM, Administrators only | `root 0700`, files `0600` |
@@ -571,7 +572,12 @@ Other hardening:
 
 `alyvix-server --install-service` (elevated) does all of this:
 
-- removes the single service of the previous versions (`AlyvixServer` / `Alyvix Server`);
+- removes the services of the previous versions: the single service of the first versions of this
+  server (`AlyvixServer` / `Alyvix Server`) and `Alyvix Service` of the older product, after its
+  scheduled task `alyvix_check_service` (which starts it again every minute). Each one is stopped
+  first; one that does not stop within 30 seconds, or cannot be removed, is an error that names it.
+  Their program folders are kept; the tasks `alyvix_client_*` are left for the orchestrator to
+  rewrite;
 - registers **`AlyvixOrchestrator`** ("Alyvix Orchestrator"), LocalSystem, automatic start;
 - registers **`AlyvixWebServer`** ("Alyvix Web Server"), virtual account
   `NT SERVICE\AlyvixWebServer`, unrestricted service SID, required privileges limited to
@@ -597,6 +603,19 @@ A runner on its own host is a third service of the same executable, installed ap
   start, restart after 60 seconds on failure.
 
 `--uninstall-runner-service` removes it and keeps its folders.
+
+### The values left for the installer
+
+At every start the orchestrator writes under `HKLM\SOFTWARE\Alyvix\Server\Setup` the values of
+`config.json` that `--configure` sets, but the password: the paths of the Python folders, of the
+test cases, of the runtime and of the certificate of the database authority, the ports, the host,
+name and role of the database, the log level, whether the new test cases are on and where the
+runners connect. The Windows installer runs its windows without administrator rights and cannot
+read `config.json`, so it reads them there to propose the same answers again. This is a choice:
+**every local account can read where the server is installed and which database it uses**, as it
+could already read the service configuration; **no secret is ever written there** (the installer
+keeps the password there is when its field is empty). A failure to write the key is a warning in
+the log, never a failed start. `--uninstall-service` deletes the key.
 
 ### Linux
 
@@ -702,6 +721,10 @@ A failure stops the orchestrator with the step and the reason in the log; the ne
 `alyvix-server --migrate-legacy` (copy of the database of the Python version) writes the secrets of
 the legacy columns into the store, never into the new database.
 
+On Windows `alyvix-server --install-service` removes the services of the previous versions, the
+older `Alyvix Service` included, with its task `alyvix_check_service`; their program folders stay
+until an administrator deletes them ([section 12](#12-services)).
+
 ## 15. Disaster recovery
 
 ```mermaid
@@ -727,14 +750,19 @@ through the API.*
 ## 16. Admin commands
 
 Every command needs an elevated prompt (Windows) or root (Linux) and prints plain messages.
-Passphrases are read with a hidden prompt, never from the command line.
+Passphrases are read with a hidden prompt, never from the command line. The database password of
+`--configure` may be an argument, but a password on a command line is seen by the other local
+users while the command runs: by hand prefer `--setup`, which asks it hidden; scripts and the
+Windows installer give it on the standard input with `--configure -`.
 
 | Command | What it does |
 | --- | --- |
 | `--orchestrator` | Runs the orchestrator in this terminal (Ctrl+C stops it). |
 | `--webserver` | Runs the web server in this terminal. |
-| `--install-service` | Windows: installs the two services (see [section 12](#12-services)). |
-| `--uninstall-service` | Windows: removes the two services. |
+| `--configure KEY=VALUE …` | Sets values of `config.json` (the keys are listed in the README), checks that a server starts with the result, writes it whole and applies its permissions ([section 11](#11-file-and-folder-permissions)). Never prints the password. |
+| `--setup` | The same keys, asked one by one in a console; the password without showing it. |
+| `--install-service` | Windows: installs the two services and removes the old ones (see [section 12](#12-services)). |
+| `--uninstall-service` | Windows: removes the two services and the [values left for the installer](#the-values-left-for-the-installer). |
 | `--install-runner-service` / `--uninstall-runner-service` | Windows: installs / removes the service of a runner (see [section 12](#12-services)). |
 | `--fix-permissions` | Applies the permissions of [section 11](#11-file-and-folder-permissions) now. |
 | `--db-tls-init DIR` | Certificates and configuration lines for PostgreSQL TLS. |
@@ -750,7 +778,8 @@ Passphrases are read with a hidden prompt, never from the command line.
    administrators / root, and Python with Alyvix in a `python_home` writable only by them too.
 2. Enable TLS on PostgreSQL (`--db-tls-init`), restrict `pg_hba.conf` to `hostssl`, set
    `ssl_root_cert` and `host` in `config.json`.
-3. Write `config.json` with `server.database.password` in clear text, and `mapping.json`.
+3. Write `config.json` with `server.database.password` in clear text (`--setup`, `--configure` or
+   by hand), and `mapping.json`.
 4. Windows: `alyvix-server --install-service`, then start `AlyvixOrchestrator` and
    `AlyvixWebServer`. Linux: `systemctl enable --now alyvix-orchestrator alyvix-web-server`.
 5. Check that `config.json` now has `encrypted_password` and no `password`.

@@ -26,12 +26,20 @@ The options with two words also take an underscore (`--license_request`), as ear
 | `--webserver` | Runs the web server in this terminal. From an elevated prompt or root, or as `alyvix-web` on Linux (the unit). The orchestrator must be running |
 | `--runner` | Runs a runner in this terminal, with `runner.json` of the configuration folder. Run it as the account of the runner, never as an administrator |
 
+## Configuration
+
+| Option | Who | What it does |
+| --- | --- | --- |
+| `--configure KEY=VALUE …` | admin | Sets values of `config.json`. The keys are the ones of [Configuration](Configuration#setting-the-values-with-a-command); `KEY=` with nothing after it leaves the value as it is. A wrong key or value is refused, naming the key, and nothing is written. Prints one line per changed key (never the password) and how to start the services again |
+| `--configure -` | admin | The same, with the `KEY=VALUE` pairs read from the standard input, one per line (empty lines are skipped), so that the password is not on the command line. The Windows installer passes its answers this way |
+| `--setup` | admin | Asks the same keys one by one in the console, each with an answer in brackets that Enter takes; the password is typed without showing it. Shows the changes and asks to confirm before writing. Refused when the input is not a console: use `--configure` there |
+
 ## Services
 
 | Option | Who | What it does |
 | --- | --- | --- |
-| `--install-service` | admin (Windows) | Windows: installs or updates `AlyvixOrchestrator` and `AlyvixWebServer` (automatic start, restart after a crash), removes `AlyvixServer` and `Alyvix Server` of earlier versions, applies the permissions. Linux: prints `systemctl enable --now alyvix-orchestrator alyvix-web-server` |
-| `--uninstall-service` | admin (Windows) | Windows: removes the two services. Linux: prints the `systemctl disable` command |
+| `--install-service` | admin (Windows) | Windows: installs or updates `AlyvixOrchestrator` and `AlyvixWebServer` (automatic start, restart after a crash), removes the services of earlier versions (`AlyvixServer`, `Alyvix Server`, and `Alyvix Service` with its task `alyvix_check_service`; each is stopped first, its program folder is kept), applies the permissions. Linux: prints `systemctl enable --now alyvix-orchestrator alyvix-web-server` |
+| `--uninstall-service` | admin (Windows) | Windows: removes the two services and the values left for the installer under `HKLM\SOFTWARE\Alyvix\Server\Setup`. Linux: prints the `systemctl disable` command |
 | `--install-runner-service` | admin (Windows) | Windows: checks `runner.json`, protects the folders of the runner, installs `AlyvixRunner` (not started). See [Add a runner](Add-a-runner#step-4a-the-runner-as-a-windows-service). Linux: prints the `systemctl` command |
 | `--uninstall-runner-service` | admin (Windows) | Windows: stops and removes `AlyvixRunner`, keeps its folders |
 | `--fix-permissions` | admin | Applies the permissions of every file and folder now (see [Security](Security#files-and-permissions)). The tenant folders follow at the next start of the orchestrator |

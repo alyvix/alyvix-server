@@ -170,8 +170,34 @@ orchestrator starts the agent from there in every agent session.
 
 ## 5. config.json
 
-Write `C:\ProgramData\Alyvix\config.json`. Replace the password; the orchestrator encrypts it at
-its first start and removes it from the file.
+Let the server ask the settings and write `C:\ProgramData\Alyvix\config.json`, from PowerShell
+as Administrator:
+
+```powershell
+& "C:\Program Files\Alyvix\server\alyvix-server.exe" --setup
+```
+
+It asks one value after the other. Enter takes the answer in brackets: the value already in the
+file, else one found on this machine (the Python folders and the PostgreSQL that their installers
+registered, `C:\alyvix_testcases`), else the default of the server. For this guide answer
+`C:\Program Files\Python312` for the Python, `C:\AlyvixTestCases` for the test cases, `alyvix`
+for the role, the password of the role (it does not show while you type it), and
+`C:\ProgramData\Alyvix\db-tls\root.crt` for the certificate authority. At the end it shows the
+changes and writes them when you confirm. The orchestrator encrypts the password at its first
+start and removes it from the file.
+
+In a script, give the same values on the command line instead (see
+[Configuration](Configuration#setting-the-values-with-a-command); a password there is seen by the
+other users while the command runs):
+
+```powershell
+& "C:\Program Files\Alyvix\server\alyvix-server.exe" --configure `
+    "system.python_home=C:\Program Files\Python312" "system.test_case_path=C:\AlyvixTestCases" `
+    server.database.username=alyvix "server.database.ssl_root_cert=C:\ProgramData\Alyvix\db-tls\root.crt" `
+    "server.database.password=<password of the role alyvix>"
+```
+
+Or write the file by hand, from a prompt as Administrator:
 
 ```json
 {
@@ -207,8 +233,9 @@ Start-Service AlyvixWebServer
 
 `--install-service` registers `AlyvixOrchestrator` (LocalSystem) and `AlyvixWebServer`
 (`NT SERVICE\AlyvixWebServer`), both with automatic start, and applies the permissions of the
-files and folders. It also removes the services `AlyvixServer` and `Alyvix Server` of earlier
-versions. It does not install the runner.
+files and folders. It also removes the services of earlier versions: `AlyvixServer`,
+`Alyvix Server`, and `Alyvix Service` with its scheduled task `alyvix_check_service` (their
+program folders stay). It does not install the runner.
 
 At its first start the orchestrator:
 

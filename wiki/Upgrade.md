@@ -70,10 +70,10 @@ flowchart LR
     olddb -->|"--migrate-legacy: secret columns"| store
     oldfiles -->|"orchestrator at its start, then deleted"| store
     oldfolders -->|"orchestrator, first folder pass"| newfolders
-    oldsvc -->|"--install-service removes AlyvixServer and Alyvix Server only"| newsvc
+    oldsvc -->|"--install-service removes them, and the task alyvix_check_service"| newsvc
 ```
 
-_What goes where. Only the service of the C# version, `Alyvix Service`, must be removed by hand._
+_What goes where. The old program folders stay: delete them once the new server works._
 
 What stays as it was, on Windows:
 
@@ -91,21 +91,28 @@ What changes for the clients: every request needs a token, from every address. T
 1. **Back up** the database `alyvix_service` and the folder `C:\ProgramData\Alyvix`.
 2. **Start the old service once if it is older than 2.9.0**, so that it upgrades its database;
    `--migrate-legacy` refuses older versions.
-3. **Stop and remove the old services.** `--install-service` removes `AlyvixServer` and
-   `Alyvix Server`. The service of the C# version, `Alyvix Service`, and its scheduled task
-   `alyvix_check_service` are not removed: look for them and remove them by hand.
+3. **Stop the old services**, so that the old database does not change during the copy. Step 7
+   (`--install-service`) removes them: `AlyvixServer`, `Alyvix Server`, and `Alyvix Service` of
+   the C# version with its scheduled task `alyvix_check_service`. Until then, turn the task off
+   first, because it starts `Alyvix Service` again every minute:
 
    ```powershell
-   Get-Service "Alyvix*"; Get-ScheduledTask -TaskName "alyvix_check*" -ErrorAction SilentlyContinue
-   Stop-Service "Alyvix Service" -ErrorAction SilentlyContinue
-   sc.exe delete "Alyvix Service"
-   Unregister-ScheduledTask -TaskName alyvix_check_service -Confirm:$false -ErrorAction SilentlyContinue
+   Get-Service "Alyvix*"
+   Disable-ScheduledTask -TaskName alyvix_check_service -ErrorAction SilentlyContinue
+   Stop-Service "Alyvix Service", "AlyvixServer", "Alyvix Server" -ErrorAction SilentlyContinue
    ```
 
 4. **Turn TLS on in PostgreSQL**, as in [Install on Windows](Install-on-Windows#1-postgresql-with-tls),
    with the lines for `alyvix_service` in `pg_hba.conf` too (the command `--db-tls-init` prints them).
 5. **Put the new files in place** (steps 2 and 4 of [Install on Windows](Install-on-Windows)), and add
-   to `config.json`: `server.database.ssl_root_cert`, and a `host` that the certificate names.
+   to `config.json` `server.database.ssl_root_cert` and a `host` that the certificate names, with
+   `--setup` or with a command (or with an editor):
+
+   ```powershell
+   & "C:\Program Files\Alyvix\server\alyvix-server.exe" --configure server.database.host=localhost `
+       "server.database.ssl_root_cert=C:\ProgramData\Alyvix\db-tls\root.crt"
+   ```
+
 6. **Copy the database**, before the first start of the new services:
 
    ```powershell
@@ -114,7 +121,9 @@ What changes for the clients: every request needs a token, from every address. T
    ```
 
    See [Database](Database#the-move-from-the-old-database) for what it does.
-7. **Install and start** the new services (step 6 of [Install on Windows](Install-on-Windows)). At
+7. **Install and start** the new services (step 6 of [Install on Windows](Install-on-Windows)).
+   `--install-service` removes the old services and the task `alyvix_check_service` first; it
+   prints each one it removes, and stops with the name of a service that does not stop. At
    its start the orchestrator moves the secrets of the old certificate files into the store and
    deletes the files, encrypts the database password of `config.json`, and moves the test case
    folders into `tenants/`.
