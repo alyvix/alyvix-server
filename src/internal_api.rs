@@ -41,6 +41,8 @@ pub mod web {
     pub const ALPHA_SCHEDULER: &str = "/web/v1/alpha/scheduler";
     /// Only while `alpha.enabled` is true. One run of a test case in the queue of the scheduler.
     pub const ALPHA_RUN_NOW: &str = "/web/v1/alpha/run-now";
+    /// Only while `alpha.enabled` is true. Where a "run now" is ([`super::RunRequestQuery`]).
+    pub const ALPHA_RUN_REQUEST: &str = "/web/v1/alpha/run-requests/{id}";
     /// Only while `alpha.enabled` is true. A runner was revoked or changed in the registry.
     pub const ALPHA_RUNNER_DISCONNECT: &str = "/web/v1/alpha/runners/{id}/disconnect";
     /// Only while `alpha.enabled` is true. The secrets of the new test cases of a tenant: `GET`
@@ -58,6 +60,13 @@ pub mod agent {
     pub const HANDSHAKE: &str = "/agent/v1/handshake";
     pub const PERFORMANCES: &str = "/agent/v1/performances/{testcase_id}";
     pub const LOG: &str = "/agent/v1/log";
+}
+
+/// The tenant that asks where one of its "run now" requests is.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RunRequestQuery {
+    pub tenant_id: i32,
 }
 
 /// The web server's client certificate for the calls to the agents, in memory only.

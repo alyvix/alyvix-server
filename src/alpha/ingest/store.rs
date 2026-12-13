@@ -263,6 +263,9 @@ pub async fn store(db: &DatabaseConnection, origin: &Origin<'_>, assigned: Optio
             "viewport_width": browser.map(|browser| browser.viewport.width),
             "viewport_height": browser.map(|browser| browser.viewport.height),
             "scale_factor": browser.map(|browser| browser.device_scale_factor),
+            "browser_headless": browser.map(|browser| browser.headless),
+            "testcase_name": run.testcase_name,
+            "report_trigger": run.trigger,
     })));
     // The key of the table holds the start too, so the run is looked for by its id alone.
     if transaction.query_one_raw(statement("SELECT 1 FROM alpha.runs WHERE id = $1 LIMIT 1", [run_id.into()])).await?.is_some() {
@@ -404,8 +407,11 @@ mod tests {
             (count(db, "runs").await, count(db, "run_spans").await, count(db, "run_values").await, count(db, "run_span_screenshots").await, count(db, "blobs").await, count(db, "testcase_revisions").await)
         }
         assert_eq!(counts(db).await, (1, 7, 1, 1, frames, 1));
-        let row: String = one(db, "SELECT concat_ws('|', exit, state, error_code, trigger, location, hostname, runner_identity, platform, browser, viewport_width, duration_us, arguments->>'password') FROM alpha.runs").await;
-        assert_eq!(row, "failed|3|web_timeout|schedule|rome|monitor01|alyvix|linux|chromium|1280|10412000|***");
+        // The whole log of the report is an artifact.
+        let log: String = one(db, "SELECT concat_ws('|', kind, content_type) FROM alpha.run_artifacts").await;
+        assert_eq!(log, "log|application/x-ndjson");
+        let row: String = one(db, "SELECT concat_ws('|', exit, state, error_code, trigger, location, hostname, runner_identity, platform, browser, viewport_width, duration_us, arguments->>'password', testcase_name, report_trigger, browser_headless) FROM alpha.runs").await;
+        assert_eq!(row, "failed|3|web_timeout|schedule|rome|monitor01|alyvix|linux|chromium|1280|10412000|***|portal_login|manual|t");
         let span: String = one(db, "SELECT concat_ws('|', kind, item_ref, graph_ref, status, duration_us, timeout_ms, attributes->>'url') FROM alpha.run_spans WHERE span_id = 4").await;
         assert_eq!(span, "node|main/node/n2|main|timed_out|10000000|10000|https://example.com/login");
         let not_executed: bool = one(db, "SELECT duration_us IS NULL AND timing_source IS NULL AND attributes IS NULL FROM alpha.run_spans WHERE span_id = 5").await;
@@ -434,7 +440,7 @@ mod tests {
         store(db, &origin(ours), None, read(&richer.to_bytes().unwrap(), &Limits::default()).unwrap(), any_time()).await.unwrap();
         let metric: String = one(db, "SELECT concat_ws('|', span_id, name, value) FROM alpha.run_span_metrics").await;
         assert_eq!(metric, "4|ttfb|12.5");
-        let pieces = "SELECT concat_ws('|', a.kind, a.content_type, a.size_bytes, count(c.seq), sum(octet_length(c.data)), a.sha256 = sha256(string_agg(c.data, ''::bytea ORDER BY c.seq)))             FROM alpha.run_artifacts a JOIN alpha.run_artifact_chunks c ON c.artifact_id = a.id GROUP BY a.kind, a.content_type, a.size_bytes, a.sha256";
+        let pieces = "SELECT concat_ws('|', a.kind, a.content_type, a.size_bytes, count(c.seq), sum(octet_length(c.data)), a.sha256 = sha256(string_agg(c.data, ''::bytea ORDER BY c.seq)))             FROM alpha.run_artifacts a JOIN alpha.run_artifact_chunks c ON c.artifact_id = a.id WHERE a.kind = 'network_log' GROUP BY a.kind, a.content_type, a.size_bytes, a.sha256";
         let artifact: String = one(db, pieces).await;
         assert_eq!(artifact, format!("network_log|application/json|{0}|2|{0}|t", CHUNK_BYTES + 10));
 

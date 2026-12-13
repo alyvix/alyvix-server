@@ -81,6 +81,11 @@ curl --silent --show-error --cacert web.crt --header "Authorization: Bearer $TOK
 | `parameters` | Values of the parameters of the test case that are not secret |
 
 `POST /alpha/v1/{tenant_name}/schedules/{schedule_id}/run-now` runs it once at once.
+`POST /alpha/v1/{tenant_name}/testcases/{testcase_id}/run-now` runs the head revision of any test
+case once, with or without a schedule (body `{}`, or `{"location": "<label>"}`). Both answer 202
+`{"request_id": "..."}`, and `GET /alpha/v1/{tenant_name}/run-requests/{request_id}` says where that
+run is: `queued`, `running`, `finished` (with its `run_id`), `not_started` (with the `reason`) or
+`not_stored`. The server forgets a request one hour after its run ended, and when it restarts.
 
 A test case file is untrusted: the server checks it (at most 64 MiB, 4096 entries) and refuses a
 file that breaks a rule.
@@ -137,7 +142,8 @@ channels (see [Performance data](Performance-data)).
 | List the runs of a tenant | `GET /alpha/v1/{tenant_name}/runs` |
 | One run, its spans and artifacts | `GET /alpha/v1/{tenant_name}/runs/{run_id}` |
 | A screenshot of a span | `GET .../runs/{run_id}/screenshots/{span_id}/{role}` |
-| An artifact (video, network log, trace) | `GET .../runs/{run_id}/artifacts/{kind}` |
+| An artifact (video, network log, trace, way of the run, log) | `GET .../runs/{run_id}/artifacts/{kind}` |
+| The run as one report file, to open in Alyvix Studio or with `alyvix report show` | `GET .../runs/{run_id}/report` |
 | The trend and summary of the measures | `GET /alpha/v1/{tenant_name}/testcases/{testcase_id}/measures`, `.../measures/summary` |
 | Upload a report of a run made elsewhere | `POST /alpha/v1/{tenant_name}/runs` (role `editor` or `uploader`) |
 

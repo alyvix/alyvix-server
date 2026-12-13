@@ -14,8 +14,8 @@
 //! `upload`. Its start is believed only within the retention of the runs.
 
 use alyvix_format::Limits;
-use alyvix_imgstore::{Codec, Frame, rebuild_chain};
-use anyhow::{Context, bail};
+use alyvix_imgstore::Codec;
+use anyhow::Context;
 use axum::Json;
 use axum::body::{Body, Bytes};
 use axum::extract::State;
@@ -28,9 +28,10 @@ use serde::Deserialize;
 use uuid::Uuid;
 
 use super::error::{ApiError, ApiResult};
-use crate::alpha::entities::enums::{ArtifactKind, BlobCodec, RunTrigger, ScreenshotRole};
+use crate::alpha::entities::enums::{ArtifactKind, RunTrigger, ScreenshotRole};
 use crate::alpha::ingest::store::{Origin, StoreError, store};
 use crate::alpha::ingest::{REPORT_INVALID, report, upload_believed};
+use crate::alpha::report_file::{self, Unavailable};
 use crate::alpha::repositories::runs::{self, FrameRow};
 use crate::alpha::repositories::testcases;
 use crate::alpha::runs::run::REPORT_MAX_BYTES;
@@ -47,6 +48,11 @@ const NOSNIFF: HeaderValue = HeaderValue::from_static("nosniff");
 const RANGE_REFUSED: &str = "The range of the request is outside the artifact.";
 const TESTCASE_UNKNOWN: &str = "The tenant has no test case with the identifier of the report. Create the test case from its file first, then upload its runs.";
 const RUN_EXISTS: &str = "A run with the identifier of the report is stored already. Each run must have its own identifier.";
+const REPORT_MISSING: &str = "This run ended before the runtime wrote a report, so there is no report file to open. The error of the run says why it ended.";
+const REPORT_TOO_LARGE: &str = "This run holds more than a report file may hold (64 MiB). Its steps, screenshots and artifacts can still be read one by one.";
+const REPORT_TIMEOUT: &str = "The server could not write the report file in time. Try again in a few minutes.";
+/// The longest time to read a run and write its report file.
+const REPORT_TIME_LIMIT: std::time::Duration = std::time::Duration::from_secs(120);
 
 #[derive(Deserialize)]
 pub struct RunPath {
@@ -92,25 +98,9 @@ fn holds_tag(headers: &HeaderMap, tag: &str) -> bool {
     candidates.map(str::trim).any(|candidate| candidate == "*" || candidate.trim_start_matches("W/") == opaque)
 }
 
-fn codec(codec: BlobCodec) -> Codec {
-    match codec {
-        BlobCodec::WebpLossless => Codec::WebpLossless,
-        BlobCodec::Png => Codec::Png,
-        BlobCodec::WebpLossy => Codec::WebpLossy,
-    }
-}
-
-/// The image file of the picture that `chain` ends with, and its media type. The rows are not
-/// trusted: the chain must start with a key frame, and `rebuild_chain` checks every frame.
+/// The image file of the picture that `chain` ends with, and its media type.
 fn rebuild(chain: &[FrameRow], format: ImageFormat) -> anyhow::Result<(Vec<u8>, &'static str)> {
-    if chain.first().is_none_or(|key| key.base_blob_id.is_some()) {
-        bail!("the chain reaches no key frame of the tenant within 16 delta frames");
-    }
-    let frames = chain
-        .iter()
-        .map(|row| Ok(Frame { codec: codec(row.codec), width: u32::try_from(row.width)?, height: u32::try_from(row.height)?, pixels_sha256: row.pixels_sha256.as_slice().try_into()?, payload: &row.data }))
-        .collect::<anyhow::Result<Vec<Frame<'_>>>>()?;
-    let picture = rebuild_chain(&frames)?;
+    let picture = report_file::picture(chain)?;
     if format == ImageFormat::Png || picture.width().max(picture.height()) > WEBP_MAX_SIDE {
         Ok((picture.to_file(Codec::Png)?, "image/png"))
     } else {
@@ -221,6 +211,20 @@ async fn artifact(db: &DatabaseConnection, tenant_id: i32, path: &ArtifactPath, 
     Ok(response)
 }
 
+/// The report file of a run of the tenant, with the name it is saved with.
+async fn report_of(db: &DatabaseConnection, tenant_id: i32, run_id: Uuid) -> ApiResult<(String, Vec<u8>)> {
+    let gathered = match report_file::gather(db, tenant_id, run_id).await {
+        Ok(gathered) => gathered,
+        Err(Unavailable::NotFound) => return Err(ApiError::not_found()),
+        Err(Unavailable::NoReport) => return Err(ApiError::conflict("report_missing", REPORT_MISSING)),
+        Err(Unavailable::TooLarge) => return Err(ApiError::conflict("report_too_large", REPORT_TOO_LARGE)),
+        Err(Unavailable::Db(error)) => return Err(error.into()),
+    };
+    let file_name = gathered.file_name();
+    let bytes = tokio::task::spawn_blocking(move || report_file::write(&gathered)).await?.with_context(|| format!("writing the report file of the run {run_id}"))?;
+    Ok((file_name, bytes))
+}
+
 /// Stores an uploaded report file as a run of the tenant. The answer is 201 for a new run and 200
 /// for a run that the tenant has already, so that a pipeline may send a report again.
 async fn upload(db: &DatabaseConnection, tenant_id: i32, server_id: &str, bytes: Bytes, now: DateTime<Utc>) -> ApiResult<(StatusCode, RunUploaded)> {
@@ -286,6 +290,26 @@ pub async fn read_run(scope: Tenant<Read>, ValidPath(path): ValidPath<RunPath>, 
 }
 
 #[utoipa::path(
+    get, path = "/{tenant_name}/runs/{run_id}/report", tag = "runs", summary = "The run as one report file, as the runtime writes it",
+    description = "The file opens in the runtime and in the report viewer of Studio as the file of the run. The test case is the revision of the run, the pictures are encoded again with the same pixels, and the videos of the pages after the first one are not there: the server does not keep them.",
+    params(("tenant_name" = String, Path), ("run_id" = Uuid, Path)),
+    responses(
+        (status = 200, description = "The report file, with Content-Disposition and a name that ends with `.report.alyvix`", body = Vec<u8>, content_type = "application/vnd.alyvix.report+zip"),
+        (status = 401, body = ErrorBody), (status = 403, body = ErrorBody), (status = 404, body = ErrorBody),
+        (status = 409, description = "The run ended before the runtime wrote a report (`report_missing`), or its parts are larger than a report file (`report_too_large`)", body = ErrorBody),
+        (status = 422, body = ErrorBody),
+        (status = 503, description = "The file was not written within 2 minutes (`report_timeout`)", body = ErrorBody)
+    )
+)]
+pub async fn read_report(scope: Tenant<Read>, ValidPath(path): ValidPath<RunPath>, State(state): State<AppState>) -> ApiResult<Response> {
+    let written = tokio::time::timeout(REPORT_TIME_LIMIT, report_of(&state.db, scope.tenant.id, path.run_id)).await;
+    let (file_name, bytes) = written.map_err(|_| ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "report_timeout", REPORT_TIMEOUT))??;
+    let disposition = HeaderValue::try_from(format!("attachment; filename=\"{file_name}\"")).context("the name of a report file")?;
+    let headers = [(header::CONTENT_TYPE, HeaderValue::from_static(report_file::MEDIA_TYPE)), (header::CONTENT_DISPOSITION, disposition), (header::X_CONTENT_TYPE_OPTIONS, NOSNIFF)];
+    Ok((headers, bytes).into_response())
+}
+
+#[utoipa::path(
     get, path = "/{tenant_name}/runs/{run_id}/values", tag = "runs", summary = "The values of a run, in its order",
     params(("tenant_name" = String, Path), ("run_id" = Uuid, Path), Paging),
     responses((status = 200, body = ValuePage), (status = 401, body = ErrorBody), (status = 403, body = ErrorBody), (status = 404, body = ErrorBody), (status = 422, body = ErrorBody))
@@ -344,11 +368,11 @@ mod tests {
     use axum::body::to_bytes;
     use chrono::{Duration, SecondsFormat, TimeZone};
     use sea_orm::{ActiveModelTrait, ActiveValue};
-    use serde_json::{Map, json};
+    use serde_json::{Map, Value, json};
 
     use super::*;
     use crate::alpha::db::testing::TestDatabase;
-    use crate::alpha::entities::enums::{BlobKind, RevisionOrigin, RunExit};
+    use crate::alpha::entities::enums::{BlobCodec, BlobKind, RevisionOrigin, RunExit};
     use crate::alpha::entities::{blobs, testcase_revisions, testcases};
     use crate::alpha::ingest::report::read as read_report;
     use crate::alpha::ingest::store::{Failed, store_failed};
@@ -498,7 +522,7 @@ mod tests {
 
         // The run, its artifacts and its spans by pages; a parent comes before its children.
         let info = read(db, ours, first, &page(500, 0)).await.unwrap();
-        assert_eq!((info.run.id, info.spans.len(), info.next_offset, info.artifacts.len()), (first, 7, None, 0));
+        assert_eq!((info.run.id, info.spans.len(), info.next_offset, info.artifacts.len()), (first, 7, None, 1));
         assert_eq!((info.spans[0].span_id, info.spans[0].parent_span_id), (1, None));
         assert!(info.spans.iter().skip(1).all(|span| span.parent_span_id.is_some_and(|parent| parent < span.span_id)));
         let failure = &info.spans[3];
@@ -701,7 +725,8 @@ mod tests {
         let kind = ArtifactPath { run_id, kind: ArtifactKind::Video };
 
         let listed = read(db, ours, run_id, &page(1, 0)).await.unwrap().artifacts;
-        assert_eq!((listed.len(), listed[0].kind, listed[0].content_type.as_str(), listed[0].size_bytes), (1, ArtifactKind::Video, "video/webm", i64::try_from(size).unwrap()));
+        // Listed by the name of their kind: the log, then the video.
+        assert_eq!((listed.len(), listed[0].kind, listed[1].kind, listed[1].content_type.as_str(), listed[1].size_bytes), (2, ArtifactKind::Log, ArtifactKind::Video, "video/webm", i64::try_from(size).unwrap()));
 
         let whole = artifact(db, ours, &kind, &HeaderMap::new()).await.unwrap();
         let headers = whole.headers().clone();
@@ -728,6 +753,122 @@ mod tests {
         assert_eq!((stored.seqs.clone(), stored.sizes.clone()), (vec![0, 1], vec![i32::try_from(PIECE).unwrap(), 10]));
         assert!(runs::artifact_bytes(db, others, (stored.id, stored.started_at), 0, 0, 10).await.unwrap().is_none());
         assert_eq!(runs::artifact_bytes(db, ours, (stored.id, stored.started_at), 1, 2, 3).await.unwrap().unwrap(), video[PIECE + 2..PIECE + 5]);
+        database.drop().await;
+    }
+
+    /// JSON with every number as a float: the rows keep `2000` of a report as `2000.0`.
+    fn as_floats(value: Value) -> Value {
+        match value {
+            Value::Number(number) => json!(number.as_f64()),
+            Value::Array(items) => Value::Array(items.into_iter().map(as_floats).collect()),
+            Value::Object(members) => Value::Object(members.into_iter().map(|(name, item)| (name, as_floats(item))).collect()),
+            other => other,
+        }
+    }
+
+    /// The lines of a JSON Lines entry, without the members named.
+    fn json_lines(bytes: &[u8], without: &str) -> Vec<Value> {
+        let lines = bytes.split(|byte| *byte == b'\n').filter(|line| !line.is_empty());
+        lines.map(|line| serde_json::from_slice::<Value>(line).unwrap()).map(|mut line| {
+            line.as_object_mut().unwrap().remove(without);
+            as_floats(line)
+        })
+        .collect()
+    }
+
+    /// The pixels of each screenshot of a report, by span and member of `screenshots`.
+    fn pictures(archive: &Archive) -> Vec<(i64, String, Vec<u8>)> {
+        let store = Store::open(archive.get("screenshots/run.axs").unwrap()).unwrap();
+        let mut found = Vec::new();
+        for span in json_lines(archive.get("spans.jsonl").unwrap(), "") {
+            for (role, frame) in span["screenshots"].as_object().cloned().unwrap_or_default() {
+                let frame = usize::try_from(frame.as_f64().unwrap() as u64).unwrap();
+                found.push((span["span_id"].as_f64().unwrap() as i64, role, store.rebuild(frame).unwrap().into_pixels()));
+            }
+        }
+        found
+    }
+
+    #[tokio::test]
+    #[ignore = "needs ALYVIX_TEST_DATABASE_URL"]
+    async fn an_uploaded_report_comes_back_as_its_file_member_by_member() {
+        let database = TestDatabase::with_alpha().await;
+        let db = &database.db;
+        let mut ids = Vec::new();
+        for name in ["ours", "others"] {
+            ids.push(tenants::ActiveModel { name: ActiveValue::Set(name.to_owned()), ..Default::default() }.insert(db).await.unwrap().id);
+        }
+        let (ours, others) = (ids[0], ids[1]);
+        let (now, run_id) = (Utc::now(), Uuid::new_v4());
+        // The report of the fixtures with what a runtime writes besides: the way of the run, a
+        // video with its start, a network log, a metric, a line of the browser console.
+        let mut sent = Archive::read(&report_file(run_id, now - Duration::hours(1), None), &Limits::default()).unwrap();
+        let mut run: Value = serde_json::from_slice(sent.get("run.json").unwrap()).unwrap();
+        run["videos"] = json!([{"file": "video.webm", "start_us": 1_500_000}]);
+        sent.insert("run.json", serde_json::to_vec_pretty(&run).unwrap()).unwrap();
+        sent.insert("artifacts/video.webm", (0..=255_u8).cycle().take(5000).collect()).unwrap();
+        sent.insert("artifacts/network.har", br#"{"log":{"entries":[]}}"#.to_vec()).unwrap();
+        sent.insert("flow.jsonl", br#"{"ref":{"graph":"main","node":"n2"},"iteration":[],"start_offset_us":312000,"unmeasured_us":1500000,"status":"timed_out","span_id":4}"#.to_vec()).unwrap();
+        let spans = String::from_utf8(sent.get("spans.jsonl").unwrap().to_vec()).unwrap().replacen(r#""attributes":{"#, r#""attributes":{"ttfb":12.5,"#, 1);
+        sent.insert("spans.jsonl", spans.into_bytes()).unwrap();
+        let mut log = sent.get("log.jsonl").unwrap().to_vec();
+        log.extend_from_slice(b"{\"offset_us\":10313000,\"source\":\"browser_console\",\"level\":\"error\",\"message\":\"Failed to load resource\",\"span_id\":4}\n");
+        sent.insert("log.jsonl", log).unwrap();
+        let uploaded = Bytes::from(sent.to_bytes().unwrap());
+
+        // The test case has another name on the server than in the report.
+        let testcase_id = sent.report_manifest().unwrap().testcase_id;
+        let testcase = testcases::ActiveModel { id: ActiveValue::Set(testcase_id), tenant_id: ActiveValue::Set(ours), name: ActiveValue::Set("Portal login".to_owned()), ..Default::default() };
+        testcase.insert(db).await.unwrap();
+        assert_eq!(upload(db, ours, "server-1", uploaded, now).await.unwrap().0, StatusCode::CREATED);
+
+        let (file_name, bytes) = report_of(db, ours, run_id).await.unwrap();
+        assert!(file_name.starts_with("portal_login_") && file_name.ends_with("_UTC+0100.report.alyvix"), "{file_name}");
+        if let Ok(path) = std::env::var("ALYVIX_TEST_REPORT_OUT") {
+            std::fs::write(path, &bytes).unwrap();
+        }
+        // The reader of the server takes it as a report whose hashes are true.
+        read_report(&bytes, &Limits::default()).unwrap();
+        let back = Archive::read(&bytes, &Limits::default()).unwrap();
+        back.verify().unwrap();
+        assert_eq!(back.paths().collect::<Vec<&str>>(), sent.paths().collect::<Vec<&str>>());
+        let mut same_bytes = Vec::new();
+        for path in sent.paths() {
+            let (theirs, ours_back) = (sent.get(path).unwrap(), back.get(path).unwrap());
+            match path {
+                "run.json" => assert_eq!(as_floats(serde_json::from_slice(ours_back).unwrap()), as_floats(serde_json::from_slice(theirs).unwrap())),
+                // The frames of the store are numbered again; the pictures are compared below.
+                "spans.jsonl" => assert_eq!(json_lines(ours_back, "screenshots"), json_lines(theirs, "screenshots")),
+                "values.jsonl" => assert_eq!(json_lines(ours_back, ""), json_lines(theirs, "")),
+                "screenshots/run.axs" => assert_eq!(pictures(&back), pictures(&sent)),
+                _ => {
+                    assert!(ours_back == theirs, "{path} is not the same");
+                    same_bytes.push(path);
+                }
+            }
+        }
+        let expected = ["artifacts/network.har", "artifacts/video.webm", "flow.jsonl", "log.jsonl", "manifest.json", "testcase/assets/screenshots/definition.axs", "testcase/assets/screenshots/index.json", "testcase/layout.json", "testcase/manifest.json", "testcase/testcase.json"];
+        assert_eq!(same_bytes, expected);
+
+        // A run stored before the whole report was kept: its log says so and has the lines of
+        // the console, and the name is the one of the test case on the server.
+        db.execute_raw(statement("UPDATE alpha.runs SET testcase_name = NULL, report_trigger = NULL, browser_headless = NULL WHERE id = $1", [run_id.into()])).await.unwrap();
+        db.execute_raw(statement("DELETE FROM alpha.run_artifacts WHERE run_id = $1 AND kind = 'log'", [run_id.into()])).await.unwrap();
+        let (file_name, bytes) = report_of(db, ours, run_id).await.unwrap();
+        assert!(file_name.starts_with("Portal_login_"), "{file_name}");
+        let old = read_report(&bytes, &Limits::default()).unwrap();
+        assert_eq!((old.run.testcase_name.as_str(), old.run.trigger, old.run.browser.map(|browser| browser.headless)), ("Portal login", crate::alpha::ingest::report::ReportTrigger::Manual, Some(true)));
+        let log = json_lines(Archive::read(&bytes, &Limits::default()).unwrap().get("log.jsonl").unwrap(), "");
+        assert_eq!((log.len(), log[0]["level"].as_str(), log[1]["message"].as_str()), (2, Some("warning"), Some("Failed to load resource")));
+        assert!(log[0]["message"].as_str().unwrap().contains("only the lines of the browser console"));
+
+        // A run without a report, a run of another tenant, a run that does not exist.
+        let revision_id = runs::find(db, ours, run_id).await.unwrap().unwrap().revision_id;
+        let failed = Failed { testcase_id, revision_id, hostname: "server-host", started_at: now, duration_us: 0, code: "runner_lost", message: "lost", arguments: &Map::new() };
+        let without = store_failed(db, &origin(ours), &failed).await.unwrap();
+        assert_eq!(refused(report_of(db, ours, without).await), (StatusCode::CONFLICT, "report_missing"));
+        assert_eq!(refused(report_of(db, others, run_id).await), (StatusCode::NOT_FOUND, "not_found"));
+        assert_eq!(refused(report_of(db, ours, Uuid::new_v4()).await), (StatusCode::NOT_FOUND, "not_found"));
         database.drop().await;
     }
 }

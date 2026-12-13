@@ -6,7 +6,9 @@
 //!
 //! A schedule is saved only with a test case, a revision and a timeperiod of its tenant. What may
 //! make its runs fail, or not comparable, is said in warnings, and the schedule is saved anyway.
-//! "Run now" goes to the scheduler, which lives in the orchestrator.
+//! "Run now" goes to the scheduler, which lives in the orchestrator: for what a schedule runs, or
+//! for the head revision of any test case. The answer has a request that tells where the run is;
+//! viewers read it too.
 
 use std::collections::BTreeSet;
 
@@ -16,24 +18,38 @@ use axum::http::StatusCode;
 use sea_orm::{ConnectionTrait, DbErr};
 use serde::Deserialize;
 use serde_json::{Map, Value};
+use uuid::Uuid;
 
 use super::error::{ApiError, ApiResult};
-use crate::alpha::repositories::runners;
 use crate::alpha::repositories::schedules::{self, Fields};
+use crate::alpha::repositories::{runners, testcases};
+use crate::alpha::run_requests::RequestStatus;
 use crate::alpha::runs::pool::{Capacity, LOCAL, NoPlace};
 use crate::alpha::scheduler::{Asked, RunNow};
-use crate::alpha::schemas::{ErrorBody, LocationList, Paging, PlaceLocation, ScheduleBody, SchedulePage, ScheduleSaved, ScheduleWarning};
-use crate::api::extract::{Tenant, ValidJson, ValidPath, ValidQuery, Write};
+use crate::alpha::schemas::{ErrorBody, LocationList, Paging, PlaceLocation, RunOnceBody, RunRequested, ScheduleBody, SchedulePage, ScheduleSaved, ScheduleWarning};
+use crate::api::extract::{Read, Tenant, ValidJson, ValidPath, ValidQuery, Write};
 use crate::state::AppState;
 
 const TESTCASE_UNKNOWN: &str = "No test case of the tenant has the id of testcase_id, or revision_id is not a revision of it.";
 const TIMEPERIOD_UNKNOWN: &str = "The tenant has no timeperiod with the id of timeperiod_id.";
 const NOT_RUNNABLE: &str = "The test case of the schedule is deleted or has no revision, so it cannot run.";
+const TESTCASE_NOT_RUNNABLE: &str = "The test case is deleted or has no revision, so it cannot run. Save it to the server first.";
 const QUEUE_FULL: &str = "Too many runs wait already. Try again in a few minutes.";
+const REQUEST_UNKNOWN: &str = "The server does not know this request: it forgets a request one hour after its run ended, and when it restarts. Look for the run in the list of the runs of the test case.";
 
 #[derive(Deserialize)]
 pub struct SchedulePath {
     schedule_id: i64,
+}
+
+#[derive(Deserialize)]
+pub struct TestcasePath {
+    testcase_id: Uuid,
+}
+
+#[derive(Deserialize)]
+pub struct RunRequestPath {
+    request_id: Uuid,
 }
 
 /// A place that the tenant may use: its location, and its capabilities when they are known.
@@ -122,10 +138,28 @@ async fn run_now_of(db: &impl ConnectionTrait, tenant_id: i32, schedule_id: i64)
     Ok(RunNow { tenant_id, testcase_id: schedule.testcase_id, revision_id: schedule.revision_id, location: schedule.location, arguments })
 }
 
-fn queued(asked: Asked) -> ApiResult<StatusCode> {
+/// One run of the head revision of a test case of the tenant, with the values of the tenant for
+/// its parameters, at a location that the tenant may use or at any place.
+/// `capacity` is read only for a location, which needs the places of the tenant.
+async fn run_once_of(db: &impl ConnectionTrait, tenant_id: i32, testcase_id: Uuid, location: Option<String>, capacity: Option<&Capacity>) -> ApiResult<RunNow> {
+    // A deleted test case is of the tenant still: the scheduler answers that it cannot run.
+    if !testcases::owned(db, tenant_id, testcase_id).await? {
+        return Err(ApiError::not_found());
+    }
+    if let (Some(location), Some(capacity)) = (&location, capacity) {
+        let labels = labels(&places(db, tenant_id, capacity).await?);
+        if !labels.contains(location) {
+            let message = format!("The tenant has no place at the location \"{location}\". Choose one of: {}; or leave the location out to run at any place.", if labels.is_empty() { "none yet".to_owned() } else { labels.join(", ") });
+            return Err(ApiError::invalid("location_unknown", message));
+        }
+    }
+    Ok(RunNow { tenant_id, testcase_id, revision_id: None, location, arguments: Map::new() })
+}
+
+fn queued(asked: Asked, not_runnable: &'static str) -> ApiResult<(StatusCode, Json<RunRequested>)> {
     match asked {
-        Asked::Queued => Ok(StatusCode::ACCEPTED),
-        Asked::NotFound => Err(ApiError::conflict("testcase_unavailable", NOT_RUNNABLE)),
+        Asked::Queued { request_id } => Ok((StatusCode::ACCEPTED, Json(RunRequested { request_id }))),
+        Asked::NotFound => Err(ApiError::conflict("testcase_unavailable", not_runnable)),
         Asked::QueueFull => Err(ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "queue_full", QUEUE_FULL)),
     }
 }
@@ -182,14 +216,54 @@ pub async fn delete_schedule(scope: Tenant<Write>, ValidPath(path): ValidPath<Sc
     post, path = "/{tenant_name}/schedules/{schedule_id}/run-now", tag = "schedules", summary = "Run what a schedule runs once, now, with the trigger manual",
     params(("tenant_name" = String, Path), ("schedule_id" = i64, Path)),
     responses(
-        (status = 202, description = "The run is in the queue of the scheduler"), (status = 401, body = ErrorBody), (status = 403, body = ErrorBody), (status = 404, body = ErrorBody),
+        (status = 202, description = "The run is in the queue of the scheduler: `GET .../run-requests/{request_id}` says where it is", body = RunRequested),
+        (status = 401, body = ErrorBody), (status = 403, body = ErrorBody), (status = 404, body = ErrorBody),
         (status = 409, description = "The test case of the schedule is deleted or has no revision (`testcase_unavailable`)", body = ErrorBody),
         (status = 503, description = "Too many runs wait already (`queue_full`)", body = ErrorBody)
     )
 )]
-pub async fn run_schedule_now(scope: Tenant<Write>, ValidPath(path): ValidPath<SchedulePath>, State(state): State<AppState>) -> ApiResult<StatusCode> {
+pub async fn run_schedule_now(scope: Tenant<Write>, ValidPath(path): ValidPath<SchedulePath>, State(state): State<AppState>) -> ApiResult<(StatusCode, Json<RunRequested>)> {
     let ask = run_now_of(&state.db, scope.tenant.id, path.schedule_id).await?;
-    queued(state.orchestrator.alpha_run_now(&ask).await?)
+    queued(state.orchestrator.alpha_run_now(&ask).await?, NOT_RUNNABLE)
+}
+
+#[utoipa::path(
+    post, path = "/{tenant_name}/testcases/{testcase_id}/run-now", tag = "schedules", summary = "Run the head revision of a test case once, now, with the trigger manual",
+    description = "For a test case with or without a schedule. The parameters get the values of the tenant. Send `{}` to run at any place.",
+    params(("tenant_name" = String, Path), ("testcase_id" = Uuid, Path)),
+    request_body = RunOnceBody,
+    responses(
+        (status = 202, description = "The run is in the queue of the scheduler: `GET .../run-requests/{request_id}` says where it is", body = RunRequested),
+        (status = 401, body = ErrorBody), (status = 403, body = ErrorBody), (status = 404, body = ErrorBody),
+        (status = 409, description = "The test case is deleted or has no revision (`testcase_unavailable`)", body = ErrorBody),
+        (status = 422, description = "The body is not valid, or the tenant has no place at the location (`location_unknown`)", body = ErrorBody),
+        (status = 503, description = "Too many runs wait already (`queue_full`)", body = ErrorBody)
+    )
+)]
+pub async fn run_testcase_now(scope: Tenant<Write>, ValidPath(path): ValidPath<TestcasePath>, State(state): State<AppState>, ValidJson(body): ValidJson<RunOnceBody>) -> ApiResult<(StatusCode, Json<RunRequested>)> {
+    let location = body.location.map(PlaceLocation::into_inner);
+    let capacity = match location {
+        Some(_) => Some(state.orchestrator.alpha_capacity().await?),
+        None => None,
+    };
+    let ask = run_once_of(&state.db, scope.tenant.id, path.testcase_id, location, capacity.as_ref()).await?;
+    queued(state.orchestrator.alpha_run_now(&ask).await?, TESTCASE_NOT_RUNNABLE)
+}
+
+#[utoipa::path(
+    get, path = "/{tenant_name}/run-requests/{request_id}", tag = "schedules", summary = "Where a run asked with \"run now\" is",
+    description = "`queued`, `running`, `finished` (with `run_id`), `not_started` (with `reason`, and `run_id` of the failed run that says it) or `not_stored` (with `reason`). The server forgets a request one hour after it ended, and when it restarts: then the answer is 404 `request_unknown`.",
+    params(("tenant_name" = String, Path), ("request_id" = Uuid, Path)),
+    responses(
+        (status = 200, body = RequestStatus),
+        (status = 401, body = ErrorBody), (status = 403, body = ErrorBody),
+        (status = 404, description = "The server does not know the request (`request_unknown`)", body = ErrorBody),
+        (status = 422, body = ErrorBody)
+    )
+)]
+pub async fn read_run_request(scope: Tenant<Read>, ValidPath(path): ValidPath<RunRequestPath>, State(state): State<AppState>) -> ApiResult<Json<RequestStatus>> {
+    let status = state.orchestrator.alpha_run_request(path.request_id, scope.tenant.id).await?;
+    status.map(Json).ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "request_unknown", REQUEST_UNKNOWN))
 }
 
 #[utoipa::path(
@@ -217,6 +291,7 @@ mod tests {
     use crate::alpha::entities::enums::RevisionOrigin;
     use crate::alpha::entities::{schedules as schedule_rows, testcase_revisions, testcases};
     use crate::alpha::repositories::runners::NewRunner;
+    use crate::alpha::run_requests::RequestState;
     use crate::alpha::runs::endpoint::Places;
     use crate::alpha::runs::pool::RunnerPool;
     use crate::alpha::scheduler::{Scheduler, Settings};
@@ -445,15 +520,33 @@ mod tests {
         let settings = Settings { tick: Duration::from_secs(3600), time_limit: Duration::from_secs(60), store_screenshots: true };
         let (_store, store) = TempStore::new();
         let (scheduler, _ended) = Scheduler::new(db.clone(), Secrets::new(store), pool, Box::new(|| 0_usize), settings);
-        assert_eq!(queued(scheduler.run_now(sent).await.unwrap()).unwrap(), StatusCode::ACCEPTED);
+        let (status, Json(first)) = queued(scheduler.run_now(sent).await.unwrap(), NOT_RUNNABLE).unwrap();
+        assert_eq!(status, StatusCode::ACCEPTED);
+        // The request says that the run waits, to its tenant only.
+        assert_eq!(scheduler.requests().status(first.request_id, ours).map(|status| status.state), Some(RequestState::Queued));
+        assert_eq!(scheduler.requests().status(first.request_id, ours + 1), None);
         // A second one is not refused because the first one waits.
-        assert_eq!(queued(scheduler.run_now(run_now_of(db, ours, schedule).await.unwrap()).await.unwrap()).unwrap(), StatusCode::ACCEPTED);
+        let (_, Json(second)) = queued(scheduler.run_now(run_now_of(db, ours, schedule).await.unwrap()).await.unwrap(), NOT_RUNNABLE).unwrap();
+        assert_ne!(first.request_id, second.request_id);
         assert_eq!(scheduler.status().waiting, 2);
 
-        // The test case was deleted: the schedule stays, and cannot run.
+        // A test case runs once without a schedule: its head, at any place or at a location of
+        // the tenant.
+        let local = Capacity { local_slots: 1, ..Capacity::default() };
+        let once = run_once_of(db, ours, login, None, None).await.unwrap();
+        assert_eq!((once.testcase_id, once.revision_id, once.location.as_deref(), once.arguments.is_empty()), (login, None, None, true));
+        assert_eq!(run_once_of(db, ours, login, Some(LOCAL.to_owned()), Some(&local)).await.unwrap().location.as_deref(), Some(LOCAL));
+        assert_eq!(refused(run_once_of(db, ours, login, Some("oslo".to_owned()), Some(&local)).await), (StatusCode::UNPROCESSABLE_ENTITY, "location_unknown"));
+        assert_eq!(queued(scheduler.run_now(once).await.unwrap(), TESTCASE_NOT_RUNNABLE).unwrap().0, StatusCode::ACCEPTED);
+        let others = tenant(db, "others").await;
+        assert_eq!(refused(run_once_of(db, others, login, None, None).await), (StatusCode::NOT_FOUND, "not_found"));
+
+        // The test case was deleted: the schedule stays, and cannot run; nor can the test case.
         testcases::Entity::update_many().col_expr(testcases::Column::DeletedAt, Expr::current_timestamp()).filter(testcases::Column::Id.eq(login)).exec(db).await.unwrap();
-        assert_eq!(refused(queued(scheduler.run_now(run_now_of(db, ours, schedule).await.unwrap()).await.unwrap())), (StatusCode::CONFLICT, "testcase_unavailable"));
-        assert_eq!(refused(queued(Asked::QueueFull)), (StatusCode::SERVICE_UNAVAILABLE, "queue_full"));
+        assert_eq!(refused(queued(scheduler.run_now(run_now_of(db, ours, schedule).await.unwrap()).await.unwrap(), NOT_RUNNABLE)), (StatusCode::CONFLICT, "testcase_unavailable"));
+        let deleted = run_once_of(db, ours, login, None, None).await.unwrap();
+        assert_eq!(refused(queued(scheduler.run_now(deleted).await.unwrap(), TESTCASE_NOT_RUNNABLE)), (StatusCode::CONFLICT, "testcase_unavailable"));
+        assert_eq!(refused(queued(Asked::QueueFull, NOT_RUNNABLE)), (StatusCode::SERVICE_UNAVAILABLE, "queue_full"));
         database.drop().await;
     }
 }

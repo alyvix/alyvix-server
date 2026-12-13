@@ -360,8 +360,9 @@ which the orchestrator removes with the other secrets of a tenant that no longer
 ## Schedules in the API
 
 When the test cases of a tenant run, and where they may (`src/alpha/api/schedules.rs`). Every
-route is for editors (and administrators), the reads too. A schedule of another tenant is 404:
-every query of `repositories/schedules.rs` for the API takes the tenant.
+route is for editors (and administrators), the reads too, except `GET .../run-requests/...`, which a
+viewer may ask. A schedule of another tenant is 404: every query of `repositories/schedules.rs`
+for the API takes the tenant.
 
 | Route | Does |
 | --- | --- |
@@ -369,7 +370,9 @@ every query of `repositories/schedules.rs` for the API takes the tenant.
 | `POST /alpha/v1/{tenant_name}/schedules` | Creates a schedule (201). It never ran, so it is due at once |
 | `PUT /alpha/v1/{tenant_name}/schedules/{schedule_id}` | Sets every field of a schedule; a field left out takes its default |
 | `DELETE /alpha/v1/{tenant_name}/schedules/{schedule_id}` | Deletes it (204); its runs stay, without it |
-| `POST .../schedules/{schedule_id}/run-now` | One run of what the schedule runs, now (202) |
+| `POST .../schedules/{schedule_id}/run-now` | One run of what the schedule runs, now (202 `{"request_id": "..."}`) |
+| `POST .../testcases/{testcase_id}/run-now` | One run of the head revision of a test case, with or without a schedule, now (202 `{"request_id": "..."}`). Body: `{}`, or `{"location": "<label>"}` with a label of `GET .../locations` |
+| `GET .../run-requests/{request_id}` | Where a run asked with "run now" is: `{"state": ..., "run_id": ..., "reason": ...}` |
 | `GET /alpha/v1/{tenant_name}/locations` | `{"locations": [...]}`: the labels that a schedule of the tenant can ask for |
 
 The body of `POST` and `PUT`:
@@ -426,6 +429,30 @@ schedule that waits or goes on does not stop it, and its row has no schedule. 40
 `testcase_unavailable` when the test case was deleted or has no revision; 503 `queue_full` when
 1000 runs wait already.
 
+**"Run now" for a test case** (`POST .../testcases/{testcase_id}/run-now`) does the same for any
+test case of the tenant, with no schedule: the head revision as it is when the run starts, the
+parameters of the tenant, the trigger `manual`. The body is JSON and required: `{}` runs at any
+place; a `location` must be one of the labels of `GET .../locations`, otherwise 422
+`location_unknown`, whose message lists the labels. A test case of another tenant is 404; a
+deleted one, or one without a revision, 409 `testcase_unavailable`.
+
+**Where a run asked with "run now" is.** Both routes answer `{"request_id": "<uuid>"}`, and
+`GET .../run-requests/{request_id}` answers what the scheduler knows of it
+(`src/alpha/run_requests.rs`):
+
+| `state` | `run_id` | `reason` | When |
+| --- | --- | --- | --- |
+| `queued` | `null` | `null` | It waits in the queue of the scheduler |
+| `running` | `null` | `null` | It has a place and runs, or its report is being stored |
+| `finished` | the run | `null` | The run is stored; `GET .../runs/{run_id}` and `.../report` read it |
+| `not_started` | the failed run | why | No place could take it, its packages were refused, or its process or runner refused to start it. The failed run is stored with the same message |
+| `not_stored` | `null` | why | The run ended but the database did not take it |
+
+The requests live in the memory of the orchestrator, beside the queue. One that ended is kept one
+hour, and at most 10 000 are kept: the oldest that ended go first. A request of another tenant,
+one that is forgotten and any request after a restart of the orchestrator are 404
+`request_unknown`. The runs of a schedule have no request.
+
 ```mermaid
 sequenceDiagram
     participant E as Editor
@@ -449,21 +476,45 @@ sequenceDiagram
     W->>O: POST /web/v1/alpha/run-now, RunNow (tenant, test case, revision, location, arguments)
     O->>S: Scheduler::run_now
     S->>D: definition: test case of the tenant, not deleted
-    S-->>O: Asked: queued, not_found or queue_full
+    S-->>O: Asked: queued with a request id, not_found or queue_full
     O-->>W: Asked
-    W-->>E: 202, 409 testcase_unavailable or 503 queue_full
+    W-->>E: 202 request_id, 409 testcase_unavailable or 503 queue_full
+    E->>W: GET /{tenant_name}/run-requests/{request_id}
+    W->>O: GET /web/v1/alpha/run-requests/{request_id}?tenant_id=...
+    O->>S: RunRequests::status, for the tenant only
+    S-->>O: queued, running, finished, not_started, not_stored, or unknown
+    O-->>W: RequestStatus, or 404
+    W-->>E: 200 RequestStatus, or 404 request_unknown
 ```
 
-_A save and a "run now". The web server checks everything against the tenant of the address
-before it writes; the scheduler, which lives in the orchestrator, is reached through the internal
-endpoint, as `GET /alpha/v1/server` reads its status._
+_A save, a "run now" and where that run is. The web server checks everything against the tenant
+of the address before it writes; the scheduler, which lives in the orchestrator, is reached
+through the internal endpoint, as `GET /alpha/v1/server` reads its status._
 
-When the orchestrator cannot be reached, the save, "run now" and `GET .../locations` answer 500
-and nothing is written.
+```mermaid
+stateDiagram-v2
+    [*] --> queued: run_now (Scheduler)
+    queued --> running: a place takes it (Scheduler pass)
+    queued --> not_started: no place at its location (ingest)
+    running --> finished: its run is stored (ingest)
+    running --> not_started: packages, process or runner refused it (ingest)
+    running --> not_stored: the database did not take it (ingest)
+    finished --> [*]: forgotten after one hour
+    not_started --> [*]: forgotten after one hour
+    not_stored --> [*]: forgotten after one hour
+```
+
+_The states of a request of "run now". The scheduler moves it to `running`; the job that stores
+the runs (`ingest/mod.rs`) gives it its end, with the id of the stored run._
+
+When the orchestrator cannot be reached, the save, "run now", `GET .../run-requests/...` and
+`GET .../locations` answer 500 and nothing is written.
 
 Three tests need the database (`cargo test -- --ignored alpha::api::schedules` with
 `ALYVIX_TEST_DATABASE_URL`): the checks of a save and of every route from another tenant, the
-places of a tenant and the warnings they give, and "run now" into a scheduler built in the test.
+places of a tenant and the warnings they give, and "run now" into a scheduler built in the test,
+of a schedule and of a test case, with its request id, its state `queued`, a request of another
+tenant, a location that the tenant does not have and a deleted test case.
 The internal route and its client are only compiled: the orchestrator is not started by a test.
 
 ## Parameters and secrets of a tenant
@@ -732,7 +783,8 @@ of it.
 | `GET .../runs/{run_id}` | The run, its artifacts (kind, media type, size, SHA-256, and for a video `start_offset_us`: when it began) and one page of its spans, with the same `limit` and `offset` |
 | `GET .../runs/{run_id}/values` | Its values (variables, outputs, texts, lines of the console), in the order of the run, in pages |
 | `GET .../runs/{run_id}/screenshots/{span_id}/{role}` | A screenshot of a span (`success`, `failure` or `annotation`) as one image file: WebP, or PNG with `?format=png` |
-| `GET .../runs/{run_id}/artifacts/{kind}` | An artifact (`video`, `network_log`, `diagnostic_trace` or `flow`), whole or one range of its bytes |
+| `GET .../runs/{run_id}/artifacts/{kind}` | An artifact (`video`, `network_log`, `diagnostic_trace`, `flow` or `log`), whole or one range of its bytes |
+| `GET .../runs/{run_id}/report` | The run as one report file (`.report.alyvix`), which the runtime and the editor open as a file of `alyvix run`, see [The report file of a run](#the-report-file-of-a-run) |
 | `POST /alpha/v1/{tenant_name}/runs` | Editors only: stores the report file of a run made outside the server, see [Uploading a report](#uploading-a-report) |
 
 - **The times of `from` and `to`** are written as in RFC 3339, with `Z` or an offset whose `+` is
@@ -822,6 +874,69 @@ key frame, its tag and 304, a delta frame made with `StoreWriter`, a base or a l
 another tenant and a frame with a wrong pixel hash; and a video of two pieces, whole, across the
 two pieces, at its end and outside it. The same routes are asked over HTTP by the test of
 [The routes over HTTP](#the-routes-over-http).
+
+### The report file of a run
+
+`GET /alpha/v1/{tenant_name}/runs/{run_id}/report` gives a stored run back as one report file
+(`src/alpha/report_file.rs`, `api/runs.rs: read_report`), so that the editor opens a run of the
+server in its player and `alyvix report show` reads it, as a file that `alyvix run` wrote. A
+viewer may ask; a run of another tenant is 404.
+
+| Answer | When |
+| --- | --- |
+| 200 `application/vnd.alyvix.report+zip` | The file, with `Content-Disposition: attachment; filename="<test case>_<start>.report.alyvix"`: the name of the test case with every character that is not a letter, a digit, `-`, `_` or `.` written as `_`, then the start in the offset of the run, as the runtime names its files |
+| 404 `not_found` | No run with this id in the tenant |
+| 409 `report_missing` | The run has no report: it could not start, its runner was lost or its report was refused. The run itself says why |
+| 409 `report_too_large` | The revision, the artifacts and the pictures are over 64 MiB, the limit of an upload |
+| 503 `report_timeout` | The file was not written in 120 seconds |
+
+- **The file is rebuilt from the rows**; the uploaded file is not kept a second time. `testcase/`
+  is the archive of the revision of the run, `manifest.json` comes from its manifest with the id
+  of the run, `run.json`, `spans.jsonl` and `values.jsonl` are written from `runs`, `run_spans`,
+  `run_span_metrics` and `run_values`, the lines of `values.jsonl` and `spans.jsonl` in the order
+  of the run, and the members of `artifacts/`, `flow.jsonl` and `log.jsonl` are the artifacts as
+  they were received. The pictures are written again into one `screenshots/run.axs`, one frame
+  for each picture that a span shows.
+- **Bounded.** The archive of the revision, every artifact and the frames of every picture count
+  against 64 MiB before they are read, so the file is never larger than an upload may be; the
+  file is written on the blocking pool.
+- **What does not come back as it was sent.** The values are the same, the bytes may not be:
+  numbers come back as decimals (`2000.0`), the attributes of a span in another order, and a
+  `"truncated": false` is left out. The pictures have the same pixels but other bytes: they are
+  encoded again, without loss. A key of a loop that is a text of digits comes back as a number.
+  The videos of the pages that opened after the first one, and the frames of `run.axs` that no
+  span shows, were never stored. A run uploaded with the logic of a revision that the server has
+  already holds the test case of that revision.
+- **A run stored before the server kept whole reports** (before `m0009`) has no `log` artifact
+  and no `testcase_name`, `report_trigger` or `browser_headless`. Its `log.jsonl` starts with a
+  warning line that says so, then has the lines of the console of the browser; the name is the
+  one of the test case now, the trigger is `schedule` for a run of a schedule and `manual` for
+  the others, and the browser is taken as headless.
+
+```mermaid
+sequenceDiagram
+    participant C as Editor or runtime (viewer of the tenant)
+    participant W as Web server (api/runs.rs: read_report)
+    participant D as PostgreSQL (repositories/runs.rs)
+    participant P as Blocking pool (report_file.rs: write)
+    C->>W: GET .../runs/{run_id}/report
+    W->>D: gather: the run of the tenant, report_parts, artifacts, screenshots and their chains, values
+    D-->>W: Gathered, or 404 not_found, 409 report_missing, 409 report_too_large
+    W->>P: Gathered
+    P-->>W: the archive (alyvix_format::Archive), as bytes
+    W-->>C: 200 application/vnd.alyvix.report+zip, attachment, or 503 report_timeout after 120 s
+```
+
+_The report file of a run. Every read takes the tenant; the archive is written only when
+everything it needs is read and under the limit._
+
+One test needs the database (`cargo test -- --ignored alpha::api::runs::tests::an_uploaded_report_comes_back`):
+the report of the fixtures, with a video, a network log, a way of the run, a metric and a line of
+the console, is uploaded and read back as a file. The two files hold the same members; the
+members of `testcase/`, `manifest.json`, the artifacts, `flow.jsonl` and `log.jsonl` are equal
+byte for byte, and `run.json`, the lines of `spans.jsonl` and `values.jsonl` and the pictures of
+`run.axs` are equal in content. The same run with the new columns emptied and its `log` deleted
+gives the warning line; a run without a report gives 409, another tenant and an unknown run 404.
 
 ## Measures in the API
 
@@ -936,7 +1051,7 @@ _An upload. The report is read and checked before anything is written; the parti
 are made only for a start inside the range, and the rows of the run are written in one
 transaction or not at all._
 
-One test needs the database (`cargo test -- --ignored alpha::api::runs::tests::an_uploaded`): a
+One test needs the database (`cargo test -- --ignored alpha::api::runs::tests::an_uploaded_report_is_stored`): a
 report of a test case that no tenant has, then of one of another tenant; a good report (trigger
 `upload`, a new revision with origin `run`) and the same again (200); a second run that shares
 the revision; starts before the retention and after now, and a longer retention that lets the old
@@ -1135,7 +1250,10 @@ left out: nothing uses it yet. The columns are in `migration/src/alpha/m0001_sch
 `m0004_runner_of_one_tenant.sql` makes the tenant of a runner required,
 `m0005_package_hashes.sql` gives a package of `tenant_packages` several hashes,
 `m0006_runner_browser_sandbox.sql` adds the column `browser_sandbox` of `runners`, and
-`m0007_way_of_a_run.sql` adds the artifact kind `flow`._
+`m0007_way_of_a_run.sql` adds the artifact kind `flow`, `m0008_start_of_a_video.sql` adds the
+column `start_offset_us` of `run_artifacts`, and `m0009_whole_report_of_a_run.sql` adds the artifact kind `log` and the columns `testcase_name`,
+`report_trigger` and `browser_headless` of `runs`, which the
+[report file of a run](#the-report-file-of-a-run) needs._
 
 - **Made only with the switch on.** The orchestrator makes the schema and applies its migrations
   at its start (`alpha::db::migrate`), after the ones of the public schema. The web server waits
@@ -1531,13 +1649,14 @@ of a refused file is kept._
 - **`item_ref`** (`Reference::item_ref`) is one text for the reference of a span: the graph, then
   `node/<id>` or `group/<id>`, then `detail/<name>`, for example `main/node/n2`. It is empty for
   the span of the run.
-- **The log**: only the lines of the console of the browser are kept, as values of the kind
-  `console` whose name is the level of the line.
+- **The log**: the lines of the console of the browser are kept as values of the kind `console`
+  whose name is the level of the line, and the whole `log.jsonl` is kept as it is, as the
+  artifact `log` (`application/x-ndjson`), so that the report file of the run can be given back.
 - **Pictures**: every frame of `screenshots/run.axs` is decoded once, so a frame that cannot be
   shown is never stored. The identity of a frame (`Frame::sha256`) is the hash of its payload; for
   a delta frame the hash of its base comes first, because the same difference from another base is
   another picture.
-- **Artifacts**: the first video, the network log and the diagnostic trace. The videos of the
+- **Artifacts**: the first video, the network log, the diagnostic trace and the log. The videos of the
   pages that opened later are not stored: the table has one artifact of each kind for a run.
   When `run.json` says when the video began (`videos`, in reports of a runtime that writes it),
   that start is kept with the video (`run_artifacts.start_offset_us`, microseconds from the start
@@ -1588,7 +1707,10 @@ rolls everything back._
 
 - **What the server knows wins over what the report says.** The tenant, the trigger, the schedule,
   the runner and the location of the row come from `Origin`, never from the report. The report
-  gives the host name, the account of the run, the times and the results.
+  gives the host name, the account of the run, the times and the results. What only the report
+  file needs is kept beside them, so that the file can be given back: the name of the test case
+  when it ran (`testcase_name`), the trigger that the report names (`report_trigger`: `manual`,
+  `schedule` or `editor`) and whether the browser had no window (`browser_headless`).
 - **A report cannot write into another tenant**: its test case must be a test case of the tenant
   of the run.
 - **A run that this server started** (`Assigned`) must come back with the run id that the session

@@ -22,7 +22,8 @@ use self::store::{Assigned, Failed, Origin, StoreError, store, store_failed};
 use crate::alpha::entities::enums::RunTrigger;
 use crate::alpha::entities::schedules;
 use crate::alpha::repositories::runners;
-use crate::alpha::runs::run::{Executed, REPORT_MAX_BYTES};
+use crate::alpha::run_requests::{RequestState, RequestStatus};
+use crate::alpha::runs::run::{Executed, Failure, REPORT_MAX_BYTES};
 use crate::alpha::scheduler::{End, Ended, in_timeperiod};
 use crate::alpha::session::messages::Trigger;
 use crate::entities::settings;
@@ -43,6 +44,9 @@ pub struct Server {
     pub id: String,
     pub hostname: String,
 }
+
+/// Why a "run now" has no run to open, for a user.
+const NOT_STORED: &str = "The run ended, but the server could not store it. Ask the administrator: the log of the server says why.";
 
 /// The longest message of a failed run that is stored.
 const MESSAGE_MAX_CHARS: usize = 2000;
@@ -90,6 +94,9 @@ async fn take(db: &DatabaseConnection, server: &Server, publisher: &MeasuresPubl
     let error = 'stored: loop {
         let error = match stored(db, server, &ended, report, ended_at).await {
             Ok(run_id) => {
+                if let Some(request) = &ended.run.request {
+                    request.ended(request_status(&ended.end, run_id));
+                }
                 if let Some(path) = report
                     && let Err(error) = tokio::fs::remove_file(path).await
                 {
@@ -121,11 +128,36 @@ async fn take(db: &DatabaseConnection, server: &Server, publisher: &MeasuresPubl
             }
         }
     };
+    if let Some(request) = &ended.run.request {
+        request.ended(RequestStatus { state: RequestState::NotStored, run_id: None, reason: Some(NOT_STORED.to_owned()) });
+    }
     // shortcut: a report file that stays in the spool is not taken again, an editor can upload it
     // (`POST /alpha/v1/{tenant_name}/runs`); a job that takes them when files are found there.
     match report {
         Some(path) => tracing::error!("A run of the test case \"{}\" was not stored, its report stays in {}: {error}", ended.run.testcase_name, path.display()),
         None => tracing::error!("A run of the test case \"{}\" was not stored: {error}", ended.run.testcase_name),
+    }
+}
+
+/// Where a "run now" is once its run is stored: `stored` is the run that got its row now. A run
+/// that was stored already is the one of its report. A run that never had a place, was refused
+/// before it had one, or whose process did not start, did not start; the failed run that says
+/// why is stored all the same.
+fn request_status(end: &End, stored: Option<Uuid>) -> RequestStatus {
+    let run_id = stored.or(match end {
+        End::Executed(executed) => Some(executed.finished.run_id),
+        _ => None,
+    });
+    let not_started = match end {
+        End::NoPlace(no_place) => Some(no_place.to_string()),
+        End::Refused(refused) => Some(refused.to_string()),
+        End::Failed(failure @ (Failure::Start(_) | Failure::Refused { .. })) => Some(failure.to_string()),
+        End::Failed(_) | End::Executed(_) => None,
+    };
+    match (not_started, run_id) {
+        (Some(reason), run_id) => RequestStatus { state: RequestState::NotStarted, run_id, reason: Some(reason) },
+        (None, Some(run_id)) => RequestStatus { state: RequestState::Finished, run_id: Some(run_id), reason: None },
+        (None, None) => RequestStatus { state: RequestState::NotStored, run_id: None, reason: Some(NOT_STORED.to_owned()) },
     }
 }
 
@@ -256,8 +288,8 @@ mod tests {
     use crate::alpha::entities::{testcase_revisions, testcases};
     use crate::alpha::packages::{Pin, Refused};
     use crate::alpha::repositories::runners::NewRunner;
+    use crate::alpha::run_requests::RunRequests;
     use crate::alpha::runs::pool::NoPlace;
-    use crate::alpha::runs::run::Failure;
     use crate::alpha::scheduler::{Placed, Wanted};
     use crate::alpha::session::messages::RunFinished;
     use crate::db::statement;
@@ -320,6 +352,7 @@ mod tests {
             packages: Vec::new(),
             files: Vec::new(),
             queued_at: Utc::now(),
+            request: None,
         };
         let finished = RunFinished { run_id: Uuid::new_v4(), exit: RunExit::Failed, state: 3, duration_us: 7, error_code: None, error_message: None, report_path: None };
         let end = End::Executed(Executed { runtime_version: "1.0.0".to_owned(), platform: Platform::Linux, finished, report: Some(path.clone()) });
@@ -349,11 +382,16 @@ mod tests {
         let database = TestDatabase::with_alpha().await;
         let db = &database.db;
         // No tenant has this id, so the row of the run breaks a rule of the database at every try.
-        let (ended, path) = ended_with_file(i32::MAX);
+        let (mut ended, path) = ended_with_file(i32::MAX);
+        let requests = Arc::new(RunRequests::default());
+        let request = requests.queued(i32::MAX);
+        ended.run.request = Some(request.clone());
         let (server, shutdown, (_store, _, _, publisher)) = (server(), CancellationToken::new(), publisher(db));
         tokio::time::timeout(std::time::Duration::from_secs(30), take(db, &server, &publisher, ended, SOON, &shutdown)).await.expect("a refused run does not wait");
         let runs: i64 = db.query_one_raw(statement("SELECT count(*) FROM alpha.runs", [])).await.unwrap().unwrap().try_get_by(0_usize).unwrap();
         assert_eq!((runs, path.exists()), (0, true));
+        // Who asked for the run learns that it was not stored.
+        assert_eq!(requests.status(request.id, i32::MAX).map(|status| status.state), Some(RequestState::NotStored));
         std::fs::remove_file(path).unwrap();
         database.drop().await;
     }
@@ -442,6 +480,7 @@ mod tests {
             packages: Vec::new(),
             files: Vec::new(),
             queued_at: reported_start,
+            request: None,
         };
         let on_runner = || Some(Placed { runner: Some("rome-1".to_owned()), location: "rome".to_owned() });
         let executed = |run_id: Uuid, error_code: Option<&str>, report: Option<&str>| {
@@ -576,13 +615,17 @@ mod tests {
             packages: Vec::new(),
             files: Vec::new(),
             queued_at: reported_start,
+            request: None,
         };
         let finished = RunFinished { run_id: manifest.run_id, exit: RunExit::Failed, state: 3, duration_us: 7, error_code: None, error_message: None, report_path: None };
         let executed = End::Executed(Executed { runtime_version: "1.0.0".to_owned(), platform: Platform::Linux, finished, report: Some(report) });
         let no_place = End::NoPlace(NoPlace::NoRunnerAvailable { location: Some("rome".to_owned()) });
         let (sender, receiver) = mpsc::channel(2);
-        sender.send(Ended { run: wanted.clone(), place: None, started_at: reported_start, end: executed }).await.unwrap();
-        sender.send(Ended { run: wanted, place: None, started_at: Utc::now(), end: no_place }).await.unwrap();
+        // Both were asked with "run now".
+        let requests = Arc::new(RunRequests::default());
+        let (ran, never) = (requests.queued(tenant_id), requests.queued(tenant_id));
+        sender.send(Ended { run: Wanted { request: Some(ran.clone()), ..wanted.clone() }, place: None, started_at: reported_start, end: executed }).await.unwrap();
+        sender.send(Ended { run: Wanted { request: Some(never.clone()), ..wanted }, place: None, started_at: Utc::now(), end: no_place }).await.unwrap();
         drop(sender);
 
         // The job does not wait for the collectors: both runs are stored at once.
@@ -591,6 +634,12 @@ mod tests {
         let ids: Vec<String> = db.query_all_raw(statement("SELECT id::text FROM alpha.runs ORDER BY error_code", [])).await.unwrap().iter().map(|row| row.try_get_by(0_usize).unwrap()).collect();
         assert_eq!(ids.len(), 2);
         assert!(ids.contains(&manifest.run_id.to_string()));
+        // The requests say where each run went: the stored run, or why it never started and the
+        // failed run that says it.
+        assert_eq!(requests.status(ran.id, tenant_id), Some(RequestStatus { state: RequestState::Finished, run_id: Some(manifest.run_id), reason: None }));
+        let not_started = requests.status(never.id, tenant_id).unwrap();
+        assert_eq!((not_started.state, not_started.reason.as_deref()), (RequestState::NotStarted, Some("No place can run this test case at the location \"rome\".")));
+        assert!(not_started.run_id.is_some_and(|run_id| run_id != manifest.run_id && ids.contains(&run_id.to_string())));
 
         // The publications end within their timeout; the traces of the collector that answers
         // leave when its provider stops.

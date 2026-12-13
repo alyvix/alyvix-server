@@ -13,8 +13,10 @@ use reqwest::Method;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
+use uuid::Uuid;
 
 use crate::alpha::capabilities::Detected;
+use crate::alpha::run_requests::RequestStatus;
 use crate::alpha::runs::pool::Capacity;
 use crate::alpha::scheduler::{Asked, RunNow, Status};
 use crate::internal_api::{
@@ -186,6 +188,17 @@ impl OrchestratorClient {
     /// true.
     pub async fn alpha_run_now(&self, ask: &RunNow) -> Result<Asked> {
         self.call(Method::POST, web::ALPHA_RUN_NOW, Some(ask)).await
+    }
+
+    /// Where a "run now" of a tenant is. `None`: the orchestrator does not know the request.
+    /// Only while `alpha.enabled` is true.
+    pub async fn alpha_run_request(&self, request_id: Uuid, tenant_id: i32) -> Result<Option<RequestStatus>> {
+        let path = format!("{}?tenant_id={tenant_id}", web::with_id(web::ALPHA_RUN_REQUEST, request_id));
+        match self.get(&path).await {
+            Ok(status) => Ok(Some(status)),
+            Err(error) if error.downcast_ref::<Refused>().is_some_and(|refused| refused.status == 404) => Ok(None),
+            Err(error) => Err(error),
+        }
     }
 
     /// Closes the connections of a runner that was revoked or changed in the registry. Only while

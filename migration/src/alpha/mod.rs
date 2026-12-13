@@ -19,6 +19,7 @@ mod m0005_package_hashes;
 mod m0006_runner_browser_sandbox;
 mod m0007_way_of_a_run;
 mod m0008_start_of_a_video;
+mod m0009_whole_report_of_a_run;
 
 /// Name of the schema; the server creates it before it runs the migrations.
 pub const SCHEMA: &str = "alpha";
@@ -37,6 +38,7 @@ impl MigratorTrait for Migrator {
             Box::new(m0006_runner_browser_sandbox::Migration),
             Box::new(m0007_way_of_a_run::Migration),
             Box::new(m0008_start_of_a_video::Migration),
+            Box::new(m0009_whole_report_of_a_run::Migration),
         ]
     }
 }

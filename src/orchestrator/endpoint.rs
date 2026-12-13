@@ -18,9 +18,11 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post, put};
 use axum::{Extension, Json, Router};
 use serde_json::Value;
+use uuid::Uuid;
 
 use super::Orchestrator;
 use crate::alpha::capabilities::Detected;
+use crate::alpha::run_requests::RequestStatus;
 use crate::alpha::runs::pool::Capacity;
 use crate::alpha::scheduler::{Asked, RunNow, Status};
 use crate::alpha::tenant_secrets;
@@ -28,8 +30,8 @@ use crate::entities::agents;
 use crate::integrations::core_version;
 use crate::internal_api::{
     AGENT_BODY_LIMIT, AgentsChanged, DatabasePassword, ErrorBody, Filenames, Handshake, LicenseRequest, LicenseStatus,
-    LicenseUpload, NatsCertificates, OtelCredentials, Presence, PresenceKind, PresenceQuery, Registration, SecretChanged,
-    SecretNameQuery, SecretNames, SecretValue, TenantSecret, Version, WEB_BODY_LIMIT, agent, web,
+    LicenseUpload, NatsCertificates, OtelCredentials, Presence, PresenceKind, PresenceQuery, Registration, RunRequestQuery,
+    SecretChanged, SecretNameQuery, SecretNames, SecretValue, TenantSecret, Version, WEB_BODY_LIMIT, agent, web,
 };
 use crate::platform::identity;
 use crate::platform::peer::Peer;
@@ -116,6 +118,7 @@ pub fn router(state: Shared) -> Router {
             .route(web::ALPHA_CAPACITY, get(alpha_capacity))
             .route(web::ALPHA_SCHEDULER, get(alpha_scheduler))
             .route(web::ALPHA_RUN_NOW, post(alpha_run_now))
+            .route(web::ALPHA_RUN_REQUEST, get(alpha_run_request))
             .route(web::ALPHA_RUNNER_DISCONNECT, post(disconnect_runner))
             .route(web::ALPHA_TENANT_SECRETS, get(tenant_secret_names).put(put_tenant_secret).delete(delete_tenant_secret));
     }
@@ -458,6 +461,12 @@ async fn alpha_scheduler(State(state): State<Shared>) -> Answer<Status> {
 async fn alpha_run_now(State(state): State<Shared>, Json(ask): Json<RunNow>) -> Answer<Asked> {
     let scheduler = state.scheduler.as_ref().ok_or(Refusal::NotFound)?;
     Ok(Json(scheduler.run_now(ask).await?))
+}
+
+/// The web server has checked the role and the tenant; a request of another tenant is not found.
+async fn alpha_run_request(State(state): State<Shared>, Path(id): Path<Uuid>, Query(query): Query<RunRequestQuery>) -> Answer<RequestStatus> {
+    let scheduler = state.scheduler.as_ref().ok_or(Refusal::NotFound)?;
+    scheduler.requests().status(id, query.tenant_id).map(Json).ok_or(Refusal::NotFound)
 }
 
 /// The web server has checked the role and the tenant.

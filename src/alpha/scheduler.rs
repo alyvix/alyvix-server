@@ -28,6 +28,7 @@ use crate::alpha::entities::{tenant_files, tenant_packages};
 use crate::alpha::packages::{Pin, Refused, check};
 use crate::alpha::repositories::schedules::{self, Declared, Definition, Given};
 use crate::alpha::repositories::{files, packages, parameters};
+use crate::alpha::run_requests::{RunRequests, Tracked};
 use crate::alpha::runs::endpoint::{Job, Places, execute_on};
 use crate::alpha::runs::pool::{Need, NoPlace, Slot};
 use crate::alpha::runs::run::{Executed, Failure, Request, RunFile};
@@ -131,6 +132,8 @@ pub struct Wanted {
     /// gets. The files are read only when the run has its place.
     pub files: Vec<(String, String)>,
     pub queued_at: DateTime<Utc>,
+    /// The request of "run now" that the run answers; `None` for a run of a schedule.
+    pub request: Option<Tracked>,
 }
 
 /// Where a run went.
@@ -180,7 +183,8 @@ pub struct RunNow {
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Asked {
-    Queued,
+    /// In the queue: the request tells where the run is.
+    Queued { request_id: Uuid },
     /// The tenant has no such test case or revision.
     NotFound,
     /// Too many runs wait already.
@@ -355,6 +359,8 @@ pub struct Scheduler {
     /// The seats and the slots of the last time the log said that the license limits the runs.
     limit_said: Mutex<Option<(usize, u32)>>,
     without_place: Mutex<WithoutPlace>,
+    /// Where each "run now" is.
+    requests: Arc<RunRequests>,
     wake: Notify,
     ended: mpsc::Sender<Ended>,
 }
@@ -363,7 +369,7 @@ impl Scheduler {
     /// The scheduler, and where the runs that left it arrive.
     pub fn new(db: DatabaseConnection, secrets: Secrets, pool: Places, licensed_sessions: Box<dyn Fn() -> usize + Send + Sync>, settings: Settings) -> (Arc<Self>, mpsc::Receiver<Ended>) {
         let (ended, receiver) = mpsc::channel(ENDED_BUFFER);
-        let scheduler = Self { db, secrets, pool, licensed_sessions, settings, queue: Mutex::new(Queue::default()), seats: AtomicUsize::new(0), limit_said: Mutex::new(None), without_place: Mutex::default(), wake: Notify::new(), ended };
+        let scheduler = Self { db, secrets, pool, licensed_sessions, settings, queue: Mutex::new(Queue::default()), seats: AtomicUsize::new(0), limit_said: Mutex::new(None), without_place: Mutex::default(), requests: Arc::default(), wake: Notify::new(), ended };
         (Arc::new(scheduler), receiver)
     }
 
@@ -402,12 +408,21 @@ impl Scheduler {
             packages: Vec::new(),
             files: Vec::new(),
             queued_at: Utc::now(),
+            // In the book before the run can leave the queue and end.
+            request: Some(self.requests.queued(ask.tenant_id)),
         };
+        let request = run.request.clone();
         if !self.admit(run, requirements.as_deref(), &parameters).await? {
+            request.iter().for_each(Tracked::forget);
             return Ok(Asked::QueueFull);
         }
         self.wake.notify_one();
-        Ok(Asked::Queued)
+        Ok(request.map_or(Asked::QueueFull, |request| Asked::Queued { request_id: request.id }))
+    }
+
+    /// Where each "run now" is.
+    pub fn requests(&self) -> &RunRequests {
+        &self.requests
     }
 
     /// Puts a run in the queue, with the parameters that its revision declares: the values of the
@@ -454,7 +469,10 @@ impl Scheduler {
             let changed = self.without_place.lock().unwrap_or_else(PoisonError::into_inner).change(&run, slot.as_ref().err());
             changed.into_iter().for_each(say);
             match slot {
-                Ok(slot) => self.start(run, slot),
+                Ok(slot) => {
+                    run.request.iter().for_each(Tracked::running);
+                    self.start(run, slot);
+                }
                 Err(no_place) => self.report(Ended { run, place: None, started_at: Utc::now(), end: End::NoPlace(no_place) }).await,
             }
         }
@@ -489,6 +507,7 @@ impl Scheduler {
             packages: Vec::new(),
             files: Vec::new(),
             queued_at: now,
+            request: None,
         };
         self.admit(run, requirements.as_deref(), &parameters).await
     }
@@ -625,6 +644,7 @@ mod tests {
     use crate::alpha::db::testing::TestDatabase;
     use crate::alpha::entities::enums::{Platform, RevisionOrigin, RunExit};
     use crate::alpha::entities::{schedules as schedule_rows, testcase_revisions, testcases};
+    use crate::alpha::run_requests::RequestState;
     use crate::alpha::runs::pool::{Runner, RunnerPool};
     use crate::alpha::session::messages::RunFinished;
     use crate::entities::tenants;
@@ -645,6 +665,7 @@ mod tests {
             packages: Vec::new(),
             files: Vec::new(),
             queued_at: Utc::now(),
+            request: None,
         }
     }
 
@@ -932,7 +953,7 @@ mod tests {
         // "Run now" needs a test case of the tenant that asks.
         let ask = |tenant_id, testcase_id, location: Option<&str>| RunNow { tenant_id, testcase_id, revision_id: None, location: location.map(str::to_owned), arguments: Map::new() };
         assert_eq!(fixture.scheduler.run_now(ask(others, login, None)).await.unwrap(), Asked::NotFound);
-        assert_eq!(fixture.scheduler.run_now(ask(ours, login, Some("oslo"))).await.unwrap(), Asked::Queued);
+        assert!(matches!(fixture.scheduler.run_now(ask(ours, login, Some("oslo"))).await.unwrap(), Asked::Queued { .. }));
         let manual = fixture.connection("rome-1", ours, "default");
         fixture.scheduler.pass().await.unwrap();
         // No place has the location: the run fails at once, it does not wait.
@@ -944,8 +965,11 @@ mod tests {
         // "Run now" wakes the loop, however long its tick is.
         let shutdown = CancellationToken::new();
         let looping = tokio::spawn(Arc::clone(&fixture.scheduler).run(shutdown.clone()));
-        assert_eq!(fixture.scheduler.run_now(ask(ours, login, Some("default"))).await.unwrap(), Asked::Queued);
+        let Asked::Queued { request_id } = fixture.scheduler.run_now(ask(ours, login, Some("default"))).await.unwrap() else { panic!("the run is not in the queue") };
         assert_eq!(taken(manual, LOST).await.trigger, Trigger::Manual);
+        // Its request says that it runs, to its tenant only.
+        assert_eq!(fixture.scheduler.requests().status(request_id, ours).map(|status| status.state), Some(RequestState::Running));
+        assert_eq!(fixture.scheduler.requests().status(request_id, others), None);
         assert_eq!(fixture.next_ended().await.run.schedule_id, None);
         shutdown.cancel();
         looping.await.unwrap();
@@ -1001,7 +1025,7 @@ mod tests {
         packages::replace(fixture.db(), ours, numpy("1.0.0")).await.unwrap();
         packages::replace(fixture.db(), others, numpy("2.0.0")).await.unwrap();
         let ask = RunNow { tenant_id: ours, testcase_id: login, revision_id: None, location: None, arguments: Map::new() };
-        assert_eq!(fixture.scheduler.run_now(ask).await.unwrap(), Asked::Queued);
+        assert!(matches!(fixture.scheduler.run_now(ask).await.unwrap(), Asked::Queued { .. }));
         let refused = fixture.next_ended().await;
         assert!(refused.place.is_none() && refused.run.trigger == Trigger::Manual);
         let End::Refused(refused) = refused.end else { panic!("the run was not refused: {:?}", refused.end) };
@@ -1012,7 +1036,7 @@ mod tests {
         packages::replace(fixture.db(), ours, numpy("2.0.0")).await.unwrap();
         let connection = fixture.connection("rome-1", ours, "default");
         let ask = RunNow { tenant_id: ours, testcase_id: login, revision_id: None, location: None, arguments: Map::new() };
-        assert_eq!(fixture.scheduler.run_now(ask).await.unwrap(), Asked::Queued);
+        assert!(matches!(fixture.scheduler.run_now(ask).await.unwrap(), Asked::Queued { .. }));
         fixture.scheduler.pass().await.unwrap();
         let request = taken(connection, LOST).await;
         assert_eq!(request.arguments, values(&[("city", "milan"), ("region", "lazio")]));
@@ -1078,7 +1102,7 @@ mod tests {
 
         // Without a value the parameter gets the file with its own name.
         let connection = fixture.connection("rome-1", ours, "default");
-        assert_eq!(fixture.scheduler.run_now(ask(json!({}))).await.unwrap(), Asked::Queued);
+        assert!(matches!(fixture.scheduler.run_now(ask(json!({}))).await.unwrap(), Asked::Queued { .. }));
         fixture.scheduler.pass().await.unwrap();
         let request = taken(connection, LOST).await;
         assert_eq!(given(&request), [("data".to_owned(), "data.csv".to_owned(), format!("data of {ours}").into_bytes())]);
@@ -1099,7 +1123,7 @@ mod tests {
         // the run and names the parameter.
         for name in ["theirs", "missing"] {
             let connection = fixture.connection("rome-1", ours, "default");
-            assert_eq!(fixture.scheduler.run_now(ask(json!({"data": name}))).await.unwrap(), Asked::Queued);
+            assert!(matches!(fixture.scheduler.run_now(ask(json!({"data": name}))).await.unwrap(), Asked::Queued { .. }));
             fixture.scheduler.pass().await.unwrap();
             assert!(taken(connection, LOST).await.files.is_empty());
             fixture.next_ended().await;

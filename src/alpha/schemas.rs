@@ -881,6 +881,23 @@ pub struct MeasureSummaryPage {
     pub next_offset: Option<u64>,
 }
 
+/// Body of `POST /alpha/v1/{tenant_name}/testcases/{testcase_id}/run-now`.
+#[derive(Debug, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RunOnceBody {
+    /// Only the places with this label run it, one of the labels of `GET .../locations`.
+    /// `null` or left out: any place.
+    #[serde(default)]
+    #[schema(value_type = Option<String>, example = "rome", pattern = "^[A-Za-z0-9._-]{1,64}$")]
+    pub location: Option<PlaceLocation>,
+}
+
+/// Answer of "run now": where the run is, at `GET .../run-requests/{request_id}`.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct RunRequested {
+    pub request_id: Uuid,
+}
+
 /// Answer of `POST /alpha/v1/{tenant_name}/runs`.
 #[derive(Debug, Serialize, ToSchema)]
 pub struct RunUploaded {

@@ -61,6 +61,8 @@ pub const PREFIX: &str = "/alpha/v1";
     schedules::update_schedule,
     schedules::delete_schedule,
     schedules::run_schedule_now,
+    schedules::run_testcase_now,
+    schedules::read_run_request,
     schedules::list_locations,
     parameters::read_parameters,
     parameters::write_parameters,
@@ -73,6 +75,7 @@ pub const PREFIX: &str = "/alpha/v1";
     runs::list_runs,
     runs::upload_run,
     runs::read_run,
+    runs::read_report,
     runs::list_values,
     runs::read_screenshot,
     runs::read_artifact,
@@ -116,6 +119,8 @@ pub fn router() -> Router<AppState> {
             .route("/{tenant_name}/schedules", get(schedules::list_schedules).post(schedules::create_schedule))
             .route("/{tenant_name}/schedules/{schedule_id}", put(schedules::update_schedule).delete(schedules::delete_schedule))
             .route("/{tenant_name}/schedules/{schedule_id}/run-now", post(schedules::run_schedule_now))
+            .route("/{tenant_name}/testcases/{testcase_id}/run-now", post(schedules::run_testcase_now))
+            .route("/{tenant_name}/run-requests/{request_id}", get(schedules::read_run_request))
             .route("/{tenant_name}/locations", get(schedules::list_locations))
             .route("/{tenant_name}/parameters", get(parameters::read_parameters).put(parameters::write_parameters))
             .route("/{tenant_name}/secrets", get(parameters::list_secrets))
@@ -124,6 +129,7 @@ pub fn router() -> Router<AppState> {
             .route("/{tenant_name}/files/{name}", put(files::put_file).delete(files::delete_file).layer(file_limit))
             .route("/{tenant_name}/runs", get(runs::list_runs).post(runs::upload_run).layer(report_limit))
             .route("/{tenant_name}/runs/{run_id}", get(runs::read_run))
+            .route("/{tenant_name}/runs/{run_id}/report", get(runs::read_report))
             .route("/{tenant_name}/runs/{run_id}/values", get(runs::list_values))
             .route("/{tenant_name}/runs/{run_id}/screenshots/{span_id}/{role}", get(runs::read_screenshot))
             .route("/{tenant_name}/runs/{run_id}/artifacts/{kind}", get(runs::read_artifact))

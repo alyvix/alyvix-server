@@ -15,7 +15,7 @@ use alyvix_format::{Archive, Kind, Limits, ReportManifest, TestcaseManifest};
 use alyvix_imgstore::{Codec, Store};
 use chrono::{DateTime, Utc};
 use serde::de::{DeserializeOwned, Error as _};
-use serde::{Deserialize, Deserializer};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 
@@ -39,12 +39,14 @@ const TESTCASE: &str = "testcase/";
 const VIDEOS: &str = "artifacts/";
 /// The artifacts that are stored. The videos of the pages after the first one are not: a run
 /// has one artifact of each kind. The way of the run is one of them: the nodes that the flow
-/// reached, in order, which a replay of the run on its graph follows.
-const ARTIFACTS: [(&str, ArtifactKind, &str); 4] = [
+/// reached, in order, which a replay of the run on its graph follows. The whole log is another,
+/// so that the run can be given back as a report file.
+const ARTIFACTS: [(&str, ArtifactKind, &str); 5] = [
     (FLOW, ArtifactKind::Flow, "application/x-ndjson"),
     ("artifacts/video.webm", ArtifactKind::Video, "video/webm"),
     ("artifacts/network.har", ArtifactKind::NetworkLog, "application/json"),
     ("artifacts/diagnostic.zip", ArtifactKind::DiagnosticTrace, "application/zip"),
+    (LOG, ArtifactKind::Log, "application/x-ndjson"),
 ];
 
 /// Why a report or a test case file is refused. The messages name the file, never the server, so
@@ -87,7 +89,7 @@ fn optional_span_number<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Op
 }
 
 /// Who started the run, as its report says it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ReportTrigger {
     Manual,
@@ -107,7 +109,6 @@ pub struct Viewport {
 pub struct Browser {
     pub engine: BrowserEngine,
     pub version: String,
-    #[expect(dead_code, reason = "it is checked as every field of the report, and no column stores it")]
     pub headless: bool,
     pub viewport: Viewport,
     pub device_scale_factor: f32,
@@ -133,7 +134,7 @@ pub struct Run {
     pub user: Option<String>,
     pub runtime_version: String,
     pub platform: Platform,
-    #[cfg_attr(not(test), expect(dead_code, reason = "it is checked as every field of the report, and the row has the trigger that the server knows"))]
+    /// As the report says it; the row has also the trigger that the server knows.
     pub trigger: ReportTrigger,
     /// The value of a secret is "***".
     pub arguments: Map<String, Value>,
@@ -641,7 +642,7 @@ mod tests {
         archive.seal().unwrap();
         let report = read(&archive.to_bytes().unwrap(), &Limits::default()).unwrap();
         let starts: Vec<_> = report.artifacts.iter().map(|artifact| (artifact.kind, artifact.start_offset_us)).collect();
-        assert_eq!(starts, [(ArtifactKind::Video, Some(1_500_000)), (ArtifactKind::NetworkLog, None)]);
+        assert_eq!(starts, [(ArtifactKind::Video, Some(1_500_000)), (ArtifactKind::NetworkLog, None), (ArtifactKind::Log, None)]);
 
         for (videos, why) in [(r#"[{"file":"video.webm","start_us":-1}]"#, "invalid value"), (r#"[{"file":"video.webm"}]"#, "missing field"), (r#"[{"file":"video.webm","start_us":0,"more":1}]"#, "unknown field")] {
             let refusal = refused(&with_entry(RUN, &run_with(videos)));
@@ -702,7 +703,9 @@ mod tests {
         assert_eq!(report.values.len(), 1);
         let line = &report.values[0];
         assert_eq!((line.kind, line.name.as_str(), &line.value, line.span_id, line.offset_us), (ValueKind::Console, "error", &json!("boom"), Some(1), 3));
-        assert!(report.frames.is_empty() && report.artifacts.is_empty());
+        // The whole log is kept as it is, the lines of the runtime too.
+        assert!(report.frames.is_empty());
+        assert_eq!(report.artifacts.iter().map(|artifact| (artifact.kind, artifact.data.as_slice())).collect::<Vec<_>>(), [(ArtifactKind::Log, log.as_bytes())]);
     }
 
     #[test]

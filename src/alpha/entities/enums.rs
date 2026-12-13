@@ -154,4 +154,6 @@ pub enum ArtifactKind {
     DiagnosticTrace,
     /// The way of the run: the nodes that its flow reached, in order (`flow.jsonl` of a report).
     Flow,
+    /// The whole log of the run, every source (`log.jsonl` of a report).
+    Log,
 }

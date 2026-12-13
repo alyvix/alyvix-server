@@ -204,6 +204,30 @@ pub struct FrameRow {
     pub data: Vec<u8>,
 }
 
+/// The picture of a screenshot of a span.
+#[derive(Debug, Clone, FromQueryResult)]
+pub struct ScreenshotRow {
+    pub span_id: i32,
+    pub role: ScreenshotRole,
+    pub blob_id: i64,
+}
+
+/// What a report file of a run needs besides the rows that the API shows.
+#[derive(Debug, Clone, FromQueryResult)]
+pub struct ReportParts {
+    /// The name that the report wrote; for a run stored before it was kept, the name of the test
+    /// case now.
+    pub testcase_name: String,
+    /// `true`: the run was stored before the name, the trigger of the report, the headless flag
+    /// and the whole log were kept.
+    pub stored_before: bool,
+    /// `manual`, `schedule` or `editor`, as the report said it.
+    pub report_trigger: Option<String>,
+    pub browser_headless: Option<bool>,
+    /// The test case file of the revision of the run.
+    pub archive: Vec<u8>,
+}
+
 /// The filters of a list of runs. `from` is included, `to` is not.
 #[derive(Debug, Clone, Default)]
 pub struct RunFilter {
@@ -287,6 +311,22 @@ pub async fn artifacts(db: &impl ConnectionTrait, tenant_id: i32, run: &Run) -> 
         "SELECT kind::text AS kind, content_type, size_bytes, encode(sha256, 'hex') AS sha256, start_offset_us FROM alpha.run_artifacts WHERE run_id = $1 AND started_at = $2 AND {OF_TENANT} ORDER BY kind"
     );
     RunArtifact::find_by_statement(statement(sql, [run.id.into(), run.started_at.into(), tenant_id.into()])).all(db).await
+}
+
+/// The pictures of the screenshots of a run of the tenant, by span and role.
+pub async fn screenshots(db: &impl ConnectionTrait, tenant_id: i32, run: &Run) -> Result<Vec<ScreenshotRow>, DbErr> {
+    let sql = format!("SELECT span_id, role::text AS role, blob_id FROM alpha.run_span_screenshots WHERE run_id = $1 AND started_at = $2 AND {OF_TENANT} ORDER BY span_id, role");
+    ScreenshotRow::find_by_statement(statement(sql, [run.id.into(), run.started_at.into(), tenant_id.into()])).all(db).await
+}
+
+/// The parts of the report file of a run of the tenant that the API does not show. The test case
+/// may be deleted: its runs stay, and so does the revision of each.
+pub async fn report_parts(db: &impl ConnectionTrait, tenant_id: i32, run: &Run) -> Result<Option<ReportParts>, DbErr> {
+    let sql = "SELECT coalesce(r.testcase_name, t.name) AS testcase_name, r.testcase_name IS NULL AS stored_before, r.report_trigger, r.browser_headless, v.archive \
+               FROM alpha.runs r JOIN alpha.testcases t ON t.id = r.testcase_id AND t.tenant_id = r.tenant_id \
+               JOIN alpha.testcase_revisions v ON v.id = r.revision_id AND v.testcase_id = r.testcase_id \
+               WHERE r.id = $1 AND r.started_at = $2 AND r.tenant_id = $3";
+    ReportParts::find_by_statement(statement(sql, [run.id.into(), run.started_at.into(), tenant_id.into()])).one(db).await
 }
 
 /// The picture of a screenshot of a run of the tenant: its row in `blobs` and its identity

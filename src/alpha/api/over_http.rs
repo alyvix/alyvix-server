@@ -168,11 +168,13 @@ fn tenant_routes(testcase: &str, revision: &str, run: &str) -> Vec<(Method, Stri
         (delete.clone(), format!("/testcases/{testcase}/lease?client_id=studio-a")),
         (get.clone(), format!("/testcases/{testcase}/measures?item=main/node/n2")),
         (get.clone(), format!("/testcases/{testcase}/measures/summary")),
+        (post.clone(), format!("/testcases/{testcase}/run-now")),
         (get.clone(), "/schedules".to_owned()),
         (post.clone(), "/schedules".to_owned()),
         (put.clone(), "/schedules/1".to_owned()),
         (delete.clone(), "/schedules/1".to_owned()),
         (post.clone(), "/schedules/1/run-now".to_owned()),
+        (get.clone(), format!("/run-requests/{}", Uuid::nil())),
         (get.clone(), "/locations".to_owned()),
         (get.clone(), "/parameters".to_owned()),
         (put.clone(), "/parameters".to_owned()),
@@ -185,6 +187,7 @@ fn tenant_routes(testcase: &str, revision: &str, run: &str) -> Vec<(Method, Stri
         (get.clone(), "/runs".to_owned()),
         (post.clone(), "/runs".to_owned()),
         (get.clone(), format!("/runs/{run}")),
+        (get.clone(), format!("/runs/{run}/report")),
         (get.clone(), format!("/runs/{run}/values")),
         (get.clone(), format!("/runs/{run}/screenshots/4/failure")),
         (get.clone(), format!("/runs/{run}/artifacts/video")),
@@ -278,11 +281,20 @@ async fn the_routes_answer_over_http_only_to_who_may_ask() {
 
     // The run of the pipeline, as a viewer reads it.
     let (status, read) = server.get(&format!("/alpha/v1/ours/runs/{run}"), &viewer).await;
-    assert_eq!((status, read["trigger"].as_str(), read["spans"].as_array().map(Vec::len), read["artifacts"][0]["kind"].as_str()), (StatusCode::OK, Some("upload"), Some(7), Some("video")));
+    assert_eq!((status, read["trigger"].as_str(), read["spans"].as_array().map(Vec::len), read["artifacts"][1]["kind"].as_str()), (StatusCode::OK, Some("upload"), Some(7), Some("video")));
     let (status, runs) = server.get("/alpha/v1/ours/runs?exit=failed&from=2026-12-03T09:00:00%2B01:00", &viewer).await;
     assert_eq!((status, runs["runs"].as_array().map(Vec::len)), (StatusCode::OK, Some(1)));
     let (status, trend) = server.get(&format!("/alpha/v1/ours/testcases/{testcase}/measures?item=main/node/n2&from=2026-12-01T00:00:00Z&to=2026-12-31T00:00:00Z"), &viewer).await;
     assert_eq!((status, trend["points"].as_array().map(Vec::len)), (StatusCode::OK, Some(1)), "{trend}");
+
+    // The run as one report file, which the reader of the format takes.
+    let report = server.request(Method::GET, &format!("/alpha/v1/ours/runs/{run}/report"), Some(&viewer)).send().await.unwrap();
+    let disposition = report.headers()[header::CONTENT_DISPOSITION].to_str().unwrap().to_owned();
+    assert_eq!((report.status(), report.headers()[header::CONTENT_TYPE].to_str().unwrap()), (StatusCode::OK, "application/vnd.alyvix.report+zip"));
+    assert!(disposition.starts_with("attachment; filename=\"portal_login_20261203_092000_000_UTC+0100") && disposition.ends_with(".report.alyvix\""), "{disposition}");
+    let file = Archive::read(&report.bytes().await.unwrap(), &Limits::default()).unwrap();
+    assert_eq!(file.report_manifest().unwrap().run_id, run);
+    assert_eq!(refused(server.get(&format!("/alpha/v1/ours/runs/{}/report", Uuid::new_v4()), &viewer).await), (StatusCode::NOT_FOUND, "not_found".to_owned()));
 
     // A screenshot with its tag, and the same again; a role of a screenshot that does not exist.
     let picture_path = format!("/alpha/v1/ours/runs/{run}/screenshots/4/failure");

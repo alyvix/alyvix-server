@@ -12,7 +12,8 @@
 //! `requirements.txt` of a test case against the allow list of its tenant, and `tenant_secrets`
 //! keeps the secrets of a tenant in the secrets store of the orchestrator. `publication` is what a
 //! stored run sends to the NATS and OpenTelemetry channels of its tenant, and `retention` deletes
-//! the runs, the pictures and the leases that the cleaner lets go.
+//! the runs, the pictures and the leases that the cleaner lets go. `report_file` writes a stored
+//! run back as a report file, and `run_requests` remembers where each "run now" is.
 
 pub mod api;
 pub mod capabilities;
@@ -21,8 +22,10 @@ pub mod entities;
 pub mod ingest;
 pub mod packages;
 pub mod publication;
+pub mod report_file;
 pub mod repositories;
 pub mod retention;
+pub mod run_requests;
 // A runner starts the process of a run, which is written for Windows and for Linux.
 #[cfg(any(windows, target_os = "linux"))]
 pub mod runner;
