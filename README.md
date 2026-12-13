@@ -371,6 +371,8 @@ Two images come from [packaging/container/Dockerfile](packaging/container/Docker
 executable: `alyvix-server` (the orchestrator and the web server) and `alyvix-runner` (a runner with
 the runtime and its browser). [compose.yaml](packaging/container/compose.yaml) starts PostgreSQL 18
 with TLS, the server and one runner; the Helm chart is in [packaging/helm/alyvix](packaging/helm/alyvix/README.md).
+The short way needs no compiler: edit [packaging/container/images.env](packaging/container/images.env),
+then run `build-images.sh` and `sudo start.sh` of the same folder.
 How to build, configure and start them, how a runner is enrolled, which volumes to protect and what
 the workflow `containers.yml` checks: [docs/containers.md](docs/containers.md).
 

@@ -12,7 +12,9 @@ the page says so: choose a version that its vendor still supports.
 
 There is no installer and no published container image yet. You need the executable
 `alyvix-server` (`alyvix-server.exe` on Windows) built for your system, and the files of this
-repository that the install pages name (`packaging/`, `alyvix_client/`). How to build it is in
+repository that the install pages name (`packaging/`, `alyvix_client/`). For containers you need
+no build: the images are made from the `.deb` package, see
+[Install with containers](Install-with-containers#the-short-way-one-file-two-commands). How to build it is in
 the section "Building" of the [README of the repository](https://github.com/alyvix/alyvix-server#building).
 
 A build needs, next to the folder of this repository:

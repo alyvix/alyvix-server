@@ -13,7 +13,7 @@ Read [Requirements](Requirements) first.
 
 ## The two images
 
-Both images are built from `packaging/container/Dockerfile` on Ubuntu 24.04, with the same
+Both images are built from `packaging/container/Dockerfile`, on Ubuntu 24.04, with the same
 executable.
 
 | Image | What runs in it | User |
@@ -21,16 +21,93 @@ executable.
 | `alyvix-server` | The orchestrator, and the web server as a second process | Orchestrator: root, with six capabilities. Web server: `alyvix-web`, with none |
 | `alyvix-runner` | `alyvix-server --runner`, the Alyvix runtime in `/opt/alyvix/runtime`, its browsers in `/opt/alyvix/browsers`, a fixed set of fonts | `10001`, no capability |
 
-## With the installer
+No image is published yet: you build the two images on your Docker host. You need no compiler.
 
-> No image is published yet. When images are published, this section will name them and you will
-> skip "Build the images". Until then, build them as below.
+## The short way: one file, two commands
 
-## Build the images
+You need Docker with Compose on a Linux host, `curl`, and a copy of the folder
+`packaging/container` of the repository (a clone of the repository is the simplest way).
 
-You need the executable built on Ubuntu 24.04 and the wheel of the Alyvix runtime
-(`alyvix_alpha-*.whl`); see [Requirements](Requirements#the-program). From the folder that holds
-the repository `alyvix-server` and the runtime repository `alyvix-alpha`:
+1. **Get the two files the images are made from**, and put them in `packaging/container`, next to
+   `images.env`:
+
+   | File | Where it comes from, until a release is published |
+   | --- | --- |
+   | `alyvix-server_<version>-1_amd64.deb` | The workflow **Linux packages** of `alyvix/alyvix-server`: Actions > Linux packages > the last run > Artifacts > `alyvix-server-linux-packages` (unzip it) |
+   | `alyvix_alpha-<version>-...whl` | The workflow **Wheels** of `alyvix/alyvix`: the artifact `wheel-linux-x64`. Or build it in a checkout of the branch `alpha`: `python3 -m pip wheel . --no-deps` |
+
+2. **Write the two files of the sign-in**, next to `images.env`: `mapping.json` and
+   `jwt-public.pem`, the public key that checks the signed tokens. How:
+   [APIs and sign-in](APIs-and-sign-in#make-your-own-administrator-token). Without them every
+   request gets 401.
+3. **Read `images.env`** and change what you need: the names of the images, the browsers of the
+   runner (`chromium`, `firefox`, `webkit`), more Python packages, the folder of the host files
+   (default `/srv/alyvix`). Every value has a comment. The defaults work as they are.
+4. **Build the images.**
+
+   ```bash
+   cd packaging/container
+   ./build-images.sh
+   ```
+
+   On Windows with Docker Desktop: `.\build-images.ps1` in PowerShell. The script takes the server
+   out of the `.deb` in a container, so you need neither `dpkg` nor a compiler.
+5. **Start them**, on the Linux host, as root:
+
+   ```bash
+   sudo ./start.sh
+   ```
+
+   The first time it makes the database password (readable by root only, never printed), creates
+   the files of the host with the right owners and modes, puts `mapping.json` and the key into the
+   configuration volume, starts PostgreSQL and the server, and prints the next steps.
+6. **Follow the next steps** that it prints. They are steps 5 to 7 of
+   [the first start by hand](#first-start-step-by-step): the license, then the tenant and the
+   runner in the API, with the answer of the runner kept in `answer.json`. Write the enrolment
+   token of that answer into `/srv/alyvix/runner-token`, and run `start.sh` again:
+
+   ```bash
+   jq --raw-output --join-output '.enrolment.token' answer.json | sudo tee /srv/alyvix/runner-token > /dev/null
+   sudo ./start.sh
+   ```
+
+   The second run starts the runner too. You can run `start.sh` again at any time: it keeps the
+   password and the data, and it reads `mapping.json` and the key again.
+
+```mermaid
+flowchart LR
+    files["images.env<br/>.deb, .whl<br/>mapping.json, jwt-public.pem"]
+    build["./build-images.sh"]
+    images["images<br/>alyvix-server, alyvix-runner"]
+    start1["sudo ./start.sh"]
+    running["PostgreSQL and the server run"]
+    api["license, tenant, runner<br/>(API and one-time containers)"]
+    token["token in /srv/alyvix/runner-token"]
+    start2["sudo ./start.sh"]
+    runner["the runner enrols and connects"]
+
+    files -->|"read"| build
+    build -->|"docker build"| images
+    images -->|"docker compose up"| start1
+    start1 -->|"first start"| running
+    running -->|"next steps it prints"| api
+    api -->|"enrolment token"| token
+    token -->|"run again"| start2
+    start2 -->|"docker compose up runner"| runner
+```
+
+_The short way, from the files to a connected runner._
+
+`start.sh` also writes `.env` next to `compose.yaml`: every `docker compose` command that you run
+in `packaging/container` then finds the same files and images, as in the steps below. What each
+script does, in detail: `docs/containers.md` in the repository.
+
+## Build the images by hand
+
+This is what `build-images.sh` does, with an executable that you build yourself. You need the
+executable built on Ubuntu 24.04 and the wheel of the Alyvix runtime (`alyvix_alpha-*.whl`); see
+[Requirements](Requirements#the-program). From the folder that holds the repository
+`alyvix-server` and the runtime repository `alyvix-alpha`:
 
 ```bash
 (cd alyvix-server && cargo build --release --locked)
@@ -45,6 +122,8 @@ docker build --file alyvix-server/packaging/container/Dockerfile --target runner
 ```
 
 The folder `context/certs` holds the two public keys of the license; the server image needs them.
+The runner target also takes the build arguments `BROWSERS` (default `chromium`) and
+`EXTRA_PYTHON_PACKAGES` (default none), the values of the same names in `images.env`.
 
 ## Compose
 
@@ -100,7 +179,9 @@ and `alyvix-runner:latest`) and `ALYVIX_LOG_LEVEL` (default `error`).
 
 ### First start, step by step
 
-Run the commands in `packaging/container` of the repository.
+`start.sh` does steps 1 to 4, the authority file of step 8 and step 9 for you (see
+[the short way](#the-short-way-one-file-two-commands)). Run the commands in `packaging/container`
+of the repository.
 
 1. **The files.**
 
@@ -157,17 +238,17 @@ Run the commands in `packaging/container` of the repository.
    ```bash
    tenant_id=$(api --data '{"name": "demo"}' https://localhost:8443/v6/super-admin/tenants | jq .id)
    api --data "{\"name\": \"runner-1\", \"tenant_id\": $tenant_id, \"slots\": 2}" \
-       https://localhost:8443/alpha/v1/super-admin/runners > runner.json
+       https://localhost:8443/alpha/v1/super-admin/runners > answer.json
    ```
 
    The answer holds the enrolment token. It is shown once, works once, and only for one hour.
 8. **Give the token and the authority to the runner.**
 
    ```bash
-   jq --raw-output --join-output '.enrolment.token' runner.json | sudo tee "$RUNNER_TOKEN_FILE" > /dev/null
+   jq --raw-output --join-output '.enrolment.token' answer.json | sudo tee "$RUNNER_TOKEN_FILE" > /dev/null
    sudo chown 10001:10001 "$RUNNER_TOKEN_FILE" && sudo chmod 0400 "$RUNNER_TOKEN_FILE"
    docker compose exec -T server cat /var/lib/alyvix/certs/internal/ca.crt | sudo tee "$AUTHORITY_FILE" > /dev/null
-   rm runner.json
+   rm answer.json
    ```
 
 9. **The runner.** `docker compose up --detach runner`. It enrols with the token, keeps its key
@@ -242,41 +323,39 @@ No value of the chart holds a secret. You create these first:
 | --- | --- | --- | --- |
 | `server.database.passwordSecret` | Secret | `password` | The password of the database user |
 | `server.database.rootCertSecret` | Secret | `root.crt` | The CA certificate of PostgreSQL |
+| `server.jwtConfigMap` | ConfigMap | `mapping.json`, `jwt-public.pem` | The role mapping and the public key that checks the signed tokens |
 | `runners[].tokenSecret` | Secret | `token` | The one-time enrolment token of that runner |
 | `runner.authorityConfigMap` | ConfigMap | `ca.crt` | `/var/lib/alyvix/certs/internal/ca.crt` of the server pod |
 
 Steps, with the release name `alyvix` in the namespace `alyvix`:
 
-1. **Database Secrets and the chart without runners.**
+1. **Database Secrets, the sign-in files, and the chart without runners.** `mapping.json` and
+   `jwt-public.pem` are the two files of [APIs and sign-in](APIs-and-sign-in#make-your-own-administrator-token).
 
    ```bash
    kubectl create namespace alyvix
    kubectl --namespace alyvix create secret generic alyvix-db --from-file=password=./db-password
    kubectl --namespace alyvix create secret generic alyvix-db-ca --from-file=root.crt=./root.crt
+   kubectl --namespace alyvix create configmap alyvix-sign-in \
+       --from-file=mapping.json=./mapping.json --from-file=jwt-public.pem=./jwt-public.pem
    helm install alyvix packaging/helm/alyvix --namespace alyvix \
        --set server.database.host=postgres.example.com \
        --set server.database.passwordSecret=alyvix-db \
-       --set server.database.rootCertSecret=alyvix-db-ca
+       --set server.database.rootCertSecret=alyvix-db-ca \
+       --set server.jwtConfigMap=alyvix-sign-in
    ```
 
    The images must be in a registry that the cluster can pull from: set `image.server.repository`,
    `image.runner.repository` and their `tag`.
-2. **Token key and role mapping.** Copy `public.pem` and `mapping.json` into the configuration
-   volume, then restart the server so that the web server reads them:
-
-   ```bash
-   pod=$(kubectl --namespace alyvix get pod -l app.kubernetes.io/instance=alyvix -o name | grep server)
-   kubectl --namespace alyvix exec "$pod" -- install -d -m 0755 /etc/alyvix/certs/jwt
-   kubectl --namespace alyvix cp seed/etc/alyvix/certs/jwt/public.pem "${pod#pod/}:/etc/alyvix/certs/jwt/public.pem"
-   kubectl --namespace alyvix cp seed/etc/alyvix/mapping.json "${pod#pod/}:/etc/alyvix/mapping.json"
-   kubectl --namespace alyvix rollout restart deployment/alyvix-server
-   ```
-
+2. **The sign-in files after a change.** An init container copies `mapping.json` and the key into
+   the configuration volume at every start of the server pod. After you change the ConfigMap,
+   restart the server: `kubectl --namespace alyvix rollout restart deployment/alyvix-server`.
 3. **License.** The license is bound to `server.hostname` (default `alyvix-server`), to the server
    id in the configuration volume and to the local key in the state volume. Ask for it and import
    it with `kubectl exec` into the server pod:
 
    ```bash
+   pod=$(kubectl --namespace alyvix get pod -l app.kubernetes.io/instance=alyvix,app.kubernetes.io/component=server -o name)
    kubectl --namespace alyvix exec "$pod" -- /usr/lib/alyvix/server/alyvix-server --license-request > license-request.txt
    kubectl --namespace alyvix cp license.txt "${pod#pod/}:/tmp/license.txt"
    kubectl --namespace alyvix exec "$pod" -- /usr/lib/alyvix/server/alyvix-server --import-license /tmp/license.txt
