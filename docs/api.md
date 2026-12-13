@@ -140,6 +140,6 @@ Functions in `src/auth/mod.rs`, applied by the extractors in `src/api/extract.rs
 | Session update | Denied to a viewer of the tenant. Allowed to an admin and to whoever is in the tenant without being a viewer (the editor). |
 | Upload (`/alpha/v1` only) | Admin, or in the tenant with the editor or the uploader role. An uploader has no other access. |
 
-Outside one's own tenant, only an admin passes the first check. Everyone else receives 401 `{"result":"unauthorized"}`.
+Outside one's own tenant, only an admin passes the first check. Everyone else receives 401 `{"result":"unauthorized"}`. On `/alpha/v1` a refusal of these checks is 403 `forbidden` instead: see [Errors of `/alpha/v1`](alpha.md#errors-of-alphav1).
 
 The body extractors (`ValidJson`, `CreateJson`, `ValidQuery`, `ValidPath`) are in `src/api/extract.rs`. Malformed JSON or a wrong type becomes **422** with `detail[]`. The lenient conversions (an integer sent as a string, a bool as `"yes"`) are in `src/schemas/lax.rs`: see [data](data.md#laxrs).

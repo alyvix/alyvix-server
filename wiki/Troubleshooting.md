@@ -47,7 +47,7 @@ time of the search, and `server.access_log` to `true` to see every request of th
 | --- | --- |
 | Every request answers 401 | Check `certs/jwt/public.pem` and `mapping.json` in the configuration folder, and restart the web server. The log says `JWT public key not found at ...` or `Unable to load the role mapping from ...` |
 | A token is refused | It must be signed with RS512 by the key of `public.pem`, and have a future `exp`; the clocks must agree (no tolerance) |
-| A user gets 401 on a tenant | The tenant must be listed in the claims, through `mapping.json`, unless the user is an administrator |
+| A user gets 401 on a tenant of `/v6`, or 403 `forbidden` on a tenant of `/alpha/v1` | The tenant must be listed in the claims, through `mapping.json`, unless the user is an administrator; and the role must allow the request (a viewer reads, an editor writes) |
 | `{"result": "API VERSION DEPRECATED"}` | The client uses `/v0` to `/v3`: move it to `/v6` |
 
 ### Agents and desktops

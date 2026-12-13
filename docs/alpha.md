@@ -118,7 +118,8 @@ web server through the internal endpoint, as every other thing the web server ca
 
 ## `GET /alpha/v1/server`
 
-Any role. It goes through the same middleware as `/v6`: a request without a valid token gets 401.
+Any role. It goes through the same middleware as `/v6`: a request without a valid token gets 401,
+a valid token without a role gets 403 `forbidden`.
 
 ```json
 {
@@ -212,10 +213,19 @@ Every answer of `/alpha/v1` with a status of 400 or more has one body (`ErrorBod
 
 A route answers with an `ApiError`. Some answers are made before the route: by the
 authentication (401; every route but `GET /alpha/v1/sign-in` needs a token), by an extractor (422 for a body, a query or a path that is not valid, 413
-for a body that is too large) or by the router (404, 405). They have the bodies of the other
-versions, so the middleware `structured_errors` gives them this body, chosen by their status. It
-runs inside the middleware of the request context, which gives every request its id, and only for
-the paths under `/alpha/v1`: the other versions answer as before.
+for a body that is too large, and the refusal of a role or a tenant: see below) or by the router (404, 405).
+They have the bodies of the other versions, so the middleware `structured_errors` gives them this
+body, chosen by their status. It runs inside the middleware of the request context, which gives
+every request its id, and only for the paths under `/alpha/v1`: the other versions answer as
+before.
+
+**401 or 403.** 401 `unauthorized` means "sign in again": the token is missing, not valid or
+expired. 403 `forbidden` means "ask for access": the token is valid, but the role or the tenants
+of the caller do not allow the request, or the tenant of the address does not exist. The other
+versions answer both with their 401 `{"result":"unauthorized"}`, byte for byte, as before. The
+policies of `src/auth/mod.rs` (`authorize_tenant`, `authorize_admin`, `authorize_any_role`) and an
+unknown tenant return `AppError::NotAllowed`, whose answer is that 401 with the marker
+`CallerNotAllowed` among its extensions; `structured` turns an answer with the marker into the 403.
 
 ```mermaid
 flowchart LR
@@ -229,7 +239,7 @@ flowchart LR
     structured -- "request" --> auth
     auth -- "401 with the body of the other versions" --> structured
     auth -- "request with its Principal" --> route
-    route -- "ApiError in the extensions of the answer, or 422 of an extractor" --> structured
+    route -- "ApiError in the extensions of the answer, 422 of an extractor, or 401 marked CallerNotAllowed" --> structured
     structured -- "ErrorBody: code, message, details, request_id" --> context
     context -- "answer with the header x-request-id" --> caller
 ```
@@ -241,7 +251,8 @@ _Where an error of `/alpha/v1` gets its body. The route does not know the reques
 | Code | Status | When |
 | --- | --- | --- |
 | `bad_request` | 400 | The request cannot be read |
-| `unauthorized` | 401 | The token is missing, not valid or expired, or its role or its tenants do not allow the request |
+| `unauthorized` | 401 | The token is missing, not valid or expired: sign in again |
+| `forbidden` | 403 | The token is valid, but the role or the tenants of the caller do not allow the request, or the tenant does not exist |
 | `user_required` | 403 | See [Personal access tokens](#personal-access-tokens) |
 | `not_found` | 404 | No such address, or nothing of the tenant there: a test case, a run, a picture or an artifact of another tenant is not found |
 | `method_not_allowed` | 405 | The address does not take the method |
@@ -267,7 +278,7 @@ without a tenant of their own (revisions, leases) are read through a test case o
 
 | Route | Who | Does |
 | --- | --- | --- |
-| `GET /alpha/v1/{tenant_name}/testcases` | viewer | The test cases by name, in pages (`limit` 1 to 500, default 100; `offset`); `next_offset` is `null` on the last page |
+| `GET /alpha/v1/{tenant_name}/testcases` | viewer | The test cases by name, in pages (`limit` 1 to 500, default 100; `offset`); `next_offset` is `null` on the last page. Each item is what the route of one test case gives, with its head and its lease: two queries for the page, not one for each test case |
 | `POST /alpha/v1/{tenant_name}/testcases?name=...` | editor | Creates a test case from its file (the body, `application/vnd.alyvix.testcase+zip`), with the file as first revision and head. 201 with the test case. The id is the `testcase_id` of the file |
 | `GET /alpha/v1/{tenant_name}/testcases/{testcase_id}` | viewer | The test case, its head revision and its lease (`null` when nobody edits it) |
 | `PATCH /alpha/v1/{tenant_name}/testcases/{testcase_id}` | editor | Renames it: `{"name": "..."}`. 409 `name_taken` when the tenant has another test case with the name |
@@ -1067,7 +1078,7 @@ sequenceDiagram
         A->>R: Principal::Claims (read through the mapping of the provider), or 401 unauthorized
     end
     R->>R: authorize_tenant, authorize_admin: the role and the tenant of the principal
-    R-->>C: the answer, or 401 unauthorized
+    R-->>C: the answer, or 403 forbidden
 ```
 
 _The ways in. After the authentication a route does not know which one was used: it asks the
@@ -1184,13 +1195,16 @@ One of these tests (`cargo test -- --ignored alpha::api::over_http`) starts the 
 the web server on a port of the loopback address, with a database of its own, a key file made for
 the test and a small identity provider on another port. It asks the routes as a client does:
 
-- Every route of a tenant answers 401 to a request with no token, to an editor of another tenant
-  and to a personal access token that may only upload. The list of the routes in the test is
-  compared with the count of the tenant operations of the OpenAPI document, so a new route that is
-  not added to the test makes it fail.
-- A viewer gets 401 on every route that changes something.
-- The errors 401, 404, 405, 416 and 422 have the body of `/alpha/v1`, and the other versions keep
-  their own.
+- Every route of a tenant answers 401 to a request with no token, and 403 `forbidden` to an
+  editor of another tenant and to a personal access token that may only upload. The list of the
+  routes in the test is compared with the count of the tenant operations of the OpenAPI document,
+  so a new route that is not added to the test makes it fail.
+- A viewer gets 403 on every route that changes something; an editor on the routes of an
+  administrator, and an administrator on a tenant that does not exist, too. `/v6` answers the same
+  callers with its 401 `{"result":"unauthorized"}`, byte for byte.
+- Each item of the list of the test cases is the answer of the route of that test case.
+- The errors 401, 403, 404, 405, 416 and 422 have the body of `/alpha/v1`, and the other versions
+  keep their own.
 - A report uploaded with a personal access token is read back: the run, the list with a time
   range, a measure, a screenshot with its tag (304 the second time), an artifact whole, with
   `Range`, and with `HEAD`.

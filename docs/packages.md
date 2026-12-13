@@ -282,7 +282,8 @@ A list with lines that cannot be used is refused whole, with `422` and the numbe
 | A version is one exact version of 1 to 100 characters, ... | A version with `*` or spaces. |
 | An allow list has at most 500 packages. | Remove the packages that no test case of the tenant uses. |
 
-Other answers: `401` when the token is not of an administrator, `404` when the tenant does not
+Other answers: `401` when the token is missing, not valid or expired, `403` `forbidden` when it
+is not of an administrator, `404` when the tenant does not
 exist, and `422` "The allow list is not text in UTF-8." for a file in another encoding.
 
 ## When a test case is refused or a run fails
