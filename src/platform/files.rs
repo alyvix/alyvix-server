@@ -18,7 +18,7 @@ fn temporary(path: &Path) -> PathBuf {
 /// file is created with mode 0600; callers set the final permissions.
 pub fn write_atomic(path: &Path, content: &[u8]) -> Result<()> {
     let temp = temporary(path);
-    {
+    let written = (|| {
         let mut options = std::fs::OpenOptions::new();
         options.write(true).create(true).truncate(true);
         #[cfg(unix)]
@@ -26,8 +26,14 @@ pub fn write_atomic(path: &Path, content: &[u8]) -> Result<()> {
         let mut file = options.open(&temp).with_context(|| format!("create {}", temp.display()))?;
         file.write_all(content).with_context(|| format!("write {}", temp.display()))?;
         file.sync_all().with_context(|| format!("flush {}", temp.display()))?;
+        drop(file);
+        replace(&temp, path).with_context(|| format!("replace {}", path.display()))
+    })();
+    if written.is_err() {
+        // The content may be a secret: it does not stay beside the file it could not replace.
+        let _ = std::fs::remove_file(&temp);
     }
-    replace(&temp, path).with_context(|| format!("replace {}", path.display()))
+    written
 }
 
 /// Remove a `<path>.tmp` left by a crash during [`write_atomic`].
@@ -73,6 +79,17 @@ fn replace(from: &Path, to: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::write_atomic;
+
+    #[test]
+    fn a_write_that_fails_leaves_no_temporary_file() {
+        let dir = std::env::temp_dir().join(format!("alyvix-files-{}", uuid::Uuid::new_v4()));
+        // The target is a folder that is not empty: no file can take its place.
+        let target = dir.join("taken");
+        std::fs::create_dir_all(target.join("inside")).unwrap();
+        assert!(write_atomic(&target, b"secret").is_err());
+        assert!(!dir.join("taken.tmp").exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn replaces_the_content() {

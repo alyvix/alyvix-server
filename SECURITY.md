@@ -178,7 +178,13 @@ OS which process owns the client end of the TCP connection.
   reaches only the processes of the same container, as long as the container does not share the
   PID name space of the host (never `--pid=host`).
 
-A connection from any address other than the loopback is refused.
+A connection from any address other than `127.0.0.1` is refused, the other addresses of the
+loopback network (`127.0.0.2`, ...) too: the owner of a socket is looked up by `127.0.0.1` and the
+two port numbers, so a caller at another loopback address with the port of somebody else's
+connection would be taken for that one.
+
+A body is read whole into memory, so only the measures of an agent (they carry screenshots) may be
+large (1 GiB); every other body of an agent or of the web server is at most 1 MiB.
 
 ### Web server routes (`/web/v1/...`)
 
@@ -367,9 +373,9 @@ sequenceDiagram
 
 - Only that member of the file changes: every other byte, order and formatting included, stays.
 - The associated data is `config.json:server.database.password`.
-- The `ALYVIX_...` environment overrides are **not** read for the password (on Windows the
-  environment of a service is in the registry, readable by every user); every other override still
-  works.
+- The `ALYVIX_...` environment overrides are **not** read for the password, whatever the case of
+  the variable name (on Windows the environment of a service is in the registry, readable by every
+  user); every other override still works.
 - `server.jwt_bypass_address` is ignored with a warning.
 
 ### The database password in its own file
@@ -498,7 +504,11 @@ can list `test_case_path` or `tenants`.*
   no characters Windows refuses, no reserved device names (`CON`, `NUL`, `COM1`, ...), no trailing
   dot or space, at most 100 characters; a name that collides with another tenant's gets
   `-<tenant id>`. It is stored in `tenants.folder_name`, written only by the orchestrator. A renamed
-  tenant gets its folder renamed. The tenant name `generic` is refused by the API (422).
+  tenant gets its folder renamed. The tenant name `generic` is refused by the API (422). The
+  database account of the web server can write that column too, and the orchestrator deletes,
+  moves and gives away what the name points to: a stored name is used only when it names one
+  folder (no separator, no `..`, no root, no drive), and so is the name of the folder of the
+  previous versions, which holds the tenant name as it is. Any other name is logged and not used.
 - **Permissions**, re-applied to the **whole** folder at every sync (a file moved in keeps the
   permissions it had, so inheritance alone is not trusted):
   - Windows: `test_case_path` and `tenants` have a protected DACL with only SYSTEM and

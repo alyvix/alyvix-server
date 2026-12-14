@@ -83,7 +83,7 @@ The screenshot (`screenshot-grab`) forwards the query to `take_screen_api` on th
 
 ### `src/api/catalog.rs`
 
-Tags, timeperiods, and `GET`/`PUT /v6/{tenant_name}/settings`.
+Tags, timeperiods, and `GET`/`PUT /v6/{tenant_name}/settings`. A test case is linked only to tags of its own tenant: the other ids of its `tags` list are left out.
 
 The tenant settings PUT writes the **same global row** as `/v6/super-admin/settings` (there is no per-tenant settings row). On read it also attaches that tenant's timeperiods. It is admin-only, like super-admin.
 
@@ -137,7 +137,7 @@ Functions in `src/auth/mod.rs`, applied by the extractors in `src/api/extract.rs
 | Read inside the tenant | Admin (even when the tenant is not in the token), or the tenant name is in the token and the role is editor or viewer. |
 | Read tags | Admin, or in the tenant with the editor role. A viewer does not read tags. |
 | Write inside the tenant | Admin, or in the tenant with the editor role. A viewer does not. |
-| Session update | Denied to a viewer of the tenant. Allowed to an admin and to whoever is in the tenant without being a viewer (the editor). |
+| Session update | Admin, or in the tenant with the editor role, as a write. A viewer, an uploader and a caller that has the tenant but no role do not. The session must belong to the tenant of the address: for the session of another tenant the answer is 404 and nothing is written. |
 | Upload (`/alpha/v1` only) | Admin, or in the tenant with the editor or the uploader role. An uploader has no other access. |
 
 Outside one's own tenant, only an admin passes the first check. Everyone else receives 401 `{"result":"unauthorized"}`. On `/alpha/v1` a refusal of these checks is 403 `forbidden` instead: see [Errors of `/alpha/v1`](alpha.md#errors-of-alphav1).

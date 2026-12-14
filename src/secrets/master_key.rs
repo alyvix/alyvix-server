@@ -60,6 +60,9 @@ impl MasterKey {
         let bytes = match scheme {
             #[cfg(windows)]
             "dpapi" => dpapi::unprotect(&blob, ENTROPY).context("DPAPI cannot unwrap the master key: was the file copied from another machine?")?,
+            // On Windows the key is always wrapped: a file in clear there was not written by
+            // this program.
+            #[cfg(unix)]
             "raw" => blob,
             other => bail!("unsupported master key scheme {other}"),
         };

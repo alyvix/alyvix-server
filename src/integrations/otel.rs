@@ -258,7 +258,7 @@ fn create_provider(channel: &OtelChannel) -> Result<SdkTracerProvider> {
     let exporter = SpanExporter::builder()
         .with_http()
         // The deadline of the exporter does not stop a request that is under way: the client does.
-        .with_http_client(reqwest::blocking::Client::builder().add_root_certificate(ca_certificate(channel)?).timeout(REQUEST_TIMEOUT).build()?)
+        .with_http_client(reqwest::blocking::Client::builder().add_root_certificate(ca_certificate(channel)?).redirect(reqwest::redirect::Policy::none()).timeout(REQUEST_TIMEOUT).build()?)
         .with_protocol(Protocol::HttpBinary)
         .with_endpoint(endpoint(channel, "traces"))
         .with_headers(headers(channel))
@@ -276,7 +276,8 @@ fn create_provider(channel: &OtelChannel) -> Result<SdkTracerProvider> {
 
 /// Blocking: builds the HTTP client that sends the gauges of a channel.
 fn create_metrics_client(channel: &OtelChannel) -> Result<reqwest::Client> {
-    Ok(reqwest::Client::builder().add_root_certificate(ca_certificate(channel)?).timeout(REQUEST_TIMEOUT).build()?)
+    // The measures and their headers go to the address of the channel, and nowhere it points to.
+    Ok(reqwest::Client::builder().add_root_certificate(ca_certificate(channel)?).redirect(reqwest::redirect::Policy::none()).timeout(REQUEST_TIMEOUT).build()?)
 }
 
 /// Flushes and stops a provider off the async threads.

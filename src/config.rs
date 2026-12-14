@@ -296,10 +296,11 @@ impl Settings {
         Self::read(Json::string(text), file)
     }
 
-    /// The members of `config.json`, with the `ALYVIX_` variables over them, and the checks that
+    /// The members of `config.json`, with the `ALYVIX_` variables over them (never a password:
+    /// see `names_a_password`), and the checks that
     /// do not fit in the types.
     fn read(source: Data<Json>, file: &Path) -> Result<Self> {
-        let environment = Env::prefixed("ALYVIX_").filter(|key| !key.as_str().contains("password")).split("__");
+        let environment = Env::prefixed("ALYVIX_").filter(|key| !names_a_password(key.as_str())).split("__");
         let settings: Self = Figment::new()
             .merge(source)
             .merge(environment)
@@ -543,10 +544,24 @@ fn remove_member(text: &str, member: &Member) -> Result<String> {
     Ok(format!("{}{}", comma, &text[member.value.end..]))
 }
 
+/// True for a variable that would set a password. The name is compared without its case: the
+/// variables are usually written in capitals.
+fn names_a_password(variable: &str) -> bool {
+    variable.to_ascii_lowercase().contains("password")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::secrets::MasterKey;
+
+    #[test]
+    fn a_password_is_never_read_from_the_environment() {
+        for variable in ["SERVER__DATABASE__PASSWORD", "server__database__password", "Server__Database__Password_File"] {
+            assert!(names_a_password(variable), "{variable}");
+        }
+        assert!(!names_a_password("SERVER__DATABASE__NAME"));
+    }
 
     fn store() -> (PathBuf, SecretStore) {
         let dir = std::env::temp_dir().join(format!("alyvix-config-{}", uuid::Uuid::new_v4()));

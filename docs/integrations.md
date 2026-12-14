@@ -35,7 +35,7 @@ Reads (measures by date, by runcode, last runs, the runs page) are the other fun
 
 `src/integrations/nats.rs`. Table `nats_influx`, CRUD in `src/api/admin.rs` + `src/services/admin.rs`.
 
-Each channel has an address `host:port` (`nats_ip_port`), a subject, and `nats_influxdb_version`. Today only version **1** is published (`LINE_PROTOCOL_V1`): one Influx line per transaction. Measurement = the test case alias, or the name. Tags: domain, username, host, transaction, optional group, state. Fields: thresholds, performance, accuracy, cumulative, error level, run code, records. The timestamp is `timestamp_epoch` in nanoseconds; when it is `-1` (test not executed) the current time is used. Values are written as text by `pyjson` (`src/pyjson.rs`).
+Each channel has an address `host:port` (`nats_ip_port`), a subject, and `nats_influxdb_version`. Today only version **1** is published (`LINE_PROTOCOL_V1`): one Influx line per transaction. Measurement = the test case alias, or the name. Tags: domain, username, host, transaction, optional group, state. Fields: thresholds, performance, accuracy, cumulative, error level, run code, records. The timestamp is `timestamp_epoch` in nanoseconds; when it is `-1` (test not executed) the current time is used. Values are written as text by `pyjson` (`src/pyjson.rs`). A name is escaped as the line protocol asks, so it cannot add a tag, a field or a line: a comma and a space in the measurement, an equals sign too in a tag value, and a line end becomes a space.
 
 Connection: one per channel, reused while the address matches and the state is `Connected`. TLS is required. Certificates in `<state>/certs/nats/channel_<id>/`:
 

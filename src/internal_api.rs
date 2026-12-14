@@ -11,7 +11,8 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::secrets::SecretString;
 
-/// Largest body the endpoint reads from the web server (certificates are the largest values).
+/// Largest body the endpoint reads from the web server (certificates are the largest values),
+/// and from an agent for its handshake and its log rows.
 pub const WEB_BODY_LIMIT: usize = 1024 * 1024;
 /// The agents post the measures with their screenshots.
 pub const AGENT_BODY_LIMIT: usize = 1024 * 1024 * 1024;

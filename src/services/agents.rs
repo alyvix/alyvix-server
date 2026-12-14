@@ -183,6 +183,10 @@ pub async fn update(
     let control_sent = !payload.control.is_absent();
     let control = payload.control.as_ref().into_option().copied();
     let belongs = repositories::agents::get(db, agent_id).await?.is_some_and(|agent| agent.tenant_id == Some(tenant.id));
+    if !belongs {
+        // Nothing of the session of another tenant is written, not even links to test cases.
+        return Err(AppError::not_found());
+    }
 
     let transaction = db.begin().await?;
     if let Patch::Value(toggles) = &payload.test_case_list {
@@ -212,12 +216,10 @@ pub async fn update(
             .add(agents::Column::TenantId.eq(tenant.id));
         changes.apply(&transaction, filter).await?;
     }
-    if belongs {
-        match &payload.password {
-            Patch::Absent => {}
-            Patch::Value(password) if !password.is_empty() => orchestrator.put_agent_password(agent_id, password).await?,
-            Patch::Value(_) | Patch::Null => orchestrator.delete_agent_password(agent_id).await?,
-        }
+    match &payload.password {
+        Patch::Absent => {}
+        Patch::Value(password) if !password.is_empty() => orchestrator.put_agent_password(agent_id, password).await?,
+        Patch::Value(_) | Patch::Null => orchestrator.delete_agent_password(agent_id).await?,
     }
     transaction.commit().await?;
     orchestrator.agents_changed(control_sent.then_some(agent_id)).await;

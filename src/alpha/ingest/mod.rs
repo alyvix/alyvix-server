@@ -198,7 +198,8 @@ async fn stored(db: &DatabaseConnection, server: &Server, ended: &Ended, report:
     let since_start = (ended_at - ended.started_at).num_microseconds().unwrap_or(i64::MAX);
     let (code, message, duration_us) = match (&ended.end, report) {
         (End::Failed(failure), _) => {
-            tracing::warn!("A run of the test case \"{}\" failed: {failure:?}", run.testcase_name);
+            // The text can come from a runner: the log gets a bounded part of it.
+            tracing::warn!("A run of the test case \"{}\" failed: {}", run.testcase_name, bounded(failure.code(), &format!("{failure:?}")).1);
             (failure.code(), failure.to_string(), since_start)
         }
         (End::NoPlace(no_place), _) => (no_place.code(), no_place.to_string(), 0),

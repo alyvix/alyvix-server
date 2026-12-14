@@ -51,8 +51,15 @@ pub fn channel_dir(cert_dir: &Path, channel_id: i32) -> PathBuf {
     cert_dir.join(format!("channel_{channel_id}"))
 }
 
+/// A measurement name of the line protocol: a comma would begin a tag, a space the fields, and
+/// a line end another line.
 fn escape(value: &str) -> String {
-    value.replace(' ', "\\ ")
+    value.replace(['\r', '\n'], " ").replace(',', "\\,").replace(' ', "\\ ")
+}
+
+/// A tag value of the line protocol: as a measurement name, and an equals sign is escaped too.
+fn escape_tag(value: &str) -> String {
+    escape(value).replace('=', "\\=")
 }
 
 /// The subject of the lines of version 2: the one of the channel and `.v2`. A consumer of version
@@ -118,7 +125,7 @@ pub fn build_line_protocol_v1(performances: &[Map<String, Value>], now_ns: u128)
         let mut not_executed = false;
         let group_msg = match perf.get("transaction_group") {
             None | Some(Value::Null) => String::new(),
-            Some(group) => format!(",transaction_group={}", escape(&py_str(group))),
+            Some(group) => format!(",transaction_group={}", escape_tag(&py_str(group))),
         };
 
         let optional_field = |key: &str, name: &str| match perf.get(key) {
@@ -189,10 +196,10 @@ pub fn build_line_protocol_v1(performances: &[Map<String, Value>], now_ns: u128)
              {msg_warning}{msg_critical}{msg_timeout}{msg_perf}{accuracy_msg}{msg_cumsum}\
              ,error_level={},run_code=\"{}\"",
             escape(&test_name),
-            get_str(perf, "domain"),
-            get_str(perf, "username"),
-            get_str(perf, "hostname"),
-            escape(&get_str(perf, "transaction_name")),
+            escape_tag(&get_str(perf, "domain")),
+            escape_tag(&get_str(perf, "username")),
+            escape_tag(&get_str(perf, "hostname")),
+            escape_tag(&get_str(perf, "transaction_name")),
             get_str(perf, "transaction_exit"),
             get_str(perf, "transaction_state"),
             get_str(perf, "test_case_execution_code"),
@@ -344,6 +351,14 @@ mod tests {
 
     fn perf(value: Value) -> Map<String, Value> {
         value.as_object().cloned().unwrap()
+    }
+
+    #[test]
+    fn a_name_cannot_add_a_tag_a_field_or_a_line() {
+        assert_eq!(escape("my test"), "my\\ test");
+        assert_eq!(escape("a,b=c\nd"), "a\\,b=c\\ d");
+        assert_eq!(escape_tag("step one"), "step\\ one");
+        assert_eq!(escape_tag("a,b=c\r\nd"), "a\\,b\\=c\\ \\ d");
     }
 
     /// Expected lines produced by `build_line_protocol_v1` of the previous version.

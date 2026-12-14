@@ -64,6 +64,7 @@ impl AgentClient {
         let client = reqwest::Client::builder()
             .tls_backend_preconfigured(tls)
             .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
             .build()?;
         Ok(AgentConnection { client, port, timeout: self.timeout })
     }

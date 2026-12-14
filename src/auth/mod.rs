@@ -259,7 +259,8 @@ pub fn authorize_tenant(
         }
         TenantAccess::TagsRead => !admin && !principal.has_role(Role::Editor)?,
         TenantAccess::Write => in_tenant && !admin && !principal.has_role(Role::Editor)?,
-        TenantAccess::SessionUpdate => in_tenant && principal.has_role(Role::Viewer)?,
+        // As `Write`: a viewer, an uploader and a caller without a role change no session.
+        TenantAccess::SessionUpdate => in_tenant && !admin && !principal.has_role(Role::Editor)?,
         TenantAccess::Upload => !admin && !principal.has_role(Role::Editor)? && !principal.has_role(Role::Uploader)?,
     };
     if denied {
@@ -368,6 +369,19 @@ mod tests {
         assert!(authorize_admin(&admin).is_ok());
         assert!(not_allowed(authorize_tenant(&viewer, "master", TenantAccess::Upload)));
         assert!(authorize_tenant(&admin, "any", TenantAccess::Upload).is_ok());
+
+        // A session is changed by an editor or an administrator, not by who only has the tenant.
+        let no_role = principal(json!({"restrictions": {"neteye_tenants": ["master"]}}));
+        assert!(not_allowed(authorize_tenant(&no_role, "master", TenantAccess::SessionUpdate)));
+        let editor = principal(json!({
+            "permissions": ["module/alyvix/edit"],
+            "restrictions": {"neteye_tenants": ["master"]}
+        }));
+        assert!(authorize_tenant(&editor, "master", TenantAccess::SessionUpdate).is_ok());
+        assert!(not_allowed(authorize_tenant(&editor, "other", TenantAccess::SessionUpdate)));
+        assert!(authorize_tenant(&admin, "any", TenantAccess::SessionUpdate).is_ok());
+        let uploader = Principal::Token(TokenGrant { role: Role::Uploader, tenant: Some("master".to_owned()) });
+        assert!(not_allowed(authorize_tenant(&uploader, "master", TenantAccess::SessionUpdate)));
     }
 
     #[test]

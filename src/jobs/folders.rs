@@ -11,7 +11,7 @@
 //! cases do not run until the next successful sync.
 
 use std::collections::{HashMap, HashSet};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use anyhow::{Context, Result};
 use sea_orm::sea_query::Expr;
@@ -30,6 +30,28 @@ const RESERVED: [&str; 22] = [
     "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9", "LPT1", "LPT2",
     "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
 ];
+
+/// True when `name` names one folder inside another: no separator, no `..`, no root, no drive.
+/// The names in the database are written by the web server too, and this job deletes, moves and
+/// gives away what they name with the rights of the system.
+fn one_folder(name: &str) -> bool {
+    let mut parts = Path::new(name).components();
+    matches!((parts.next(), parts.next()), (Some(Component::Normal(_)), None))
+}
+
+/// The folder name the database keeps for a tenant, when it can be used.
+fn stored_folder(tenant: &tenants::Model) -> Option<&str> {
+    let name = tenant.folder_name.as_deref()?;
+    if one_folder(name) {
+        return Some(name);
+    }
+    tracing::error!(
+        class_name = "TenantFolders",
+        "Tenant {} has the folder name \"{name}\" in the database, which is not the name of one folder: it is not used",
+        tenant.id
+    );
+    None
+}
 
 /// A tenant name made safe as a folder name on Windows and Linux: no path separators, no `..`,
 /// no characters Windows refuses, no reserved device names, no trailing dot or space, at most 100
@@ -171,11 +193,15 @@ impl TenantFolders {
                 continue;
             };
             let mut sources = Vec::new();
-            match &tenant.folder_name {
-                Some(current) if current != name => sources.push(tenants_dir.join(current)),
-                Some(_) => {}
-                // First sync after the upgrade: the folder of the previous versions.
-                None => sources.push(files::tenant_folder(&root.to_string_lossy(), &tenant.name, tenant.id)),
+            match (&tenant.folder_name, stored_folder(tenant)) {
+                (Some(_), Some(current)) if current != name => sources.push(tenants_dir.join(current)),
+                (Some(_), _) => {}
+                // First sync after the upgrade: the folder of the previous versions, whose name
+                // holds the name of the tenant as it is.
+                (None, _) if one_folder(&format!("{}-{}", tenant.name, tenant.id)) => {
+                    sources.push(files::tenant_folder(&root.to_string_lossy(), &tenant.name, tenant.id));
+                }
+                (None, _) => {}
             }
             plans.push(Plan {
                 tenant_id: Some(tenant.id),
@@ -215,7 +241,7 @@ impl TenantFolders {
             return Ok(());
         };
         self.ready.write().unwrap_or_else(std::sync::PoisonError::into_inner).remove(&Some(tenant_id));
-        if let Some(name) = tenant.folder_name {
+        if let Some(name) = stored_folder(&tenant) {
             files::remove_tree(tenants_dir.join(name)).await?;
         }
         Ok(())
@@ -226,7 +252,10 @@ impl TenantFolders {
         let Some(tenants_dir) = self.tenants_dir() else {
             return Ok(Vec::new());
         };
-        let Some(name) = tenants::Entity::find_by_id(tenant_id).one(db).await?.and_then(|tenant| tenant.folder_name) else {
+        let Some(tenant) = tenants::Entity::find_by_id(tenant_id).one(db).await? else {
+            return Ok(Vec::new());
+        };
+        let Some(name) = stored_folder(&tenant) else {
             return Ok(Vec::new());
         };
         let folder = tenants_dir.join(name);
@@ -306,6 +335,25 @@ mod tests {
 
     fn tenant(id: i32, name: &str) -> tenants::Model {
         tenants::Model { id, name: name.to_owned(), description: None, folder_name: None }
+    }
+
+    #[test]
+    fn a_stored_name_is_used_only_when_it_names_one_folder() {
+        for name in ["Acme", ".._.._etc", "a b", "Acme-3"] {
+            assert!(one_folder(name), "{name}");
+        }
+        for name in ["", ".", "..", "../secrets", "a/b", "/etc", "tenants/../../secrets"] {
+            assert!(!one_folder(name), "{name}");
+        }
+        #[cfg(windows)]
+        for name in [r"..\secrets", r"a\b", r"C:\Windows", "C:x", r"\\host\share"] {
+            assert!(!one_folder(name), "{name}");
+        }
+        let mut row = tenant(1, "Acme");
+        row.folder_name = Some("../secrets".to_owned());
+        assert_eq!(stored_folder(&row), None);
+        row.folder_name = Some("Acme".to_owned());
+        assert_eq!(stored_folder(&row), Some("Acme"));
     }
 
     #[test]

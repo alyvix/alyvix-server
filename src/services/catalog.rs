@@ -46,7 +46,8 @@ pub async fn create_testcase(
     };
     let transaction = db.begin().await?;
     let testcase_id = testcases::Entity::insert(row).exec(&transaction).await?.last_insert_id;
-    repositories::tags::add_links(&transaction, testcase_id, &payload.tags.unwrap_or_default()).await?;
+    let tag_ids = repositories::tags::of_tenant(&transaction, tenant.id, &payload.tags.unwrap_or_default()).await?;
+    repositories::tags::add_links(&transaction, testcase_id, &tag_ids).await?;
     transaction.commit().await?;
     Ok(testcase_id)
 }
@@ -98,6 +99,7 @@ pub async fn update_testcase(
     if let Patch::Value(tag_ids) = payload.tags {
         let testcase = repositories::testcases::get(&transaction, testcase_id).await?;
         if testcase.is_some_and(|testcase| testcase.tenant_id == Some(tenant.id)) {
+            let tag_ids = repositories::tags::of_tenant(&transaction, tenant.id, &tag_ids).await?;
             if tag_ids.is_empty() {
                 repositories::tags::delete_links(&transaction, testcase_id).await?;
             } else {

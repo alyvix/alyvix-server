@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 use sea_orm::sea_query::{OnConflict, Query};
-use sea_orm::{ActiveValue, ColumnTrait, ConnectionTrait, DbErr, EntityTrait, QueryFilter};
+use sea_orm::{ActiveValue, ColumnTrait, ConnectionTrait, DbErr, EntityTrait, QueryFilter, QuerySelect};
 
 use crate::entities::{tags, tags_testcases};
 
@@ -12,6 +12,22 @@ fn links(testcase_id: i32, tag_ids: &[i32]) -> impl Iterator<Item = tags_testcas
         testcase_id: ActiveValue::Set(testcase_id),
         ..Default::default()
     })
+}
+
+/// The ids of `tag_ids` that are tags of the tenant: a test case is never linked to the tag of
+/// another tenant, which the end of that link could delete.
+pub async fn of_tenant(db: &impl ConnectionTrait, tenant_id: i32, tag_ids: &[i32]) -> Result<Vec<i32>, DbErr> {
+    if tag_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    tags::Entity::find()
+        .select_only()
+        .column(tags::Column::Id)
+        .filter(tags::Column::TenantId.eq(tenant_id))
+        .filter(tags::Column::Id.is_in(tag_ids.iter().copied()))
+        .into_tuple()
+        .all(db)
+        .await
 }
 
 pub async fn add_links(db: &impl ConnectionTrait, testcase_id: i32, tag_ids: &[i32]) -> Result<(), DbErr> {
@@ -66,4 +82,33 @@ async fn delete_orphans(db: &impl ConnectionTrait, tag_ids: Vec<i32>) -> Result<
         .exec(db)
         .await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use sea_orm::{ActiveModelTrait, ActiveValue};
+
+    use super::of_tenant;
+    use crate::alpha::db::testing::TestDatabase;
+    use crate::entities::{tags, tenants};
+
+    #[tokio::test]
+    #[ignore = "needs ALYVIX_TEST_DATABASE_URL"]
+    async fn only_the_tags_of_the_tenant_are_kept() {
+        let database = TestDatabase::create().await;
+        let db = &database.db;
+        let mut tenant_ids = Vec::new();
+        let mut tag_ids = Vec::new();
+        for name in ["ours", "others"] {
+            let tenant = tenants::ActiveModel { name: ActiveValue::Set(name.to_owned()), ..Default::default() }.insert(db).await.unwrap().id;
+            let tag = tags::ActiveModel { name: ActiveValue::Set(format!("tag_{name}")), tenant_id: ActiveValue::Set(tenant), ..Default::default() };
+            tenant_ids.push(tenant);
+            tag_ids.push(tag.insert(db).await.unwrap().id);
+        }
+        let asked = [tag_ids[0], tag_ids[1], i32::MAX];
+        assert_eq!(of_tenant(db, tenant_ids[0], &asked).await.unwrap(), [tag_ids[0]]);
+        assert_eq!(of_tenant(db, tenant_ids[1], &asked).await.unwrap(), [tag_ids[1]]);
+        assert!(of_tenant(db, tenant_ids[0], &[]).await.unwrap().is_empty());
+        database.drop().await;
+    }
 }

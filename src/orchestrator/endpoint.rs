@@ -8,7 +8,7 @@
 //! administrator, running this very executable); `/agent/v1` answers only the OS account of an
 //! agent, and every answer is limited to that agent and its tenant. Every refusal is logged.
 
-use std::net::SocketAddr;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 
 use axum::extract::{ConnectInfo, DefaultBodyLimit, Path, Query, Request, State};
@@ -125,11 +125,12 @@ pub fn router(state: Shared) -> Router {
     let web = web
         .layer(DefaultBodyLimit::max(WEB_BODY_LIMIT))
         .layer(axum::middleware::from_fn_with_state(Arc::clone(&state), authorize_web));
+    // Only the measures carry screenshots: a body is read whole into the memory of this process.
     let agent = Router::new()
         .route(agent::HANDSHAKE, post(handshake))
-        .route(agent::PERFORMANCES, post(performances))
         .route(agent::LOG, post(agent_log))
-        .layer(DefaultBodyLimit::max(AGENT_BODY_LIMIT))
+        .layer(DefaultBodyLimit::max(WEB_BODY_LIMIT))
+        .merge(Router::new().route(agent::PERFORMANCES, post(performances)).layer(DefaultBodyLimit::max(AGENT_BODY_LIMIT)))
         .layer(axum::middleware::from_fn_with_state(Arc::clone(&state), authorize_agent));
     Router::new()
         .merge(web)
@@ -142,11 +143,17 @@ fn client_address(request: &Request) -> Option<SocketAddr> {
     request.extensions().get::<ConnectInfo<SocketAddr>>().map(|ConnectInfo(address)| *address)
 }
 
+/// The owner of a socket is looked up by 127.0.0.1 and the two ports. Another address of the
+/// loopback network with the port of somebody else's connection would be taken for that one.
+fn can_be_looked_up(address: SocketAddr) -> bool {
+    address.ip() == IpAddr::V4(Ipv4Addr::LOCALHOST)
+}
+
 async fn caller(state: &Orchestrator, address: Option<SocketAddr>) -> Result<Peer, Refusal> {
     let Some(address) = address else {
         return Err(Refusal::Internal(anyhow::anyhow!("no client address")));
     };
-    if !address.ip().is_loopback() {
+    if !can_be_looked_up(address) {
         return Err(Refusal::Forbidden(format!("connection from {address}")));
     }
     state.peer_of(address).await.map_err(|err| {
@@ -492,4 +499,17 @@ async fn disconnect_runner(State(state): State<Shared>, Path(id): Path<i64>) -> 
         endpoint.disconnect(id);
     }
     ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::can_be_looked_up;
+
+    #[test]
+    fn only_a_caller_at_the_address_of_the_lookup_is_identified() {
+        assert!(can_be_looked_up("127.0.0.1:50000".parse().unwrap()));
+        for other in ["127.0.0.2:50000", "127.1.2.3:50000", "[::1]:50000", "192.168.1.5:50000"] {
+            assert!(!can_be_looked_up(other.parse().unwrap()), "{other}");
+        }
+    }
 }
