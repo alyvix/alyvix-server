@@ -15,7 +15,9 @@ fn temporary(path: &Path) -> PathBuf {
 }
 
 /// Write `content` to `<path>.tmp`, flush it to disk, then move it over `path`. On Linux the new
-/// file is created with mode 0600; callers set the final permissions.
+/// file is created with mode 0600; callers set the final permissions. On Windows the new file
+/// takes the permissions of its folder: a secret in clear is written only into a folder that is
+/// already private.
 pub fn write_atomic(path: &Path, content: &[u8]) -> Result<()> {
     let temp = temporary(path);
     let written = (|| {

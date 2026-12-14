@@ -142,6 +142,11 @@ pub fn ensure_web_certificate(paths: &Paths) -> Result<bool> {
     }
     let dir = paths.cert_webserver_selfsigned_dir();
     std::fs::create_dir_all(&dir).with_context(|| format!("create {}", dir.display()))?;
+    // A new file takes the permissions of its folder on Windows, and a new folder those of the
+    // data folder, which every user reads: the folder is closed before the key exists.
+    // `apply_all` gives the web server its right to read afterwards.
+    #[cfg(windows)]
+    acl::private(&dir)?;
     let host = crate::platform::hostname().unwrap_or_else(|_| "localhost".to_owned());
     let fqdn = crate::platform::fqdn().unwrap_or_else(|_| host.clone());
     let mut names = vec![host.clone()];
