@@ -322,10 +322,14 @@ mod imp {
 #[cfg(unix)]
 mod imp {
     use std::fs;
+    use std::os::fd::{AsRawFd, OwnedFd};
     use std::os::unix::fs::PermissionsExt;
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
 
     use anyhow::{Context, Result};
+    use nix::errno::Errno;
+    use nix::fcntl::{OFlag, open, openat};
+    use nix::sys::stat::{Mode as FileMode, SFlag, fstat};
     use nix::unistd::{Gid, Uid, User, chown};
 
     use super::{Mode, Right};
@@ -343,18 +347,57 @@ mod imp {
         }
     }
 
-    /// Apply `each` to `path` and, for a folder, to everything below it (symbolic links are
-    /// skipped, so a link cannot redirect the change to another file).
+    /// How many levels below its folder `walk` goes. Every level keeps one descriptor open, and
+    /// the agents choose how deep a tenant folder is.
+    const MAX_DEPTH: usize = 64;
+
+    /// Open one item without following a link and without the right to read or write it: the
+    /// descriptor only pins the item, so the next steps cannot be sent to another one.
+    /// `parent` is the pinned folder that holds `name`; without it `name` is a whole path.
+    fn pin(parent: Option<&OwnedFd>, name: &Path) -> nix::Result<OwnedFd> {
+        let flags = OFlag::O_PATH | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC;
+        match parent {
+            Some(parent) => openat(parent, name, flags, FileMode::empty()),
+            None => open(name, flags, FileMode::empty()),
+        }
+    }
+
+    /// Apply `each` to `path` and, for a folder, to everything below it.
+    ///
+    /// Agents can write inside a tenant folder while this code runs as root, so no step trusts
+    /// a name twice. Every item is pinned first, its kind is read from the descriptor, and
+    /// `each` gets `/proc/self/fd/N`: a path to the pinned item itself, whatever is under its
+    /// name by then. Left as they are: symbolic links and special files, a file with a second
+    /// name (a hard link can lead to a file outside the folder), and what is deeper than
+    /// `MAX_DEPTH`.
     fn walk(path: &Path, each: &mut dyn FnMut(&Path, bool) -> Result<()>) -> Result<()> {
-        let metadata = fs::symlink_metadata(path).with_context(|| format!("stat {}", path.display()))?;
-        if metadata.file_type().is_symlink() {
+        let item = pin(None, path).with_context(|| format!("open {}", path.display()))?;
+        walk_pinned(&item, path, 0, each)
+    }
+
+    fn walk_pinned(item: &OwnedFd, shown: &Path, depth: usize, each: &mut dyn FnMut(&Path, bool) -> Result<()>) -> Result<()> {
+        let stat = fstat(item).with_context(|| format!("stat {}", shown.display()))?;
+        let kind = SFlag::from_bits_truncate(stat.st_mode) & SFlag::S_IFMT;
+        let is_dir = kind == SFlag::S_IFDIR;
+        if !is_dir && (kind != SFlag::S_IFREG || stat.st_nlink != 1) {
             return Ok(());
         }
-        let is_dir = metadata.is_dir();
-        each(path, is_dir)?;
-        if is_dir {
-            for entry in fs::read_dir(path).with_context(|| format!("read {}", path.display()))? {
-                walk(&entry?.path(), each)?;
+        let through = PathBuf::from(format!("/proc/self/fd/{}", item.as_raw_fd()));
+        each(&through, is_dir).with_context(|| format!("set the permissions of {} through /proc/self/fd", shown.display()))?;
+        if !is_dir {
+            return Ok(());
+        }
+        if depth == MAX_DEPTH {
+            tracing::warn!("{} is nested too deeply: the permissions of what it holds are not set", shown.display());
+            return Ok(());
+        }
+        for entry in fs::read_dir(&through).with_context(|| format!("read {}", shown.display()))? {
+            let name = entry.with_context(|| format!("read {}", shown.display()))?.file_name();
+            match pin(Some(item), Path::new(&name)) {
+                Ok(child) => walk_pinned(&child, &shown.join(&name), depth + 1, each)?,
+                // Deleted since the folder was listed.
+                Err(Errno::ENOENT) => {}
+                Err(err) => return Err(err).with_context(|| format!("open {}", shown.join(&name).display())),
             }
         }
         Ok(())
@@ -408,8 +451,49 @@ mod imp {
                     accounts.iter().map(|(account, _)| AclEntry::allow_user(&account.0.to_string(), all, Flag::DEFAULT)),
                 );
             }
-            exacl::setfacl(&[item], &entries, AclOption::empty())
-                .with_context(|| format!("the file system of {} does not accept POSIX ACLs", item.display()))
+            exacl::setfacl(&[item], &entries, AclOption::empty()).context("the file system does not accept POSIX ACLs")
         })
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use std::os::unix::fs::symlink;
+
+        use super::*;
+
+        fn mode(path: &Path) -> u32 {
+            fs::metadata(path).unwrap().permissions().mode() & 0o777
+        }
+
+        #[test]
+        fn the_walk_changes_what_it_opened_and_follows_no_link() {
+            let root = std::env::temp_dir().join(format!("alyvix-acl-test-{}", uuid::Uuid::new_v4().simple()));
+            let (outside, folder) = (root.join("outside"), root.join("folder"));
+            fs::create_dir_all(&outside).unwrap();
+            fs::create_dir_all(folder.join("sub")).unwrap();
+            for file in [outside.join("secret"), outside.join("twice"), folder.join("sub").join("file")] {
+                fs::write(&file, "text").unwrap();
+                fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
+            }
+            fs::set_permissions(&outside, fs::Permissions::from_mode(0o700)).unwrap();
+            symlink(outside.join("secret"), folder.join("link")).unwrap();
+            symlink(&outside, folder.join("sub").join("folder-link")).unwrap();
+            fs::hard_link(outside.join("twice"), folder.join("second-name")).unwrap();
+
+            let mut seen = Vec::new();
+            walk(&folder, &mut |item, is_dir| {
+                seen.push((fs::read_link(item)?, is_dir));
+                fs::set_permissions(item, fs::Permissions::from_mode(if is_dir { 0o750 } else { 0o640 }))?;
+                Ok(())
+            })
+            .unwrap();
+
+            let folder = folder.canonicalize().unwrap();
+            seen.sort();
+            assert_eq!(seen, [(folder.clone(), true), (folder.join("sub"), true), (folder.join("sub").join("file"), false)]);
+            assert_eq!((mode(&folder), mode(&folder.join("sub").join("file"))), (0o750, 0o640));
+            assert_eq!((mode(&outside), mode(&outside.join("secret")), mode(&outside.join("twice"))), (0o700, 0o600, 0o600));
+            fs::remove_dir_all(&root).unwrap();
+        }
     }
 }

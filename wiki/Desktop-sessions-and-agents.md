@@ -79,7 +79,9 @@ cmd.exe /c start "" /min "<python_home>\python.exe" "<installation>\alyvix_clien
 **Linux:** the file `~/.config/autostart/alyvix_client.desktop` of the user, marked with
 `X-Alyvix-Client=true`, which the desktop starts at a graphical logon. It runs
 `<python_home>/python3` (or `/usr/bin/python3`) with the same arguments. The orchestrator removes
-its entries from the other local users of `/etc/passwd`.
+its entries from the other local users of `/etc/passwd`. `~/.config` and `~/.config/autostart`
+have to be plain folders: when one of them is a symbolic link, the orchestrator does not write
+the entry and its log says which name to change into a folder.
 
 The orchestrator rewrites the tasks at its start, so a new `python_home` applies after a restart.
 

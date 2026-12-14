@@ -242,7 +242,11 @@ and what was tried. Measures bodies may be up to 1 GiB (screenshots).
 
 The agent (`alyvix_client.py`) runs in the desktop of its account, started at logon by the
 orchestrator's logon task (Windows Task Scheduler, interactive token, no stored password) or XDG
-autostart entry (Linux). Its command line carries no secret:
+autostart entry (Linux). On Linux the orchestrator is root and the home belongs to the agent
+account, so the entry is written with the file system identity of that account (`setfsuid`,
+`setfsgid`) and through folders opened one name at a time without following a link: a link that
+the account puts in the place of `.config`, of `autostart` or of the entry cannot send the write
+to another file. Its command line carries no secret:
 
 ```
 alyvix_client.py --orchestrator-port 7443 --ca-cert <data>/certs/internal/ca.crt --log-level error
@@ -520,6 +524,13 @@ can list `test_case_path` or `tenants`.*
     with a POSIX ACL entry `user:<uid>:rwx` per agent account on the folder and its content, the same
     entries as **default** ACL on every folder (new files get them), and an explicit mask `rwx`
     (`cp` would otherwise overwrite it).
+  - Linux, links: the agents can write in a tenant folder while the orchestrator sets its
+    permissions as root. So the orchestrator never changes an item by its name: it opens the item
+    without following a link (`O_PATH | O_NOFOLLOW`), reads its kind from that descriptor and
+    changes it through `/proc/self/fd/<n>`, which leads to the opened item whatever is under its
+    name by then. Symbolic links and special files are left as they are. So is a file with more
+    than one name: a hard link may lead to a file outside the folder. Folders are followed for 64
+    levels; what is deeper keeps its permissions and a warning is logged. `/proc` must be mounted.
 - **When the sync runs**: at the orchestrator's start, after every change of agents or tenants
   notified by the web server, and every 10 minutes.
 - **Fail closed**: when the permissions of a folder cannot be set (for example a file system without

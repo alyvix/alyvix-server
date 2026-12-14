@@ -159,6 +159,11 @@ examples describes the keyboard behaviour in detail.
 | Command | `cmd.exe /c start "" /min "<python_home>\python.exe" "<script>"` | `"<python_home>/python3" "<script>"` |
 | Working directory | folder of the script | folder of the script |
 
+On Linux `~/.config` and `~/.config/autostart` have to be plain folders: when one of them is a
+symbolic link the entry is not written, and the log of the orchestrator says which name to change
+into a folder. The entry of an account that is no longer an agent is deleted only when it is a
+plain file that carries `X-Alyvix-Client=true`.
+
 The tasks are checked every 5 seconds: missing ones are created, others deleted. The first pass
 after startup rewrites all of them, so a new `system.python_home` takes effect at the next restart.
 On Linux only the accounts of `/etc/passwd` are scanned for stale entries.
