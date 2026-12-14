@@ -71,6 +71,15 @@ Built with:
     </StandardDirectory>
 
     <Feature Id="Server" Title="Alyvix Server" Level="1">
+      <!-- The services run as the system account from this folder. A folder that the
+           administrator chose outside Program Files would take the permissions of its parent,
+           which often lets every user write: so the folder gets its own, before any file is
+           copied (system and Administrators: all; Users: read and run), and its files take them. -->
+      <Component Id="ProgramFolderPermissions" Directory="INSTALLFOLDER" Guid="0B87AA93-F3B2-436C-A3BC-CD38972FA880" KeyPath="yes">
+        <CreateFolder>
+          <PermissionEx Sddl="D:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;BU)" />
+        </CreateFolder>
+      </Component>
       <Component Id="ServerExecutable" Directory="ServerFolder">
         <File Id="ServerExe" Source="$(BinDir)\alyvix-server.exe" KeyPath="yes" />
         <!-- For the next version and for a change: where this one is, and what it is. -->

@@ -505,8 +505,36 @@ mod windows_services {
         Ok(command_line(&std::env::current_exe().context("resolve the path of the executable")?))
     }
 
+    /// The services run as the system account from the folder of this program. Nobody but the
+    /// administrators and the system may be able to change the folder or anything it holds:
+    /// who can, can run a program of their own as the system.
+    fn check_program_folder(executable: &Path) -> Result<()> {
+        let mut pending = vec![executable.parent().context("the executable has no folder")?.to_path_buf()];
+        while let Some(path) = pending.pop() {
+            let others = others_who_can_change(&path).with_context(|| format!("check who can change {}", path.display()))?;
+            if !others.is_empty() {
+                bail!(
+                    "{} can be changed by {}. The services run as the system account from the folder of this program, \
+                     so only the Administrators and the system may be able to change it and what it holds. Put the \
+                     server into a folder that only administrators can change (the installer makes one), or take \
+                     the rights of the others away from this one, then run the command again.",
+                    path.display(),
+                    others.join(", ")
+                );
+            }
+            // A link is not followed: what it names is not a part of the folder.
+            if std::fs::symlink_metadata(&path).is_ok_and(|metadata| metadata.is_dir()) {
+                for entry in std::fs::read_dir(&path).with_context(|| format!("read {}", path.display()))? {
+                    pending.push(entry.with_context(|| format!("read {}", path.display()))?.path());
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub fn install_services() -> anyhow::Result<()> {
         require_admin("--install-service")?;
+        check_program_folder(&std::env::current_exe().context("resolve the path of the executable")?)?;
         let command = service_command()?;
         let manager = manager()?;
         // First the task, or it starts the old service again.
@@ -651,7 +679,7 @@ mod windows_services {
     mod tests {
         use std::path::{Path, PathBuf};
 
-        use super::{command_line, others_who_can_change, runner_settings};
+        use super::{check_program_folder, command_line, others_who_can_change, runner_settings};
 
         #[test]
         fn a_service_starts_the_executable_without_arguments() {
@@ -719,6 +747,18 @@ mod windows_services {
             let others = others_who_can_change(&folder);
             std::fs::remove_dir_all(&folder).unwrap();
             assert!(!others.unwrap().is_empty());
+        }
+
+        #[test]
+        fn the_services_are_installed_only_from_a_folder_that_nobody_else_changes() {
+            // A small folder of Windows: only the system and the administrators change it.
+            let hosts = PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join(r"System32\drivers\etc\hosts");
+            check_program_folder(&hosts).unwrap();
+            // A folder of the user of the test, as one unpacked outside an elevated prompt.
+            let (folder, _) = settings_file("");
+            let refused = check_program_folder(&folder.join("alyvix-server.exe")).map_err(|error| format!("{error:#}"));
+            std::fs::remove_dir_all(&folder).unwrap();
+            assert!(refused.unwrap_err().contains("can be changed by"));
         }
 
         #[test]

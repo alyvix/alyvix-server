@@ -140,6 +140,14 @@ try {
     }
     if (Select-String -Path $agent -SimpleMatch 'an older agent' -Quiet) { throw 'the installation kept the agent that was in the folder' }
     Ok 'the program, the agent and the keys of the license service are installed, and the older agent is replaced'
+    $permissions = Get-Acl $home_folder
+    $changing = [System.Security.AccessControl.FileSystemRights]'Write, Delete, DeleteSubdirectoriesAndFiles, ChangePermissions, TakeOwnership'
+    $others = $permissions.Access | Where-Object {
+        $_.AccessControlType -eq 'Allow' -and $_.IdentityReference.Value -notin 'NT AUTHORITY\SYSTEM', 'BUILTIN\Administrators' -and
+        ($_.FileSystemRights -band $changing)
+    }
+    if (-not $permissions.AreAccessRulesProtected -or $others) { throw "others can change the program folder: $($permissions.Sddl)" }
+    Ok 'only the system and the administrators can change the program folder'
     Wait-ForApi 8443 'after the installation'
     Assert-Running
     $owner = Invoke-CimMethod -InputObject (Get-CimInstance Win32_Process -Filter "ProcessId=$(Get-ServiceProcess 'AlyvixWebServer')") -MethodName GetOwner

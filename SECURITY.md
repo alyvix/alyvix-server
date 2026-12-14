@@ -645,6 +645,14 @@ installed with it.
   repository (`packaging/windows/actions`), packed inside the `.msi`. It starts no program but
   the `alyvix-server.exe` that the same package installed, in a folder that only administrators
   can change.
+- **The program folder is closed before any file is copied.** The services run as the system
+  account from it, and a folder chosen outside Program Files would take the permissions of its
+  parent, which often lets every user write. The installer gives the folder its own (system and
+  Administrators: all; Users: read and run), and the files take them. `--install-service`
+  checks the folder of the executable and everything in it, and refuses to install the services
+  when an account other than the system and the Administrators can change any of it: it names
+  the item and the accounts. Not checked: the folders above it. A parent folder in which other
+  users have full control lets them rename the program folder.
 - The installer keeps its folder and its role under `HKLM\SOFTWARE\Alyvix\Server\Installer`
   (no secret); a removal deletes them.
 - **The package is not signed yet.** Check where it comes from before you run it.

@@ -88,7 +88,7 @@ role and the password) the `Setup` key holds its current value under the same na
 
 | Property | Key of `config.json` | Notes |
 | --- | --- | --- |
-| `INSTALLFOLDER` | – | Default `C:\Program Files\Alyvix`. The executable goes to `server\`, the agent to `alyvix_client\` |
+| `INSTALLFOLDER` | – | Default `C:\Program Files\Alyvix`. The executable goes to `server\`, the agent to `alyvix_client\`. The installer sets the permissions of the folder (system and Administrators: all; Users: read and run), wherever it is |
 | `INSTALL_ROLE` | – | `server` (default) or `runner`. A runner machine gets the files only; its service is set up with `--install-runner-service` |
 | `DB_HOST`, `DB_PORT`, `DB_NAME` | `server.database.host`, `.port`, `.name` | |
 | `DB_USERNAME` | `server.database.username` | Required at a first installation |
