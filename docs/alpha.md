@@ -2349,7 +2349,8 @@ flowchart TB
 ```
 
 _`Endpoint::serve`, `Endpoint::caller` and `Endpoint::prepare`. Everything up to `hello` must
-happen in ten seconds, and at most 64 callers can be in that part at the same time.
+happen in ten seconds, and at most 64 callers can be in that part at the same time, 16 of
+them from one address.
 The preparation has no such limit: each list may take the time limit of an installation (31
 minutes) and ten seconds more._
 

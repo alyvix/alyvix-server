@@ -14,6 +14,7 @@
 //!   of the pool until a run takes it or it ends.
 
 use std::collections::HashMap;
+use std::net::IpAddr;
 use std::path::PathBuf;
 use std::fmt::Arguments;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -25,7 +26,7 @@ use sea_orm::DatabaseConnection;
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncBufRead, AsyncWrite, BufReader};
 use tokio::net::TcpListener;
-use tokio::sync::{Semaphore, oneshot};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot};
 use tokio_rustls::TlsAcceptor;
 use tokio_util::sync::CancellationToken;
 
@@ -44,6 +45,9 @@ const HEARTBEAT: Duration = Duration::from_secs(15);
 const ANSWER_WAIT: Duration = Duration::from_secs(10);
 /// Callers that did not say who they are yet, at the same time. More are not accepted.
 const PENDING_CALLERS: usize = 64;
+/// How many of them may come from one address: one machine that opens connections and says
+/// nothing cannot keep the runners of the others out.
+const PENDING_PER_ADDRESS: usize = PENDING_CALLERS / 4;
 /// The pause after an accept that failed: a failure that stays, such as no file handle left,
 /// would turn the loop into a busy one.
 const ACCEPT_PAUSE: Duration = Duration::from_millis(100);
@@ -78,9 +82,57 @@ pub struct Endpoint {
     /// One token for each runner with a connection; cancelled when the runner is revoked or
     /// changed.
     connected: Mutex<HashMap<i64, CancellationToken>>,
-    pending: Arc<Semaphore>,
+    pending: WaitingPlaces,
     /// The callers that were turned away since the count was last written in the log.
     refusals: AtomicU64,
+}
+
+/// The places of the callers that did not say who they are yet.
+struct WaitingPlaces {
+    all: Arc<Semaphore>,
+    /// How many of them each address holds.
+    by_address: Arc<Mutex<HashMap<IpAddr, usize>>>,
+}
+
+impl Default for WaitingPlaces {
+    fn default() -> Self {
+        Self { all: Arc::new(Semaphore::new(PENDING_CALLERS)), by_address: Arc::default() }
+    }
+}
+
+impl WaitingPlaces {
+    /// A place for one more caller. None when every place is taken, or when the address of the
+    /// caller already holds its share of them.
+    fn take(&self, address: IpAddr) -> Option<Waiting> {
+        let place = Arc::clone(&self.all).try_acquire_owned().ok()?;
+        let mut counts = self.by_address.lock().unwrap_or_else(PoisonError::into_inner);
+        let held = counts.get(&address).copied().unwrap_or(0);
+        if held >= PENDING_PER_ADDRESS {
+            return None;
+        }
+        counts.insert(address, held + 1);
+        Some(Waiting { _place: place, address, by_address: Arc::clone(&self.by_address) })
+    }
+}
+
+/// The place of one caller: one of all the places, and one of the places of its address. Both
+/// are free again when the value is dropped.
+struct Waiting {
+    _place: OwnedSemaphorePermit,
+    address: IpAddr,
+    by_address: Arc<Mutex<HashMap<IpAddr, usize>>>,
+}
+
+impl Drop for Waiting {
+    fn drop(&mut self) {
+        let mut counts = self.by_address.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(count) = counts.get_mut(&self.address) {
+            *count -= 1;
+            if *count == 0 {
+                counts.remove(&self.address);
+            }
+        }
+    }
 }
 
 fn certificate_message(certificate: RunnerCertificate) -> Certificate {
@@ -105,7 +157,7 @@ impl Endpoint {
             report_max_bytes,
             heartbeat,
             connected: Mutex::new(HashMap::new()),
-            pending: Arc::new(Semaphore::new(PENDING_CALLERS)),
+            pending: WaitingPlaces::default(),
             refusals: AtomicU64::new(0),
         })
     }
@@ -149,7 +201,7 @@ impl Endpoint {
                 }
             };
             // Too many callers that are still unknown: this one is closed at once.
-            let Ok(permit) = Arc::clone(&self.pending).try_acquire_owned() else {
+            let Some(permit) = self.pending.take(address.ip()) else {
                 self.refuse(format_args!("Too many callers of the runner endpoint did not say who they are yet: {address} was closed"));
                 continue;
             };
@@ -199,7 +251,7 @@ impl Endpoint {
         }
     }
 
-    async fn caller<R, W>(&self, fingerprint: Option<Vec<u8>>, mut reader: R, mut writer: W, permit: tokio::sync::OwnedSemaphorePermit, address: String)
+    async fn caller<R, W>(&self, fingerprint: Option<Vec<u8>>, mut reader: R, mut writer: W, permit: Waiting, address: String)
     where
         R: AsyncBufRead + Unpin,
         W: AsyncWrite + Unpin,
@@ -409,5 +461,28 @@ impl Endpoint {
                 false
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::Ipv4Addr;
+
+    use super::*;
+
+    #[test]
+    fn one_address_cannot_take_every_place_of_the_unknown_callers() {
+        let places = WaitingPlaces::default();
+        let (noisy, other) = (IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)), IpAddr::V4(Ipv4Addr::new(192, 0, 2, 2)));
+        let mut held: Vec<Waiting> = (0..PENDING_PER_ADDRESS).map(|_| places.take(noisy).unwrap()).collect();
+        assert!(places.take(noisy).is_none());
+        // The refused caller took no place away from the others.
+        assert_eq!(places.all.available_permits(), PENDING_CALLERS - PENDING_PER_ADDRESS);
+        assert!(places.take(other).is_some());
+        held.pop();
+        assert!(places.take(noisy).is_some());
+        drop(held);
+        assert!(places.by_address.lock().unwrap().is_empty());
+        assert_eq!(places.all.available_permits(), PENDING_CALLERS);
     }
 }
