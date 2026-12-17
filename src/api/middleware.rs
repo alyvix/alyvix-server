@@ -4,15 +4,17 @@
 //! CORS, request id and access log, `OPTIONS` answers, deprecated API versions and authentication.
 
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use axum::Json;
+use axum::body::{Body, HttpBody};
 use axum::extract::{Request, State};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use chrono::Utc;
 use serde_json::json;
+use tokio::sync::{Semaphore, SemaphorePermit};
 
 use crate::alpha::api::PREFIX as ALPHA_PREFIX;
 use crate::alpha::repositories::tokens;
@@ -22,6 +24,15 @@ use crate::state::AppState;
 use crate::version::API_DEPRECATED;
 
 const REQUEST_ID_HEADER: &str = "x-request-id";
+/// A body over this size, or of a size that the request does not state, is a large one.
+const LARGE_BODY: u64 = 1024 * 1024;
+/// How many large bodies the server reads at once. A body is held whole in memory, up to the
+/// limit of its route, so without this a few callers could take all the memory of the server.
+static LARGE_BODIES: Semaphore = Semaphore::const_new(8);
+/// How long a request waits for its turn before the answer is 503.
+pub const TURN_WAIT: Duration = Duration::from_secs(30);
+/// What the 503 says in `Retry-After`, in seconds.
+const TURN_RETRY_AFTER: &str = "30";
 
 /// Every method is allowed; the list is sent back to the preflight requests.
 const CORS_METHODS: [&str; 8] = ["DELETE", "GET", "HEAD", "OPTIONS", "PATCH", "POST", "PUT", "QUERY"];
@@ -124,6 +135,33 @@ pub async fn cors(request: Request, next: Next) -> Response {
     }
     vary_on_origin(headers);
     response
+}
+
+/// The turn of a request among those that take much memory, or nothing when the wait is over.
+/// The turn ends when the answer drops it.
+pub async fn turn(queue: &'static Semaphore, wait: Duration) -> Option<SemaphorePermit<'static>> {
+    tokio::time::timeout(wait, queue.acquire()).await.ok()?.ok()
+}
+
+fn is_large(body: &Body) -> bool {
+    body.size_hint().upper().is_none_or(|size| size > LARGE_BODY)
+}
+
+/// Lets only a few requests with a large body through at once; the others wait for a turn, and
+/// get a 503 with `Retry-After` when none comes. It runs after the authentication, so only a
+/// known caller takes a turn.
+pub async fn large_bodies(request: Request, next: Next) -> Response {
+    if !is_large(request.body()) {
+        return next.run(request).await;
+    }
+    match turn(&LARGE_BODIES, TURN_WAIT).await {
+        Some(_turn) => next.run(request).await,
+        None => {
+            let mut response = AppError::http(StatusCode::SERVICE_UNAVAILABLE).into_response();
+            response.headers_mut().insert(header::RETRY_AFTER, HeaderValue::from_static(TURN_RETRY_AFTER));
+            response
+        }
+    }
 }
 
 /// The id of a request, also sent in the header `x-request-id`. The middleware of the request
@@ -236,9 +274,33 @@ pub async fn authenticate(State(state): State<AppState>, mut request: Request, n
 
 #[cfg(test)]
 mod tests {
-    use axum::http::Method;
+    use std::time::Duration;
 
-    use super::{in_new_api, is_deprecated, is_public};
+    use axum::body::{Body, Bytes};
+    use axum::http::Method;
+    use tokio::sync::Semaphore;
+
+    use super::{LARGE_BODY, in_new_api, is_deprecated, is_large, is_public, turn};
+
+    #[test]
+    fn a_body_is_large_over_the_size_or_when_its_size_is_not_stated() {
+        let size = usize::try_from(LARGE_BODY).unwrap();
+        assert!(!is_large(&Body::empty()));
+        assert!(!is_large(&Body::from(vec![0_u8; size])));
+        assert!(is_large(&Body::from(vec![0_u8; size + 1])));
+        assert!(is_large(&Body::from_stream(futures_util::stream::empty::<std::io::Result<Bytes>>())));
+    }
+
+    #[tokio::test]
+    async fn a_request_waits_for_its_turn_and_gives_up_when_none_comes() {
+        static QUEUE: Semaphore = Semaphore::const_new(1);
+        let wait = Duration::from_millis(50);
+        let first = turn(&QUEUE, wait).await;
+        assert!(first.is_some());
+        assert!(turn(&QUEUE, wait).await.is_none());
+        drop(first);
+        assert!(turn(&QUEUE, wait).await.is_some());
+    }
 
     #[test]
     fn only_the_way_to_sign_in_of_the_new_api_takes_no_token() {

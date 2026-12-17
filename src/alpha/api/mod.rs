@@ -23,15 +23,26 @@ mod tokens;
 use axum::Router;
 use axum::extract::DefaultBodyLimit;
 use axum::routing::{delete, get, post, put};
+use tokio::sync::{Semaphore, SemaphorePermit};
 use utoipa::OpenApi;
 
+use self::error::{ApiError, ApiResult};
 pub use self::error::structured as structured_errors;
 use crate::alpha::repositories::files::FILE_MAX_BYTES;
 use crate::alpha::runs::run::REPORT_MAX_BYTES;
+use crate::api::{TURN_WAIT, turn};
 use crate::state::AppState;
 
 /// Where the routes are mounted. When the product is final they become the next stable version.
 pub const PREFIX: &str = "/alpha/v1";
+/// How many uploaded archives the routes unpack at once. An unpacked archive is held in memory
+/// up to the limits of its kind, however small its file is.
+static UNPACKING: Semaphore = Semaphore::const_new(4);
+
+/// The turn to unpack an uploaded archive, kept as long as what was unpacked is in memory.
+async fn unpacking_turn() -> ApiResult<SemaphorePermit<'static>> {
+    turn(&UNPACKING, TURN_WAIT).await.ok_or_else(ApiError::busy)
+}
 
 #[derive(OpenApi)]
 #[openapi(paths(

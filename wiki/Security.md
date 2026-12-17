@@ -37,6 +37,11 @@ memory, the database password and its own client certificate.
 
 On Linux, set `security_layer=tls` in `/etc/xrdp/xrdp.ini` so that RDP is encrypted with TLS.
 
+The web server speaks HTTP/1.1. It closes a connection that sends nothing, or does not finish
+the headers of a request, within 30 seconds. It reads at most 8 large bodies (over 1 MiB) and
+unpacks at most 4 uploaded test case or report files at the same time; the other uploads wait
+up to 30 seconds and then get the answer 503, which says to try again.
+
 ## Secrets store
 
 - Every secret is in the store of the orchestrator: `secrets/` of the state folder, one file for

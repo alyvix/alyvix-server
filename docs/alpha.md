@@ -267,6 +267,7 @@ _Where an error of `/alpha/v1` gets its body. The route does not know the reques
 | `if_match_missing` | 428 | See [Saving a new head](#saving-a-new-head) |
 | `internal_error` | 500 | Anything else; the details are in the log |
 | `queue_full` | 503 | See [Schedules in the API](#schedules-in-the-api) |
+| `server_busy` | 503 | Too many large bodies, or too many uploaded files to unpack, at the same time: the request waited 30 seconds for its turn. Send it again |
 
 ## Test cases in the API
 

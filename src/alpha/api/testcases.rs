@@ -63,6 +63,7 @@ fn name_or_id_taken(error: DbErr) -> ApiError {
 
 /// Reads a test case file on the blocking pool: its id and what a revision stores of it.
 async fn read_archive(bytes: Bytes) -> ApiResult<(Uuid, NewRevision)> {
+    let _turn = super::unpacking_turn().await?;
     let (manifest, definition) = tokio::task::spawn_blocking(move || report::read_testcase(&bytes, &LIMITS)).await?.map_err(|invalid| ApiError::invalid("archive_invalid", invalid.to_string()))?;
     let new = NewRevision {
         logic_sha256: manifest.logic_sha256.0,

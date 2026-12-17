@@ -229,6 +229,8 @@ async fn report_of(db: &DatabaseConnection, tenant_id: i32, run_id: Uuid) -> Api
 /// for a run that the tenant has already, so that a pipeline may send a report again.
 async fn upload(db: &DatabaseConnection, tenant_id: i32, server_id: &str, bytes: Bytes, now: DateTime<Utc>) -> ApiResult<(StatusCode, RunUploaded)> {
     let limits = Limits { max_archive_bytes: REPORT_MAX_BYTES, ..Limits::default() };
+    // Kept to the end: the pictures of the report stay in memory until they are stored.
+    let _turn = super::unpacking_turn().await?;
     let report = tokio::task::spawn_blocking(move || report::read(&bytes, &limits)).await?.map_err(|invalid| ApiError::invalid(REPORT_INVALID, invalid.to_string()))?;
     let run_id = report.manifest.run_id;
     // An upload never makes a test case. One code for a test case of another tenant and for one

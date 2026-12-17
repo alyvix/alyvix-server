@@ -8,6 +8,9 @@
 //! password and the client certificate for the calls to the agents, after checking its account
 //! and its executable; every other secret it receives through the API it forwards to the
 //! orchestrator and forgets.
+//!
+//! It speaks HTTP/1.1 only, as the servers before it did, and closes a connection that takes
+//! more than [`HEADERS_WAIT`] to send the headers of a request ([`closing_silent_clients`]).
 
 pub mod orchestrator;
 
@@ -17,8 +20,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
-use axum_server::Handle;
 use axum_server::tls_rustls::RustlsConfig;
+use axum_server::{Address, Handle, Server};
+use hyper_util::rt::TokioTimer;
 use sea_orm::DatabaseConnection;
 use tokio_util::sync::CancellationToken;
 
@@ -38,6 +42,20 @@ use orchestrator::OrchestratorClient;
 const GRACEFUL_SHUTDOWN: Duration = Duration::from_secs(10);
 const CERT_FILE: &str = "cert.crt";
 const KEY_FILE: &str = "cert.key";
+/// How long a client may take to send the headers of a request, the first one and each one
+/// after it on the same connection.
+const HEADERS_WAIT: Duration = Duration::from_secs(30);
+const HTTP_1_1: &[u8] = b"http/1.1";
+
+/// The server with HTTP/1.1 only and a time limit for the headers of a request. Without them a
+/// client that opens a connection and sends nothing keeps it for ever: the server would wait
+/// without a limit for the first bytes, which say the version of the protocol, and then for
+/// the headers.
+fn closing_silent_clients<A: Address, Acceptor>(server: Server<A, Acceptor>, wait: Duration) -> Server<A, Acceptor> {
+    let mut server = server.http1_only();
+    server.http_builder().http1().timer(TokioTimer::new()).header_read_timeout(wait);
+    server
+}
 
 /// The CA-signed web server certificate, or the self-signed one when it is missing.
 fn tls_files(paths: &Paths) -> Result<(PathBuf, PathBuf)> {
@@ -135,6 +153,10 @@ pub async fn run(overrides: Overrides, on_ready: Option<Box<dyn FnOnce() + Send>
     let tls = RustlsConfig::from_pem_file(&cert_file, &key_file)
         .await
         .with_context(|| format!("load {}", cert_file.display()))?;
+    // A client must not agree on HTTP/2 in the handshake: the server does not speak it.
+    let mut tls_config = (*tls.get_inner()).clone();
+    tls_config.alpn_protocols = vec![HTTP_1_1.to_vec()];
+    let tls = RustlsConfig::from_config(Arc::new(tls_config));
     let identity = Leaf { certificate_pem: registration.certificate_pem, key_pem: SecretString::new(registration.key_pem) };
     // The orchestrator made the id before it let the web server register.
     let server_id = if settings.alpha.enabled {
@@ -189,12 +211,43 @@ pub async fn run(overrides: Overrides, on_ready: Option<Box<dyn FnOnce() + Send>
         });
     }
     tracing::info!("Alyvix Web Server {SERVER_VERSION} listening on port {port} (certificate {})", cert_file.display());
-    let served = axum_server::bind_rustls(address, tls)
-        .handle(handle)
+    let served = closing_silent_clients(axum_server::bind_rustls(address, tls).handle(handle), HEADERS_WAIT)
         .serve(api::app(state).into_make_service_with_connect_info::<SocketAddr>())
         .await
         .with_context(|| format!("serve on port {port}"));
     tracing::debug!("Alyvix Web Server stopped");
     log.detach_database().await;
     served
+}
+
+#[cfg(test)]
+mod tests {
+    use axum::Router;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpStream;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn a_client_that_does_not_send_its_headers_is_closed() {
+        let handle = Handle::new();
+        let server = closing_silent_clients(axum_server::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))).handle(handle.clone()), Duration::from_millis(200));
+        let serving = tokio::spawn(server.serve(Router::new().into_make_service()));
+        let address = handle.listening().await.unwrap();
+        // Nothing at all, and headers that never end.
+        for sent in [&b""[..], b"GET / HTTP/1.1\r\nHost: x\r\n"] {
+            let mut client = TcpStream::connect(address).await.unwrap();
+            client.write_all(sent).await.unwrap();
+            let closed = tokio::time::timeout(Duration::from_secs(10), client.read_to_end(&mut Vec::new())).await;
+            assert!(closed.is_ok(), "the connection stays open after {sent:?}");
+        }
+        // A whole request is answered.
+        let mut client = TcpStream::connect(address).await.unwrap();
+        client.write_all(b"GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n").await.unwrap();
+        let mut answer = Vec::new();
+        client.read_to_end(&mut answer).await.unwrap();
+        assert!(answer.starts_with(b"HTTP/1.1 404"), "{}", String::from_utf8_lossy(&answer));
+        handle.shutdown();
+        serving.await.unwrap().unwrap();
+    }
 }

@@ -12,7 +12,7 @@ mod sessions;
 mod testcases;
 mod versions;
 
-pub use middleware::RequestId;
+pub use middleware::{RequestId, TURN_WAIT, turn};
 
 use axum::Router;
 use axum::extract::DefaultBodyLimit;
@@ -147,6 +147,8 @@ pub fn app(state: AppState) -> Router {
     router = router
         .fallback(not_found)
         .method_not_allowed_fallback(method_not_allowed)
+        // Inside the authentication: a caller without a token takes no turn.
+        .layer(axum::middleware::from_fn(middleware::large_bodies))
         .layer(axum::middleware::from_fn_with_state(state.clone(), middleware::authenticate));
     if with_alpha {
         // Outside the authentication, so that its answers get the errors of `/alpha/v1` too.

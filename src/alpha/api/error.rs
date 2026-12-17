@@ -31,6 +31,7 @@ use crate::error::CallerNotAllowed;
 const LEGACY_BODY_MAX: usize = 64 * 1024;
 const NOT_FOUND: &str = "Nothing was found at this address for the tenant.";
 const INTERNAL: &str = "The server could not complete the request. Give the request id to support.";
+const BUSY: &str = "The server is handling too many large uploads at this moment. Try again in a minute.";
 const FORBIDDEN: &str = "Your role on this server, or the tenants you belong to, do not allow this request. Ask the administrator of the server.";
 
 /// An error of a route of `/alpha/v1`.
@@ -70,6 +71,11 @@ impl ApiError {
         Self { details: Some(details), ..self }
     }
 
+    /// 503: the request found no turn among those that take much memory.
+    pub fn busy() -> Self {
+        Self::new(StatusCode::SERVICE_UNAVAILABLE, "server_busy", BUSY)
+    }
+
     fn internal(logged: String) -> Self {
         Self { logged: Some(logged), ..Self::new(StatusCode::INTERNAL_SERVER_ERROR, "internal_error", INTERNAL) }
     }
@@ -83,6 +89,7 @@ impl ApiError {
             StatusCode::METHOD_NOT_ALLOWED => ("method_not_allowed", "This address does not take this method."),
             StatusCode::PAYLOAD_TOO_LARGE => ("too_large", "The body of the request is too large."),
             StatusCode::UNPROCESSABLE_ENTITY => ("invalid_request", "The request is not valid: the details say where."),
+            StatusCode::SERVICE_UNAVAILABLE => ("server_busy", BUSY),
             status if status.is_server_error() => ("internal_error", INTERNAL),
             _ => ("refused", "The request was refused."),
         };
@@ -202,6 +209,10 @@ mod tests {
         assert_eq!((status, forbidden["code"].as_str(), forbidden["message"].as_str(), forbidden["request_id"].as_str()), (StatusCode::FORBIDDEN, Some("forbidden"), Some(FORBIDDEN), Some("r7")));
         let (_, internal) = body(finish(AppError::Internal(anyhow::anyhow!("secret path C:\\x")).into_response(), "r5".to_owned()).await).await;
         assert!(internal["code"] == "internal_error" && !internal.to_string().contains("secret"));
+
+        // The request with a large body that found no turn.
+        let (status, busy) = body(finish(AppError::http(StatusCode::SERVICE_UNAVAILABLE).into_response(), "r8".to_owned()).await).await;
+        assert_eq!((status, busy["code"].as_str(), busy["message"].as_str()), (StatusCode::SERVICE_UNAVAILABLE, Some("server_busy"), Some(BUSY)));
 
         // An answer that is not an error keeps its body.
         let fine = finish((StatusCode::OK, "fine").into_response(), "r6".to_owned()).await;

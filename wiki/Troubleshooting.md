@@ -89,6 +89,13 @@ time of the search, and `server.access_log` to `true` to see every request of th
 | Nothing arrives in OpenTelemetry | The server posts to `<endpoint>/v1/traces` and `<endpoint>/v1/metrics`. Check the CA certificate and the authorization header of the channel |
 | Measures of an agent are not sent | The agent has no tenant |
 
+### Uploads
+
+| Message | What to do |
+| --- | --- |
+| 503 `server_busy`: `The server is handling too many large uploads at this moment. Try again in a minute.` | Too many test case files, report files or other large bodies arrived together and this one waited 30 seconds for its turn. Send it again. If it happens often, look in the log for who sends the uploads |
+| 413 `too_large` | The body is over the limit of the route: 64 MiB for a test case file or a report file, 10 MiB for a file of a tenant |
+
 ## Checking tools
 
 | Tool | What it checks |

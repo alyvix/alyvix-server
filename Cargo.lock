@@ -173,6 +173,7 @@ dependencies = [
  "figment",
  "form_urlencoded",
  "futures-util",
+ "hyper-util",
  "indexmap 2.14.2",
  "ironrdp",
  "ironrdp-viewer",

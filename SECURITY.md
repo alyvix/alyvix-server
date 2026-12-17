@@ -172,6 +172,24 @@ sequenceDiagram
 checks it first. It retries every step with a growing delay (1 to 30 seconds), so the start order
 does not matter.*
 
+### Clients that hold the web server busy
+
+What the web server does so that a few clients cannot stop it for the others
+(`src/webserver/mod.rs`, `src/api/middleware.rs`, `src/alpha/api/mod.rs`):
+
+| What a client does | What the web server does |
+| --- | --- |
+| Opens a connection and does not finish the TLS handshake | Closes it after 10 seconds |
+| Sends nothing, or headers that never end, also between two requests of one connection | Closes it after 30 seconds. For this it speaks HTTP/1.1 only, as the servers before it did |
+| Opens many connections | On Linux the service may hold 65536 open files (`LimitNOFILE`), not the 1024 of the default |
+| Sends a body without a valid token | Answers 401 and does not read the body |
+| Sends many large bodies at once (over 1 MiB, or of a size not stated) | Reads 8 at a time; a body is at most 64 MiB. The others wait up to 30 seconds, then get 503 with `Retry-After` (`server_busy` in `/alpha/v1`) |
+| Uploads many test case files or report files at once | Unpacks 4 at a time, because an unpacked file takes up to 256 MiB of memory however small it is. The others wait in the same way |
+
+A caller with a valid token can still take every turn of the large uploads with slow ones, and
+the others then wait or get 503; the requests with a small body are not touched. The log shows
+whose token it is.
+
 ## 5. The orchestrator's internal endpoint
 
 The orchestrator listens only on `127.0.0.1:<orchestrator.port>` (default `7443`), with a
