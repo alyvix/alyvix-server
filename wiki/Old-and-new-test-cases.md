@@ -101,5 +101,5 @@ The two kinds then share the server like this:
   so both kinds can be told apart.
 - **The same retention settings** (`successful_retention_period`, `failed_retention_period`).
 
-A server in containers (shape 2) runs only the new test cases: the desktop jobs do not start in a
-container.
+A server in containers (shape 2) runs only the new test cases: with `alpha.enabled` on (as the
+Compose file and the chart set it), the desktop jobs do not start in a container.

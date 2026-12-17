@@ -172,7 +172,7 @@ Compose mounts three files of the host as secrets. You name them with variables:
 
 | Variable | Content | Owner and mode on the host |
 | --- | --- | --- |
-| `DB_PASSWORD_FILE` | The password of the database user `alyvix`. PostgreSQL takes it at its first start, the orchestrator at every start | root, `0600` or `0400`: the orchestrator refuses any other |
+| `DB_PASSWORD_FILE` | The password of the database user `alyvix`. PostgreSQL takes it at its first start, the orchestrator at every start | root, no right for the group and the others (`0600` or `0400`): the orchestrator refuses any other |
 | `AUTHORITY_FILE` | The certificate of the internal authority of the server, for the runner | readable by user 10001; nobody else may change it |
 | `RUNNER_TOKEN_FILE` | The one-time enrolment token of the runner | user 10001, `0400` |
 
@@ -312,13 +312,15 @@ file into the container.
 
 ## Kubernetes with Helm
 
-The chart `packaging/helm/alyvix` applies the same rules as Compose.
+The chart `packaging/helm/alyvix` applies the same rules as Compose, but the `/tmp` of a runner is
+an `emptyDir` volume on disk, not in memory.
 
 > **The chart has not been installed in a cluster yet.** It is checked with `helm lint` and
 > `helm template` only. Try it in a test cluster first.
 
 It makes one server Deployment with one replica (strategy `Recreate`), its two volumes, a Service
-`<release>-server` with port 8443 (HTTPS) and port 7444 (runners), and one Deployment with one
+`<release>-server` (`<release>-alyvix-server` when the name of the release does not contain
+`alyvix`) with port 8443 (HTTPS) and port 7444 (runners), and one Deployment with one
 replica and one volume for **each runner** of the list `runners`. PostgreSQL is not part of the
 chart: bring your own, with TLS and a certificate that names `server.database.host`.
 

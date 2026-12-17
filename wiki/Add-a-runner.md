@@ -32,9 +32,9 @@ sequenceDiagram
     A->>W: POST /alpha/v1/super-admin/runners (name, tenant_id, location, slots)
     W-->>A: the runner and its enrolment token (shown once, valid 1 hour, works once)
     A->>R: runner.json, ca.crt and the token file, then start the service
+    R->>R: alyvix browsers check, once at each start
     R->>O: TLS 1.3, no certificate yet: enrol (token, certificate request)
     O-->>R: a client certificate valid 30 days, kept in identity.json of state_dir
-    R->>R: alyvix browsers check, once at each start
     R->>O: TLS 1.3 with the client certificate: hello (versions, capabilities, browser sandbox)
     O-->>R: welcome (slots, heartbeat), then the package lists of the tenant
     loop while it runs
@@ -198,7 +198,8 @@ The unit `alyvix-runner.service` runs `alyvix-server --runner` as the system use
 with no capability, `NoNewPrivileges`, its own `/tmp`, a read-only system except
 `/var/lib/alyvix-runner` (mode `0700`), and `UMask=0077`. It restarts 5 seconds after a failure.
 
-1. Install the executable, the user and the unit (on a server of shape 1 only the unit is new):
+1. Install the executable, the user and the unit (on a server of shape 1 installed by hand only the
+   unit is new; the `.deb` and `.rpm` packages already have all three, so skip this step there):
 
    ```bash
    install -D -m 0755 alyvix-server /usr/lib/alyvix/server/alyvix-server
