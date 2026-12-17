@@ -39,6 +39,9 @@ env:
   NFPM_VERSION: 2.49.2
   # sha256 of nfpm_<version>_Linux_x86_64.tar.gz, from checksums.txt of the release.
   NFPM_SHA256: 494554fc9105c0bcea5c5e8e6cb9b4ac155ff5b22f27501c9e9e8d8803ca1c15
+  RUSTUP_VERSION: 1.29.3
+  # sha256 of rustup-init for x86_64-unknown-linux-gnu, from rustup-init.sha256 beside it.
+  RUSTUP_SHA256: b1c8cb14e30889e7e2999e6b69e62d9e9b9ffc0f4df8180564d306d9680e6c55
 
 jobs:
   build:
@@ -99,8 +102,11 @@ jobs:
             https://bitbucket.org/siwuerthphoenix/timeperiod.git siwuerthphoenix-timeperiod
       - name: Install the Rust toolchain
         run: |
-          curl --proto '=https' --tlsv1.2 --fail --silent --show-error https://sh.rustup.rs |
-            sh -s -- -y --no-modify-path --profile minimal --default-toolchain stable
+          curl --proto '=https' --tlsv1.2 --fail --silent --show-error --location --output "$RUNNER_TEMP/rustup-init" \
+            "https://static.rust-lang.org/rustup/archive/$RUSTUP_VERSION/x86_64-unknown-linux-gnu/rustup-init"
+          echo "$RUSTUP_SHA256  $RUNNER_TEMP/rustup-init" | sha256sum --check
+          chmod +x "$RUNNER_TEMP/rustup-init"
+          "$RUNNER_TEMP/rustup-init" -y --no-modify-path --profile minimal --default-toolchain stable
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
       - name: Build the executable
         working-directory: alyvix-server
