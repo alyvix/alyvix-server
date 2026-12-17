@@ -67,7 +67,7 @@ When a settings PUT changes one of the three retention periods, the orchestrator
 
 ### `src/api/sessions.rs`
 
-`/v6/{tenant_name}/sessions`. List, read, create (tenant admin), update, delete (admin), screenshot.
+`/v6/{tenant_name}/sessions`. List, read, create (admin), update, delete (admin), screenshot.
 
 The update can change session fields, the list of enabled test cases (`test_case_list`), and `control`. Domain, username, and tenant cannot be changed. The password only when the caller is an admin. Control details: [scheduler](scheduler.md#the-four-control-values).
 
@@ -102,10 +102,12 @@ In Axum the last `.layer` is the first to see the request. The real order in `sr
 3. **Access log** — `tracing` target `alyvix_server::access`, header `x-request-id`. These lines do **not** go into the `log` table. The console prints them when `server.access_log` is `true`, or when `server.log_level` is `debug`.
 4. **Non-preflight OPTIONS** — answers `{"SUCCESS": true}`.
 5. **Deprecated versions** — the 500 for `/v0` through `/v3`, described above.
-6. **Authentication** — inserts a `Principal` into the extensions, or answers 401/500.
-7. The route. Authorization (role, tenant) is done by the extractors, not by the middleware.
+6. **Errors of `/alpha/v1`** — only with `alpha.enabled`: it gives the answers of those routes their error shape.
+7. **Authentication** — inserts a `Principal` into the extensions, or answers 401/500.
+8. **Large bodies** — a body over 1 MiB, or of a size the request does not state, waits for one of 8 turns; after 30 seconds without one the answer is 503 with `Retry-After: 30`.
+9. The route. Authorization (role, tenant) is done by the extractors, not by the middleware.
 
-Public without a token: `OPTIONS`, `/v6/apidocs`, any path ending in `/openapi.json`, `/static/...`.
+Public without a token: `OPTIONS`, `/v6/apidocs`, any path ending in `/openapi.json`, `/static/...`, and `GET /alpha/v1/sign-in`.
 
 ## JWT
 
@@ -122,7 +124,7 @@ Roles are not a fixed claim. `mapping.json` (`<config>/mapping.json`, `RoleMappi
 - `role.admin`, `role.editor`, `role.viewer`, and `role.uploader` for the new test cases (see `docs/alpha.md`, "Uploading a report"): lists of groups. A group is an AND (every path must match). Groups are in OR. One fully satisfied group is enough.
 - `tenants`: a path whose first result is an array of strings or one string. Those are the tenant names in the token.
 
-A missing file or an invalid JSONPath: the mapping is not loaded, and routes that ask for a role answer 500 (`role mapping not loaded`).
+A missing file or an invalid JSONPath: the mapping is not loaded, and routes that ask for a role answer 500 (the log says `role mapping not loaded`).
 
 Example (it is also the test in `src/auth/mod.rs`): an admin is whoever has `permissions` containing `*`, or both `module/alyvix/*` and the `master` tenant.
 
