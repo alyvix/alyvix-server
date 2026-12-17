@@ -7,9 +7,11 @@
 //! [`gather`] reads the rows of the run, its pictures and its artifacts, within the limit of a
 //! report file; [`write`] puts them together on the blocking pool. The test case is the file of
 //! the revision of the run, so its entries and the manifest come back as they were stored. The
-//! lines of `run.json`, `spans.jsonl` and `values.jsonl` are written from the rows, and the
-//! pictures are encoded again into one store: their pixels are the ones of the run, their bytes
-//! are not. `flow.jsonl`, `log.jsonl` and the files of `artifacts/` are the stored artifacts.
+//! lines of `run.json`, `spans.jsonl` and `values.jsonl` are written from the rows. The frames
+//! of the pictures go back into one store as the database keeps them: no picture is decoded or
+//! encoded here, so a run with hundreds of pictures comes back in the time of a copy, and who
+//! opens the report checks each picture against its hash, as for any store.
+//! `flow.jsonl`, `log.jsonl` and the files of `artifacts/` are the stored artifacts.
 //!
 //! What a stored run does not hold cannot come back: the frames of the store that no span names.
 //! A run stored before the server kept the whole log, the name of the test case and the trigger
@@ -17,7 +19,6 @@
 //! digits come back as numbers.
 
 use std::collections::HashMap;
-use std::collections::hash_map::Entry;
 
 use alyvix_format::{Archive, FORMAT_VERSION, Kind, Limits, ReportManifest};
 use alyvix_imgstore::{Codec, Frame, Picture, StoreWriter, rebuild_chain};
@@ -30,7 +31,7 @@ use uuid::Uuid;
 
 use crate::alpha::entities::enums::{ArtifactKind, BlobCodec, BrowserEngine, Platform, RunExit, RunTrigger, ScreenshotRole, SpanKind, SpanStatus, TimingSource, ValueKind};
 use crate::alpha::ingest::report::ReportTrigger;
-use crate::alpha::repositories::runs::{self, FrameRow, ReportParts, Run, RunArtifact, RunSpan, RunValue, ScreenshotRow};
+use crate::alpha::repositories::runs::{self, DELTAS_MAX, FrameRow, ReportParts, Run, RunArtifact, RunSpan, RunValue, ScreenshotRow};
 use crate::alpha::runs::run::REPORT_MAX_BYTES;
 
 /// The media type of a report file.
@@ -60,8 +61,8 @@ pub struct Gathered {
     parts: ReportParts,
     spans: Vec<RunSpan>,
     shots: Vec<ScreenshotRow>,
-    /// The frames of each picture of the run, its key frame first.
-    chains: HashMap<i64, Vec<FrameRow>>,
+    /// By the id of its row: every frame that the pictures of the run are made of, each once.
+    frames: HashMap<i64, FrameRow>,
     values: Vec<RunValue>,
     artifacts: Vec<(RunArtifact, Vec<u8>)>,
     /// By span: the places of the loop keys that the report wrote as texts of digits.
@@ -127,17 +128,11 @@ pub async fn gather(db: &impl ConnectionTrait, tenant_id: i32, run_id: Uuid) -> 
         artifacts.push((listed, data));
     }
     let shots = runs::screenshots(db, tenant_id, &run).await?;
-    let mut chains = HashMap::new();
-    for shot in &shots {
-        if let Entry::Vacant(slot) = chains.entry(shot.blob_id) {
-            let chain = runs::chain(db, tenant_id, shot.blob_id).await?;
-            budget.take(chain.iter().map(|frame| frame.data.len() as u64).sum())?;
-            slot.insert(chain);
-        }
-    }
+    let frames: HashMap<i64, FrameRow> = runs::frames(db, tenant_id, &run).await?.into_iter().map(|frame| (frame.id, frame)).collect();
+    budget.take(frames.values().map(|frame| frame.data.len() as u64).sum())?;
     let values = runs::values(db, tenant_id, &run, 0, u64::MAX).await?;
     let text_keys = runs::text_keys(db, tenant_id, &run).await?.into_iter().map(|keys| (keys.span_id, keys.text_keys)).collect();
-    Ok(Gathered { run, parts, spans, shots, chains, values, artifacts, text_keys })
+    Ok(Gathered { run, parts, spans, shots, frames, values, artifacts, text_keys })
 }
 
 fn codec(codec: BlobCodec) -> Codec {
@@ -154,11 +149,28 @@ pub fn picture(chain: &[FrameRow]) -> anyhow::Result<Picture> {
     if chain.first().is_none_or(|key| key.base_blob_id.is_some()) {
         bail!("the chain reaches no key frame of the tenant within 16 delta frames");
     }
-    let frames = chain
-        .iter()
-        .map(|row| Ok(Frame { codec: codec(row.codec), width: u32::try_from(row.width)?, height: u32::try_from(row.height)?, pixels_sha256: row.pixels_sha256.as_slice().try_into()?, payload: &row.data }))
-        .collect::<anyhow::Result<Vec<Frame<'_>>>>()?;
+    let frames = chain.iter().map(frame).collect::<anyhow::Result<Vec<Frame<'_>>>>()?;
     Ok(rebuild_chain(&frames)?)
+}
+
+/// A row as the frame that the picture store takes.
+fn frame(row: &FrameRow) -> anyhow::Result<Frame<'_>> {
+    Ok(Frame { codec: codec(row.codec), width: u32::try_from(row.width)?, height: u32::try_from(row.height)?, pixels_sha256: row.pixels_sha256.as_slice().try_into()?, payload: &row.data })
+}
+
+/// The rows that lead to a picture, from its key frame to the picture itself.
+fn chain_of(frames: &HashMap<i64, FrameRow>, blob_id: i64) -> anyhow::Result<Vec<&FrameRow>> {
+    let mut row = frames.get(&blob_id).with_context(|| format!("the picture {blob_id} was not read"))?;
+    let mut chain = vec![row];
+    while let Some(base) = row.base_blob_id {
+        if chain.len() > DELTAS_MAX as usize {
+            bail!("the picture {blob_id} reaches no key frame of the tenant within {DELTAS_MAX} delta frames");
+        }
+        row = frames.get(&base).with_context(|| format!("the frame {base}, which leads to the picture {blob_id}, was not read"))?;
+        chain.push(row);
+    }
+    chain.reverse();
+    Ok(chain)
 }
 
 #[derive(Serialize)]
@@ -325,18 +337,32 @@ fn report_trigger(parts: &ReportParts, trigger: RunTrigger) -> ReportTrigger {
     }
 }
 
-/// `screenshots/run.axs` with the pictures of the run, each once, and the frame of each picture.
+/// `screenshots/run.axs` with the pictures of the run, and the frame of the store of each row.
+///
+/// The frames are written as the database keeps them. A picture is its key frame and the delta
+/// frames that lead to it, each the base of the next, and in a store the base of a delta frame is
+/// the frame before it. So the frames of a picture are added in a row; the ones that the store
+/// ends with already are not added twice, which gives back the store of a report that was
+/// uploaded frame for frame.
 fn screenshots(gathered: &Gathered) -> anyhow::Result<(Vec<u8>, HashMap<i64, usize>)> {
     let mut writer = StoreWriter::new(Codec::WebpLossless)?;
-    let mut frames = HashMap::new();
+    let mut placed: HashMap<i64, usize> = HashMap::new();
+    // The rows of the picture that the store ends with, from its key frame.
+    let mut last: Vec<i64> = Vec::new();
     for shot in &gathered.shots {
-        if let Entry::Vacant(slot) = frames.entry(shot.blob_id) {
-            let chain = gathered.chains.get(&shot.blob_id).with_context(|| format!("the picture {} was not read", shot.blob_id))?;
-            let picture = picture(chain).with_context(|| format!("rebuilding the picture {}", shot.blob_id))?;
-            slot.insert(writer.push(&picture)?);
+        if placed.contains_key(&shot.blob_id) {
+            continue;
         }
+        let chain = chain_of(&gathered.frames, shot.blob_id)?;
+        let ids: Vec<i64> = chain.iter().map(|row| row.id).collect();
+        let shared = if ids.starts_with(&last) { last.len() } else { 0 };
+        for (place, row) in chain.iter().enumerate().skip(shared) {
+            let index = writer.push_frame(&frame(row)?, place > 0).with_context(|| format!("the frame {} of the picture {}", row.id, shot.blob_id))?;
+            placed.insert(row.id, index);
+        }
+        last = ids;
     }
-    Ok((writer.finish()?, frames))
+    Ok((writer.finish()?, placed))
 }
 
 /// Writes the report file of a run. Blocking: it encodes pictures and compresses entries.

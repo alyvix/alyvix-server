@@ -293,7 +293,7 @@ pub async fn read_run(scope: Tenant<Read>, ValidPath(path): ValidPath<RunPath>, 
 
 #[utoipa::path(
     get, path = "/{tenant_name}/runs/{run_id}/report", tag = "runs", summary = "The run as one report file, as the runtime writes it",
-    description = "The file opens in the runtime and in the report viewer of Studio as the file of the run. The test case is the revision of the run, the pictures are encoded again with the same pixels. Every video of the run is there, as the report had it.",
+    description = "The file opens in the runtime and in the report viewer of Studio as the file of the run. The test case is the revision of the run, the pictures that the spans show come back as they were stored. Every video of the run is there, as the report had it.",
     params(("tenant_name" = String, Path), ("run_id" = Uuid, Path)),
     responses(
         (status = 200, description = "The report file, with Content-Disposition and a name that ends with `.report.alyvix`", body = Vec<u8>, content_type = "application/vnd.alyvix.report+zip"),
@@ -845,7 +845,14 @@ mod tests {
                 // The frames of the store are numbered again; the pictures are compared below.
                 "spans.jsonl" => assert_eq!(json_lines(ours_back, "screenshots"), json_lines(theirs, "screenshots")),
                 "values.jsonl" => assert_eq!(json_lines(ours_back, ""), json_lines(theirs, "")),
-                "screenshots/run.axs" => assert_eq!(pictures(&back), pictures(&sent)),
+                "screenshots/run.axs" => {
+                    assert_eq!(pictures(&back), pictures(&sent));
+                    // No picture is encoded again: the frames are the ones that were sent.
+                    let (stored, given) = (Store::open(theirs).unwrap(), Store::open(ours_back).unwrap());
+                    let payloads = |store: &Store<'_>| (0..store.frames().len()).map(|index| store.payload(index).unwrap().to_vec()).collect::<Vec<Vec<u8>>>();
+                    assert!(payloads(&given).iter().all(|payload| payloads(&stored).contains(payload)));
+                    assert!(given.frames().len() <= stored.frames().len());
+                }
                 _ => {
                     assert!(ours_back == theirs, "{path} is not the same");
                     same_bytes.push(path);

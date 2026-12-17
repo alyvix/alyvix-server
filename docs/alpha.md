@@ -896,15 +896,18 @@ viewer may ask; a run of another tenant is 404.
   of the run, `run.json`, `spans.jsonl` and `values.jsonl` are written from `runs`, `run_spans`,
   `run_span_metrics` and `run_values`, the lines of `values.jsonl` and `spans.jsonl` in the order
   of the run, and the members of `artifacts/`, `flow.jsonl` and `log.jsonl` are the artifacts as
-  they were received. The pictures are written again into one `screenshots/run.axs`, one frame
-  for each picture that a span shows.
-- **Bounded.** The archive of the revision, every artifact and the frames of every picture count
-  against 64 MiB before they are read, so the file is never larger than an upload may be; the
-  file is written on the blocking pool.
+  they were received. The pictures go into one `screenshots/run.axs` as the frames that the
+  database keeps: each frame that a picture of a span needs is copied once, with the frames it is
+  built on, and no picture is decoded or encoded. A run with hundreds of pictures comes back in
+  the time of a copy.
+- **Bounded.** The archive of the revision, every artifact and every frame of the pictures count
+  once against 64 MiB before they are read, so the file is never larger than an upload may be;
+  the file is written on the blocking pool.
 - **What does not come back as it was sent.** The values are the same, the bytes may not be:
   numbers come back as decimals (`2000.0`), the attributes of a span in another order, and a
-  `"truncated": false` is left out. The pictures have the same pixels but other bytes: they are
-  encoded again, without loss. The frames of `run.axs` that no span shows were never stored. A
+  `"truncated": false` is left out. The frames of the pictures have the bytes they were sent
+  with, but `run.axs` may hold fewer of them and number them in another way: the frames that no
+  span shows, and the ones no shown picture is built on, were never stored. A
   run uploaded with the logic of a revision that the server has already holds the test case of
   that revision. Every video comes back byte for byte under its name, with `videos` of `run.json`
   as the report had it, and a key of a loop comes back as a number or a text, as it was written
@@ -923,7 +926,7 @@ sequenceDiagram
     participant D as PostgreSQL (repositories/runs.rs)
     participant P as Blocking pool (report_file.rs: write)
     C->>W: GET .../runs/{run_id}/report
-    W->>D: gather: the run of the tenant, report_parts, artifacts, screenshots and their chains, values
+    W->>D: gather: the run of the tenant, report_parts, artifacts, screenshots and the frames they need (each once), values
     D-->>W: Gathered, or 404 not_found, 409 report_missing, 409 report_too_large
     W->>P: Gathered
     P-->>W: the archive (alyvix_format::Archive), as bytes

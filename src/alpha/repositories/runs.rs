@@ -73,7 +73,7 @@ const RUN_COLUMNS: &str = "id, testcase_id, revision_id, schedule_id, trigger::t
 /// tenant of their own. With the start, PostgreSQL reads one partition of each table.
 const OF_TENANT: &str = "EXISTS (SELECT 1 FROM alpha.runs r WHERE r.id = $1 AND r.started_at = $2 AND r.tenant_id = $3)";
 /// The delta frames that a picture may have on top of its key frame, as a screenshot store allows.
-const DELTAS_MAX: i32 = 16;
+pub const DELTAS_MAX: i32 = 16;
 
 /// A run as the API shows it.
 #[derive(Debug, Clone, PartialEq, FromQueryResult, Serialize, ToSchema)]
@@ -203,6 +203,7 @@ pub struct StoredArtifact {
 /// One frame of the chain of a picture.
 #[derive(Debug, Clone, FromQueryResult)]
 pub struct FrameRow {
+    pub id: i64,
     pub base_blob_id: Option<i64>,
     pub codec: BlobCodec,
     pub width: i32,
@@ -370,8 +371,23 @@ pub async fn chain(db: &impl ConnectionTrait, tenant_id: i32, blob_id: i64) -> R
                    SELECT id, base_blob_id, 0 AS depth FROM alpha.blobs WHERE id = $1 AND tenant_id = $2 \
                    UNION ALL \
                    SELECT b.id, b.base_blob_id, chain.depth + 1 FROM alpha.blobs b JOIN chain ON b.id = chain.base_blob_id WHERE b.tenant_id = $2 AND chain.depth < $3) \
-               SELECT b.base_blob_id, b.codec::text AS codec, b.width, b.height, b.pixels_sha256, b.data FROM chain JOIN alpha.blobs b ON b.id = chain.id ORDER BY chain.depth DESC";
+               SELECT b.id, b.base_blob_id, b.codec::text AS codec, b.width, b.height, b.pixels_sha256, b.data FROM chain JOIN alpha.blobs b ON b.id = chain.id ORDER BY chain.depth DESC";
     FrameRow::find_by_statement(statement(sql, [blob_id.into(), tenant_id.into(), DELTAS_MAX.into()])).all(db).await
+}
+
+/// Every frame that the pictures of a run of the tenant are made of, each once: the frames that
+/// its spans name, and the frames that lead to them from their key frames within [`DELTAS_MAX`]
+/// delta frames.
+pub async fn frames(db: &impl ConnectionTrait, tenant_id: i32, run: &Run) -> Result<Vec<FrameRow>, DbErr> {
+    let sql = format!(
+        "WITH RECURSIVE chain AS ( \
+             SELECT b.id, b.base_blob_id, 0 AS depth FROM alpha.blobs b \
+             WHERE b.tenant_id = $3 AND b.id IN (SELECT s.blob_id FROM alpha.run_span_screenshots s WHERE s.run_id = $1 AND s.started_at = $2 AND {OF_TENANT}) \
+             UNION ALL \
+             SELECT b.id, b.base_blob_id, chain.depth + 1 FROM alpha.blobs b JOIN chain ON b.id = chain.base_blob_id WHERE b.tenant_id = $3 AND chain.depth < $4) \
+         SELECT b.id, b.base_blob_id, b.codec::text AS codec, b.width, b.height, b.pixels_sha256, b.data FROM alpha.blobs b WHERE b.id IN (SELECT id FROM chain)"
+    );
+    FrameRow::find_by_statement(statement(sql, [run.id.into(), run.started_at.into(), tenant_id.into(), DELTAS_MAX.into()])).all(db).await
 }
 
 /// An artifact of a run of the tenant, with the number and the size of each of its pieces.
