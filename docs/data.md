@@ -4,42 +4,44 @@ PostgreSQL. The database (`server.database.name`, default `alyvix_server`) is cr
 
 ## Two kinds of tables
 
-**Static tables.** One SeaORM entity per table, in `src/entities/`. The schema comes from `migration/src/m0001_baseline.rs`. Adding a column means touching the entity and adding a new migration: the baseline is not rewritten by hand on databases that already started.
+**Static tables.** One SeaORM entity per table, in `src/entities/`. The schema comes from `migration/src/m0001_baseline.rs` and the migrations after it (`m0002_agents`, `m0003_drop_secret_columns`). Adding a column means touching the entity and adding a new migration: the baseline is not rewritten by hand on databases that already started.
 
 **Measure tables.** One `performances_<testcase_id>` per test case, created on the first ingest. They have no entity: DDL, insert, and select are in `src/db/performances.rs`, with bound parameters (no SQL built by concatenating values). The cleaner and the database import (`--migrate-legacy`) recognize them by the prefix `performances_` followed only by digits.
 
 ```mermaid
 erDiagram
-    tenants ||--o{ sessions : tenant_id
+    tenants ||--o{ agents : tenant_id
     tenants ||--o{ testcases : tenant_id
     tenants ||--o{ tags : tenant_id
     tenants ||--o{ timeperiods : tenant_id
     tenants ||--o{ nats_influx : tenant_id
     tenants ||--o{ open_telemetry : tenant_id
     testcases }o--o{ tags : tags_testcases
-    sessions }o--o{ testcases : session_testcases
+    agents }o--o{ testcases : agent_testcases
     testcases }o--o| timeperiods : timeperiod_id
     settings {
         int id "always 1"
     }
 ```
 
-`session_testcases` does not mean "the test case belongs to the session". A row means **enabled**: the session runs it. The full list of a tenant's test cases is still returned by the session API, with `enabled` true or false.
+The schema says "agent" where the public API still says "session": `m0002_agents` renamed `sessions` to `agents` and `session_testcases` to `agent_testcases`.
+
+`agent_testcases` does not mean "the test case belongs to the agent". A row means **enabled**: the agent runs it. The full list of a tenant's test cases is still returned by the session API, with `enabled` true or false.
 
 ### Columns the code treats specially
 
 | Table | Column | Who writes it | Notes |
 | --- | --- | --- | --- |
 | `agents` | `port`, `agent_certificate_sha256` | Handshake on the orchestrator (port owned by the agent's account) | `NULL` = not registered, no monitor |
-| `sessions` | `status`, `status_details` | Only the monitor (and reconcile, for sessions with no port) | `disconnected`, `connected`, `running` |
-| `sessions` | `control` | API | `play`, `stop`, `break`, `manual` |
-| `sessions` | `testcase_waiting_period`, `session_waiting_period` | API | **Minutes.** The worker converts them to seconds |
+| `agents` | `status`, `status_details` | Only the monitor (and reconcile, for agents with no port) | `disconnected`, `connected`, `running` |
+| `agents` | `control` | API | `play`, `stop`, `break`, `manual` |
+| `agents` | `testcase_waiting_period`, `agent_waiting_period` | API | **Minutes.** The worker converts them to seconds |
 | `testcases` | `order_id` | Column default | Execution order in the worker |
 | `testcases` | `timeperiod_id` | API | `NULL` or `0` = always runnable |
 | `timeperiods` | `hash` | Create/update in `services/catalog.rs` | SHA-1 of the compact, key-sorted JSON (`pyjson`) |
 | `settings` | retention, `all_annotation_images`, `disable_api_below_v3` | Admin API | One row, id 1; the test case key is in the secrets store |
 | `log` | all of them | Tracing pipeline, plus `POST .../log` | This is not the HTTP access log |
-| `nats_influx`, `open_telemetry` | endpoint, subject, header | Admin API | One row = one channel of the tenant |
+| `nats_influx`, `open_telemetry` | address, subject, endpoint | Admin API | One row = one channel of the tenant; the authorization header, the tenant secret and the certificates are in the secrets store |
 
 `disable_api_below_v3` is the "strict multi-tenant mode" flag: the worker requires the session, the test case, and the timeperiod to share the same tenant, and it looks for files in `<test_case_path>/<name>-<id>`. With the flag false it uses the global path and the session tenant.
 
@@ -61,7 +63,7 @@ A flow gets its own file when it is not a CRUD:
 | `src/services/admin.rs` | Global settings, channels, logs read by the API. Channels must invalidate live connections. |
 | `src/api/catalog.rs` | Tags, timeperiods, and tenant settings only. Test cases have `src/api/testcases.rs` because the measure and run routes are many and the file would double in size. Test case logic is still in `services/catalog.rs`. |
 
-The same split is in the repositories: `sessions`, `testcases`, `tags`, `timeperiods`, `tenants`, `channels` (NATS and OTEL). There is no measures repository: it is `db/performances.rs`.
+The same split is in the repositories: `agents`, `testcases`, `tags`, `timeperiods`, `tenants`, `channels` (NATS and OTEL). There is no measures repository: it is `db/performances.rs`.
 
 HTTP schemas follow the route files, not the services: `src/schemas/catalog.rs` (test cases, tags, timeperiods), `sessions.rs`, `admin.rs` (settings, license, channels, log).
 
@@ -79,8 +81,8 @@ Errors from these deserializers carry a type (`int_parsing`, `int_type`, …) se
 
 It imports an existing Alyvix database, `alyvix_service`. This module **only reads** it and copies into the service database, in one transaction:
 
-- the static tables listed in `COPIED_TABLES`, with the original ids (sequences are realigned afterwards);
-- the `testcases.flow_<session_id>` columns of the source database, which become `session_testcases` rows (a test case enabled on that session). Columns whose session id no longer exists are reported as ignored;
+- the static tables listed in `TABLES`, with the original ids (sequences are realigned afterwards); the `sessions` table becomes `agents`, and the secrets of the old columns go into the secrets store, never into the new database;
+- the `testcases.flow_<session_id>` columns of the source database, which become `agent_testcases` rows (a test case enabled on that agent). Columns whose session id no longer exists are reported as ignored;
 - every `performances_<id>` table, including its indexes.
 
 It rejects a source database older than 2.9.0. When the destination database already has rows, `--force` is required. `--dry-run` prints the report and writes nothing.
@@ -108,7 +110,7 @@ On shutdown `detach_database` closes the channel and waits up to 10 seconds for 
 
 ## Cleaner
 
-`src/services/cleaner.rs`. It runs at startup and then every **20 minutes** (`CLEANER_INTERVAL` in `src/server.rs`). A `Mutex` keeps two runs from overlapping: the periodic job and the vacuum started by a settings PUT do not run together.
+`src/services/cleaner.rs`. It runs at startup and then every **20 minutes** (`CLEANER_INTERVAL` in `src/orchestrator/mod.rs`). A `Mutex` keeps two runs from overlapping: the periodic job and the vacuum started by a settings PUT do not run together.
 
 With `alpha.enabled` on, each run starts with the retention of the new test cases (`src/alpha/retention.rs: pass`, see [Retention](alpha.md#retention)): it logs its own failures and never stops the steps below.
 
