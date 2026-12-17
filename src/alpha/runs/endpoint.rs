@@ -139,6 +139,21 @@ fn certificate_message(certificate: RunnerCertificate) -> Certificate {
     Certificate { not_after: certificate.not_after.unix_timestamp(), certificate_pem: certificate.certificate_pem }
 }
 
+/// The longest version or capability that a runner may state, and how many capabilities: they
+/// are stored and shown, and a real runner states a version number and three short words.
+const HELLO_TEXT_MAX: usize = 64;
+const HELLO_CAPABILITIES_MAX: usize = 16;
+
+/// Whether what a runner says of itself is short enough to be stored.
+fn hello_fits(executable_version: &str, runtime_version: Option<&str>, capabilities: &[String]) -> bool {
+    capabilities.len() <= HELLO_CAPABILITIES_MAX
+        && [executable_version]
+            .into_iter()
+            .chain(runtime_version)
+            .chain(capabilities.iter().map(String::as_str))
+            .all(|text| text.len() <= HELLO_TEXT_MAX)
+}
+
 fn refused(code: &str, message: &str) -> FromOrchestrator {
     FromOrchestrator::Refused { code: code.to_owned(), message: message.to_owned() }
 }
@@ -323,6 +338,11 @@ impl Endpoint {
             let _ = wire::send(writer, &refused("protocol_version", &format!("This server speaks version {} of the runner protocol.", wire::PROTOCOL_VERSION))).await;
             return None;
         }
+        if !hello_fits(&executable_version, runtime_version.as_deref(), &capabilities) {
+            self.refuse(format_args!("The runner \"{}\" states versions or capabilities that are too long to be real: {address}", runner.name));
+            let _ = wire::send(writer, &refused("hello_too_long", "The versions and the capabilities that the runner states are too long.")).await;
+            return None;
+        }
         if let Err(error) = runners::seen(&self.db, runner.id, &executable_version, runtime_version.as_deref(), &capabilities, browser_sandbox).await {
             tracing::error!("The registry of the runners cannot be written: {error}");
             return None;
@@ -372,9 +392,17 @@ impl Endpoint {
             tokio::select! {
                 job = &mut assigned => {
                     if let Ok((request, reply)) = job {
-                        let result = tokio::select! {
-                            result = remote::execute(reader, writer, request, &self.spool, self.report_max_bytes) => result,
-                            () = revoked.cancelled() => Err(Failure::RunnerLost),
+                        // A run carries the secrets of its tenant, and the message that closes
+                        // the connections of a revoked runner can be lost: the registry is read
+                        // again before anything is sent.
+                        let result = if self.registered(runner.id).await.is_none() {
+                            Err(Failure::RunnerLost)
+                        } else {
+                            tokio::select! {
+                                biased;
+                                () = revoked.cancelled() => Err(Failure::RunnerLost),
+                                result = remote::execute(reader, writer, request, &self.spool, self.report_max_bytes) => result,
+                            }
                         };
                         let _ = reply.send(result);
                     }
@@ -469,6 +497,17 @@ mod tests {
     use std::net::Ipv4Addr;
 
     use super::*;
+
+    #[test]
+    fn what_a_runner_states_must_be_short() {
+        let words = |count: usize, length: usize| vec!["x".repeat(length); count];
+        assert!(hello_fits("2.9.1", Some("5.0.0a1"), &words(3, 10)));
+        assert!(hello_fits(&"1".repeat(HELLO_TEXT_MAX), None, &words(HELLO_CAPABILITIES_MAX, HELLO_TEXT_MAX)));
+        assert!(!hello_fits(&"1".repeat(HELLO_TEXT_MAX + 1), None, &[]));
+        assert!(!hello_fits("1", Some(&"1".repeat(HELLO_TEXT_MAX + 1)), &[]));
+        assert!(!hello_fits("1", None, &words(1, HELLO_TEXT_MAX + 1)));
+        assert!(!hello_fits("1", None, &words(HELLO_CAPABILITIES_MAX + 1, 1)));
+    }
 
     #[test]
     fn one_address_cannot_take_every_place_of_the_unknown_callers() {
