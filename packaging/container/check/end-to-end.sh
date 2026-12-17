@@ -9,7 +9,8 @@
 #
 #   end-to-end.sh start FOLDER           starts it: the tenant `end-to-end` with its OpenTelemetry
 #                                        channel, a personal access token of the role editor for
-#                                        Studio, the runner and its enrolment, the license. FOLDER
+#                                        Studio, a package index with one package on the allow
+#                                        list, the runner and its enrolment, the license. FOLDER
 #                                        must not exist; it gets the files of this run and
 #                                        studio.env, the variables of the test.
 #   end-to-end.sh stop FOLDER EVIDENCE   writes the logs of the containers and the file of the
@@ -41,6 +42,27 @@ work=$2
 # The variables of compose.yaml for this run, read again by `stop`.
 compose_env="$work/compose.env"
 
+# The package of the index of the check, which a test case of Studio imports.
+package=alyvix-check-greeting
+package_version=1.0
+# A package of pure Python, built here as a wheel into the folder of the index, and the allow list
+# of the tenant with the hash of that wheel.
+make_index() {
+    local module=alyvix_check_greeting
+    local info="$module-$package_version.dist-info" source="$work/package" folder="$CHECK_INDEX_DIR/simple/$package"
+    local wheel="$folder/$module-$package_version-py3-none-any.whl" digest
+    mkdir -p "$source/$module" "$source/$info" "$folder"
+    echo 'WORD = "hello from the index of the check"' > "$source/$module/__init__.py"
+    printf 'Metadata-Version: 2.1\nName: %s\nVersion: %s\n' "$package" "$package_version" > "$source/$info/METADATA"
+    printf 'Wheel-Version: 1.0\nGenerator: end-to-end.sh\nRoot-Is-Purelib: true\nTag: py3-none-any\n' > "$source/$info/WHEEL"
+    printf '%s,,\n' "$module/__init__.py" "$info/METADATA" "$info/WHEEL" "$info/RECORD" > "$source/$info/RECORD"
+    (cd "$source" && python3 -m zipfile -c "$wheel" "$module" "$info")
+    digest=$(sha256sum "$wheel" | cut -d ' ' -f 1)
+    json 200 PUT "/alpha/v1/super-admin/tenants/$tenant_id/packages" \
+        "{\"packages\": [{\"name\": \"$package\", \"version\": \"$package_version\", \"hashes\": [\"$digest\"]}]}" > /dev/null
+    ok "$package $package_version in the index of the runner and in the allow list of $tenant"
+}
+
 start() {
     [ -n "$license_bundle" ] ||
         fail "ALYVIX_CHECK_LICENSE_BUNDLE is not set: without a license no run starts, so the chain cannot be checked."
@@ -53,7 +75,9 @@ start() {
     # The collector writes its file as the user of the check, who reads it.
     export CHECK_COLLECTOR_USER
     CHECK_COLLECTOR_USER="$(id -u):$(id -g)"
-    declare -p DB_PASSWORD_FILE AUTHORITY_FILE RUNNER_TOKEN_FILE CHECK_OTEL_DIR CHECK_COLLECTOR_USER ALYVIX_LOG_LEVEL |
+    export CHECK_INDEX_DIR="$work/index"
+    mkdir "$CHECK_INDEX_DIR"
+    declare -p DB_PASSWORD_FILE AUTHORITY_FILE RUNNER_TOKEN_FILE CHECK_OTEL_DIR CHECK_COLLECTOR_USER CHECK_INDEX_DIR ALYVIX_LOG_LEVEL |
         sed 's/^declare -x //' > "$compose_env"
 
     log "database"
@@ -74,7 +98,9 @@ start() {
     grep --quiet 'BEGIN CERTIFICATE' "$work/server.crt" || fail "the certificate of the web server is missing"
     ok "the certificate of the web server"
 
-    log "runner, site and collector"
+    log "package index, runner, site and collector"
+    make_index
+    compose up --detach index
     start_runner
     curl --silent --fail --max-time 10 --output /dev/null "$site" ||
         fail "$site does not answer on this machine: the name site must be 127.0.0.1 in /etc/hosts"
@@ -89,6 +115,7 @@ ALYVIX_E2E_CERTIFICATE_FILE=$work/server.crt
 ALYVIX_E2E_SITE=$site
 ALYVIX_E2E_RUNNER_ID=$runner_id
 ALYVIX_E2E_COLLECTOR_FILE=$CHECK_OTEL_DIR/received.jsonl
+ALYVIX_E2E_PACKAGE=$package==$package_version
 ENV
     log "the deployment runs; the variables of the test are in $work/studio.env"
 }

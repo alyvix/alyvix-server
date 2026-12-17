@@ -5,7 +5,9 @@
 # the machine of the check, and the runner opens the recorded address inside the Compose network:
 # both reach it as http://site:8080, so the port is published on the loopback address of the
 # machine, where the name `site` is 127.0.0.1. The collector writes its file as the user of the
-# check, who reads it.
+# check, who reads it. The service `index` is the package index of the runner, with the one
+# package that end-to-end.sh builds: the runner takes its index from its environment, as an
+# administrator sets it, and reaches no other index.
 
 services:
   site:
@@ -14,3 +16,19 @@ services:
 
   otel-collector:
     user: ${CHECK_COLLECTOR_USER:?the user and the group that own the file of the collector}
+
+  index:
+    image: ${ALYVIX_RUNNER_IMAGE:-alyvix-runner:latest}
+    entrypoint: [python3, -m, http.server, --directory, /index, "8080"]
+    read_only: true
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    volumes:
+      - ${CHECK_INDEX_DIR:?the folder of the package index}:/index:ro
+
+  runner:
+    environment:
+      PIP_INDEX_URL: http://index:8080/simple/
+      # The index of the check speaks plain HTTP inside the Compose network.
+      PIP_TRUSTED_HOST: index

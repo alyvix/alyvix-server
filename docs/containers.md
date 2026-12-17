@@ -525,7 +525,12 @@ deployment with [check/end-to-end.sh](../packaging/container/check/end-to-end.sh
 under a virtual screen. Studio trusts the certificate of the server, signs in with a token,
 records the page `check/site/order/`, edits and runs the test case, saves it to the server with a
 schedule; the command line uploads a run of it; Studio runs it once on the runner, replays the
-scheduled runs, saves a new revision and checks the list of the runs. The documentation of Studio
+scheduled runs, saves a new revision and checks the list of the runs. Then the Python packages:
+`end-to-end.sh` builds a small package, serves it from the service `index` inside the Compose
+network (the runner takes it as `PIP_INDEX_URL`) and puts it on the allow list of the tenant with
+its hash; a test case whose code node asks for another package is refused when it is saved, and
+one that imports the package of the list runs once on the runner, which installs it from that
+index. No public index is used. The documentation of Studio
 (`docs/desktop.md`, "The check with a real server") shows the steps. The job runs on a push to
 `main` or to a branch `ci/end-to-end...`, every night and on demand, and needs the license secret.
 When it fails, the artifact `end-to-end-evidence` holds a picture of the window and of the screen
