@@ -8,26 +8,22 @@ task. This chapter describes `src/jobs/desktop.rs` and the `src/desktop/` module
 | Piece | File | One sentence |
 | --- | --- | --- |
 | Desktop watcher | `src/jobs/desktop.rs` (`spawn_watcher`) | Lists the OS desktop sessions every 2 s and publishes them on a watch channel (`DesktopView`) for the monitor, the supervisor and the keeper. |
-| Session keeper | `src/jobs/desktop.rs` (`SessionKeeper`) | Every 5 s reads the licensed sessions, keeps the logon tasks and one keeper task per session. |
-| Keeper task | `src/jobs/desktop.rs` (`keep_session`) | Connects, reconnects or logs off the desktop of one session. |
+| Session keeper | `src/jobs/desktop.rs` (`DesktopKeeper`) | Every 5 s reads the licensed sessions, keeps the logon tasks and one keeper task per session. |
+| Keeper task | `src/jobs/desktop.rs` (`keep_desktop`) | Connects, reconnects or logs off the desktop of one session. |
 | OS sessions | `src/desktop/wts.rs`, `src/desktop/xrdp.rs` | List and logoff: WTS on Windows, the xrdp socket table on Linux. |
 | RDP client | `src/desktop/rdp.rs` | Headless IronRDP connection on its own thread. |
 | Logon task | `src/desktop/logon_task/` | Task Scheduler (Windows) or XDG autostart (Linux). |
 
-None of this runs with `--webserver`.
-
-When the service starts and its HTTPS port is already in use (for example by `--webserver`
-started by hand), it does not fail: it keeps only the desktop sessions described here and starts
-neither the web server nor the test case scheduler, which the other process already runs. The
-license file is read again every 10 minutes, so a license imported through the other web server
-reaches the keeper. The session status is then written by the other process, from the agent only.
-The web server does not start later on its own: restart the service when the other process ends.
+All of this runs in the Alyvix Orchestrator (its service, or `--orchestrator`), never in the web
+server (`--webserver`). In a container with `alpha.enabled` on it does not run at all: nobody
+could connect to those desktops. The license file is read again every 10 minutes
+(`LICENSE_INTERVAL` in `src/orchestrator/mod.rs`), and at once after a license upload.
 
 ## Which sessions get a desktop
 
 ```mermaid
 flowchart LR
-    DB[(sessions table)] -->|"first N ids"| L{"license valid?<br/>N = sessions_number"}
+    DB[(agents table)] -->|"first N ids"| L{"license valid?<br/>N = sessions_number"}
     L -->|"no: N = 0"| None["no keeper, no task<br/>(running ones are logged off)"]
     L -->|yes| K["keeper task per session"]
     K --> C{"control = stop?"}
@@ -74,8 +70,8 @@ disconnected is taken over after about 8 + 3 × 2 = 14 seconds; any active check
 the count again. The client never reconnects on its own (`with_auto_reconnect` is not used), so a
 person who takes the session over keeps it.
 
-When the password, the width, the height or the scaling factor of the session change in the
-database, the keeper closes the connection and logs the desktop off; the next checks connect it
+When the password (in the secrets store), the width, the height or the scaling factor of the
+session change, the keeper closes the connection and logs the desktop off; the next checks connect it
 again with the new values.
 
 ## Status written to the database
@@ -84,7 +80,7 @@ The status of a session comes from the operating system, not from the agent: an 
 not answer does not mean that the desktop is gone. The agent poll (`is_busy_api`) still runs, to
 tell `running` from `connected` and to make the worker wait while a test case is running.
 
-| OS desktop of the account | Agent `is_busy_api` | `sessions.status` |
+| OS desktop of the account | Agent `is_busy_api` | `agents.status` |
 | --- | --- | --- |
 | none, or not active | any | `disconnected` |
 | active | busy | `running` |
@@ -94,8 +90,9 @@ The monitor (`src/jobs/monitor.rs`) writes it for the sessions with a registered
 supervisor (`src/jobs/supervisor.rs`) for the others. Both read the same `DesktopView`, and so
 do the checks of the keeper: the watcher is the only part that polls the OS sessions. The keeper
 lists them once more only right before a takeover (logoff and connect), so that it never logs off
-a person on a snapshot a few seconds old. With `--webserver` there is no
-`DesktopView` and the rule above applies: an agent that does not answer means
+a person on a snapshot a few seconds old. When the watcher does not run (in a container with
+`alpha.enabled` on) there is no `DesktopView` and the rule of the
+[scheduler](scheduler.md#monitor) applies: an agent that does not answer means
 `disconnected`.
 
 Windows matches an OS session to a database session by `domain\username`, case-insensitively; an
@@ -158,8 +155,12 @@ examples describes the keyboard behaviour in detail.
 | --- | --- | --- |
 | What | Task Scheduler task `alyvix_client_<domain>_<user>` (lower case) | `~/.config/autostart/alyvix_client.desktop` with `X-Alyvix-Client=true` |
 | Trigger | logon of the user, interactive token (no password stored) | graphical logon (XFCE over xrdp, GNOME, KDE) |
-| Command | `cmd.exe /c start "" /min "<python_home>\python.exe" "<script>"` | `"<python_home>/python3" "<script>"` |
+| Command | `cmd.exe /c start "" /min "<python_home>\python.exe" "<script>" <arguments>` | `"<python_home>/python3" "<script>" <arguments>` |
 | Working directory | folder of the script | folder of the script |
+
+The arguments are `--orchestrator-port <port>`, `--ca-cert <internal CA file>` and `--log-level
+<server.log_level>` (`ClientLaunch::arguments`). Without `system.python_home` the command uses
+`python.exe` from `PATH` (Windows) or `/usr/bin/python3` (Linux).
 
 On Linux `~/.config` and `~/.config/autostart` have to be plain folders: when one of them is a
 symbolic link the entry is not written, and the log of the orchestrator says which name to change
