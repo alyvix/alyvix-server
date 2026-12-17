@@ -184,7 +184,7 @@ Details: [docs/desktop.md](docs/desktop.md#status-written-to-the-database) and
 | `alyvix-server --rdp-sessions` | Prints the desktop sessions of this machine as the orchestrator sees them. |
 | `alyvix-server --license-request` | Prints the license request (elevated / root). |
 | `alyvix-server --import-license FILE` | Validates the license and stores it (elevated / root). The running orchestrator reads it within 10 minutes; the web API activates it at once. |
-| `alyvix-server --migrate-legacy [--dry-run] [--force]` | Imports an earlier Alyvix database (`alyvix_service`, version 2.9.0 or later) into the service database; its secrets go to the secrets store. The source database is only read. It uses the database password stored by the orchestrator, so start the orchestrator once before, then stop both services while it runs. Over TLS, so `pg_hba.conf` needs the `hostssl <alyvix_service_old_db_name>` lines of `--db-tls-init`. |
+| `alyvix-server --migrate-legacy [--dry-run] [--force]` | Imports an earlier Alyvix database (`alyvix_service`, version 2.9.0 or later) into the service database; its secrets go to the secrets store. The source database is only read. It uses the clear `server.database.password` of `config.json` when it is there, else the password stored by the orchestrator, so it also works before the first start of the services; stop both services while it runs. Over TLS, so `pg_hba.conf` needs the `hostssl <alyvix_service_old_db_name>` lines of `--db-tls-init`. |
 
 Every admin command is described in [SECURITY.md](SECURITY.md#16-admin-commands).
 
