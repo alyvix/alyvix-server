@@ -145,7 +145,7 @@ pub fn registry_text(path: &str, name: &str) -> Option<String> {
 
 /// A number (`REG_DWORD`) of `HKLM\<path>` in the 64-bit view of the registry.
 #[cfg(windows)]
-fn registry_number(path: &str, name: &str) -> Option<u32> {
+pub fn registry_number(path: &str, name: &str) -> Option<u32> {
     let mut value = 0u32;
     let mut size = 4u32;
     // SAFETY: `value` holds the 4 bytes of a REG_DWORD and lives for the call.

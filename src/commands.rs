@@ -674,9 +674,11 @@ mod windows_services {
             );
         }
 
-        /// A settings file in a new folder of the temporary folder, which this user can change.
+        /// A settings file in a new folder of `ProgramData`, where every user can add a file
+        /// to a folder. The file itself can be changed only by the account of the test.
         fn settings_file(content: &str) -> (PathBuf, PathBuf) {
-            let folder = std::env::temp_dir().join(format!("alyvix-runner-settings-{}", uuid::Uuid::new_v4()));
+            let shared = PathBuf::from(std::env::var_os("ProgramData").unwrap());
+            let folder = shared.join(format!("alyvix-runner-settings-{}", uuid::Uuid::new_v4()));
             std::fs::create_dir(&folder).unwrap();
             let file = folder.join("runner.json");
             std::fs::write(&file, content).unwrap();
@@ -739,7 +741,7 @@ mod windows_services {
             // A small folder of Windows: only the system and the administrators change it.
             let hosts = PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join(r"System32\drivers\etc\hosts");
             check_program_folder(&hosts).unwrap();
-            // A folder of the user of the test, as one unpacked outside an elevated prompt.
+            // A folder where every user can add a file, as one made at the root of a disk.
             let (folder, _) = settings_file("");
             let refused = check_program_folder(&folder.join("alyvix-server.exe")).map_err(|error| format!("{error:#}"));
             std::fs::remove_dir_all(&folder).unwrap();
@@ -748,8 +750,19 @@ mod windows_services {
 
         #[test]
         fn settings_that_another_account_can_change_are_refused() {
-            // The file belongs to the user of the test, as one written outside an elevated prompt.
-            let error = refusal(&settings(r"C:\Alyvix\state", r"C:\Alyvix\work"));
+            // The file belongs to the account of the test: with User Account Control that is
+            // refused already. Without it the file passes, and the folder of the runtime, where
+            // every user can add a file, is refused.
+            let windows = PathBuf::from(std::env::var_os("SystemRoot").unwrap());
+            let content = serde_json::json!({
+                "orchestrator": "server.example:7444",
+                "authority_file": windows.join(r"System32\drivers\etc\hosts"),
+                "state_dir": r"C:\Alyvix\state",
+                "runtime_home": std::env::var_os("ProgramData").unwrap().to_string_lossy(),
+                "browsers": r"C:\Alyvix\browsers",
+                "work_dir": r"C:\Alyvix\work",
+            });
+            let error = refusal(&content.to_string());
             assert!(error.contains("can be changed by"), "{error}");
         }
     }

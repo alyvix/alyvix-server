@@ -62,7 +62,7 @@ pub fn hex(bytes: &[u8]) -> String {
 #[cfg(windows)]
 pub use windows_impl::{
     ADMINISTRATORS_SID, SYSTEM_SID, TRUSTED_INSTALLER_SID, USERS_SID, account_name, current_process_is_admin,
-    resolve_account, runner_service_account, web_server_account,
+    is_full_administrator, resolve_account, runner_service_account, web_server_account,
 };
 #[cfg(unix)]
 pub use unix_impl::{current_process_is_admin, resolve_account, web_server_account};
@@ -71,9 +71,15 @@ pub use unix_impl::{current_process_is_admin, resolve_account, web_server_accoun
 mod windows_impl {
     use anyhow::{Context, Result, bail};
     use sha1::{Digest, Sha1};
-    use windows::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, HLOCAL, LocalFree};
-    use windows::Win32::Security::Authorization::{ConvertSidToStringSidW, ConvertStringSidToSidW};
-    use windows::Win32::Security::{CheckTokenMembership, LookupAccountNameW, LookupAccountSidW, PSID, SID_NAME_USE};
+    use windows::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, HLOCAL, LUID, LocalFree};
+    use windows::Win32::Security::Authorization::{
+        AUTHZ_CLIENT_CONTEXT_HANDLE, AUTHZ_RESOURCE_MANAGER_HANDLE, AUTHZ_RM_FLAG_NO_AUDIT, AuthzContextInfoGroupsSids,
+        AuthzFreeContext, AuthzFreeResourceManager, AuthzGetInformationFromContext, AuthzInitializeContextFromSid,
+        AuthzInitializeResourceManager, ConvertSidToStringSidW, ConvertStringSidToSidW,
+    };
+    use windows::Win32::Security::{
+        CheckTokenMembership, EqualSid, LookupAccountNameW, LookupAccountSidW, PSID, SID_NAME_USE, TOKEN_GROUPS,
+    };
     use windows::core::{HSTRING, PCWSTR, PWSTR};
 
     use super::{AccountId, RUNNER_SERVICE_NAME, WEB_SERVICE_NAME};
@@ -239,9 +245,92 @@ mod windows_impl {
         unsafe { CheckTokenMembership(None, admins.as_psid(), &raw mut member) }.is_ok() && member.as_bool()
     }
 
+    /// `SE_GROUP_ENABLED`: the group counts when access is granted.
+    const GROUP_ENABLED: u32 = 0x4;
+
+    /// The settings of User Account Control.
+    const UAC_KEY: &str = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System";
+
+    /// True when `account` is the Administrators group, or a member of it whose programs all
+    /// run with the rights of an administrator.
+    ///
+    /// With User Account Control an administrator also runs programs without those rights (a
+    /// browser, a mail client), and what belongs to the account is open to them: there only
+    /// what belongs to the group is safe, and that is what an elevated program creates.
+    /// Without it (`EnableLUA` 0), and for the built-in Administrator (unless
+    /// `FilterAdministratorToken` is 1), what an administrator creates belongs to the account,
+    /// and no program of the account runs with less. A group inside a group counts. An account
+    /// that the system cannot look up (it was deleted, or its domain does not answer) is not
+    /// one.
+    pub fn is_full_administrator(account: &AccountId) -> bool {
+        if account.0 == ADMINISTRATORS_SID {
+            return true;
+        }
+        let setting = |name: &str| crate::platform::detect::registry_number(UAC_KEY, name);
+        let built_in = account.0.starts_with("S-1-5-21-") && account.0.ends_with("-500");
+        let filtered = setting("EnableLUA") != Some(0) && !(built_in && setting("FilterAdministratorToken") != Some(1));
+        !filtered && member_of_administrators(account).unwrap_or(false)
+    }
+
+    fn member_of_administrators(account: &AccountId) -> Result<bool> {
+        let sid = OwnedSid::parse(&account.0)?;
+        let administrators = OwnedSid::parse(ADMINISTRATORS_SID)?;
+        let mut manager = AUTHZ_RESOURCE_MANAGER_HANDLE::default();
+        // SAFETY: no callbacks and no name; the handle is freed below.
+        unsafe { AuthzInitializeResourceManager(AUTHZ_RM_FLAG_NO_AUDIT.0, None, None, None, PCWSTR::null(), &raw mut manager) }
+            .context("AuthzInitializeResourceManager failed")?;
+        let mut context = AUTHZ_CLIENT_CONTEXT_HANDLE::default();
+        let found = (|| {
+            // SAFETY: a valid SID and resource manager; the context is freed below.
+            unsafe { AuthzInitializeContextFromSid(0, sid.as_psid(), manager, None, LUID::default(), None, &raw mut context) }
+                .context("the groups of the account cannot be read")?;
+            let mut needed = 0u32;
+            // SAFETY: no buffer: the call only says how many bytes the groups take.
+            let _ = unsafe { AuthzGetInformationFromContext(context, AuthzContextInfoGroupsSids, 0, &raw mut needed, std::ptr::null_mut()) };
+            // Eight-byte items, so that the structure in the buffer is aligned.
+            let mut buffer = vec![0u64; (needed as usize).div_ceil(8)];
+            anyhow::ensure!(!buffer.is_empty(), "the account has no groups");
+            let length = (buffer.len() * 8) as u32;
+            // SAFETY: the buffer is `length` bytes long and lives until the end of this closure.
+            unsafe { AuthzGetInformationFromContext(context, AuthzContextInfoGroupsSids, length, &raw mut needed, buffer.as_mut_ptr().cast()) }
+                .context("the groups of the account cannot be read")?;
+            // SAFETY: the call filled the buffer with a TOKEN_GROUPS that holds `GroupCount`
+            // entries, and their SIDs point into the same buffer.
+            Ok(unsafe {
+                let groups = &*buffer.as_ptr().cast::<TOKEN_GROUPS>();
+                std::slice::from_raw_parts(groups.Groups.as_ptr(), groups.GroupCount as usize)
+                    .iter()
+                    .any(|group| group.Attributes & GROUP_ENABLED != 0 && EqualSid(group.Sid, administrators.as_psid()).is_ok())
+            })
+        })();
+        // SAFETY: both were made above and are freed once; a context that was not made is null.
+        unsafe {
+            if !context.0.is_null() {
+                let _ = AuthzFreeContext(context);
+            }
+            let _ = AuthzFreeResourceManager(manager);
+        }
+        found
+    }
+
     #[cfg(test)]
     mod tests {
-        use super::{runner_service_account, virtual_account_sid};
+        use super::{AccountId, is_full_administrator, member_of_administrators, runner_service_account, virtual_account_sid};
+
+        #[test]
+        fn the_members_of_the_administrators_are_found_and_nobody_else() {
+            // The system account is a member.
+            assert!(member_of_administrators(&AccountId("S-1-5-18".to_owned())).unwrap());
+            // The Users group and the local service account are not.
+            for other in ["S-1-5-32-545", "S-1-5-19"] {
+                assert!(!member_of_administrators(&AccountId(other.to_owned())).unwrap(), "{other}");
+            }
+            assert!(is_full_administrator(&AccountId("S-1-5-32-544".to_owned())));
+            // Whatever User Account Control is set to: no member, and an account that does not exist.
+            for other in ["S-1-5-32-545", "S-1-5-19", "S-1-5-21-1-2-3-1234"] {
+                assert!(!is_full_administrator(&AccountId(other.to_owned())), "{other}");
+            }
+        }
 
         #[test]
         fn virtual_account_sid_matches_windows() {

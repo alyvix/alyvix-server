@@ -615,7 +615,7 @@ install folder (executable, `static`, `alyvix_client`) and `python_home` with it
 The orchestrator logs an error at its start when either can be changed by somebody else. Linux:
 the folder does not belong to root, or its group or the others can write it. Windows: its owner,
 or an entry of its permission list that lets write, delete or change the permissions, is an
-account other than the system, the Administrators and the Windows installer. Only the folder
+account other than the system, the Windows installer and the Administrators. Only the folder
 itself is read, not every file under it.
 
 **Windows, before the first start.** Every user can create a folder in `%ProgramData%`, so the
@@ -624,11 +624,21 @@ or a certificate authority that somebody else chose; and who created an item own
 owner can always change its permissions back. So until the orchestrator has started once (it
 then writes the registry value `server_id`), `--configure`, `--setup`, `--fix-permissions` and the
 start of the orchestrator refuse a data folder that is a link or that belongs to an account
-other than the system, the Administrators and the Windows installer, and the same for what it
+other than the system, the Windows installer and the Administrators, and the same for what it
 holds that the services trust: `config.json`, `mapping.json`, `certs`, `secrets`, `license`,
 `proofs`. The message names the item, its owner and the command that gives the folder to the
 Administrators. The first start gives everything to the Administrators and closes the folder;
 from then on the check is not made.
+
+**Who counts as the Administrators.** In these checks (the owner of the data folder, who can
+change a code folder, the checks of `--install-service` and of `--install-runner-service`) the
+group counts, and what an elevated program creates belongs to the group. An account that is a
+member of the group counts only when none of its programs runs without the rights of an
+administrator: when User Account Control is off (`EnableLUA` 0), or for the built-in
+Administrator (unless `FilterAdministratorToken` is 1). There what an administrator creates
+belongs to the account. With User Account Control on, a file of the account of an administrator
+is open to every program of that account, the ones that run without elevation too, so it is
+not trusted.
 
 Other hardening:
 

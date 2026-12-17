@@ -87,17 +87,21 @@ pub fn owner(path: &Path) -> Result<AccountId> {
     Ok(imp::writers(path)?.swap_remove(0))
 }
 
+/// Whether `account` owns the machine anyway: the system, the Windows installer, the
+/// Administrators, and a member of them whose programs all run with the rights of one.
+#[cfg(windows)]
+pub fn owns_the_machine(account: &AccountId) -> bool {
+    use super::identity::{SYSTEM_SID, TRUSTED_INSTALLER_SID, is_full_administrator};
+
+    [SYSTEM_SID, TRUSTED_INSTALLER_SID].contains(&account.0.as_str()) || is_full_administrator(account)
+}
+
 /// The names of the accounts that can change `path`, without the ones that own the machine
-/// anyway (the system, the Administrators, the Windows installer).
+/// anyway.
 #[cfg(windows)]
 pub fn others_who_can_change(path: &Path) -> Result<Vec<String>> {
-    use super::identity::{ADMINISTRATORS_SID, SYSTEM_SID, TRUSTED_INSTALLER_SID, account_name};
-
-    let mut others: Vec<String> = writers(path)?
-        .iter()
-        .filter(|account| ![SYSTEM_SID, ADMINISTRATORS_SID, TRUSTED_INSTALLER_SID].contains(&account.0.as_str()))
-        .map(account_name)
-        .collect();
+    let mut others: Vec<String> =
+        writers(path)?.iter().filter(|account| !owns_the_machine(account)).map(super::identity::account_name).collect();
     others.sort();
     others.dedup();
     Ok(others)

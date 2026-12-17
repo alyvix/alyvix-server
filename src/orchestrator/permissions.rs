@@ -40,11 +40,11 @@ fn apply(errors: &mut Vec<String>, path: &Path, what: &str, set: impl FnOnce(&Pa
     }
 }
 
-/// Refuses an item that the services trust when it is a link, or does not belong to the
-/// administrators or to the system. Returns whether it is a folder.
+/// Refuses an item that the services trust when it is a link, or does not belong to an
+/// administrator or to the system. Returns whether it is a folder.
 #[cfg(windows)]
 fn refuse_foreign(path: &Path, data: &Path) -> Result<bool> {
-    use crate::platform::identity::{ADMINISTRATORS_SID, SYSTEM_SID, TRUSTED_INSTALLER_SID, account_name};
+    use crate::platform::identity::{ADMINISTRATORS_SID, account_name};
 
     const TRUSTED: &str = "The services trust what the data folder holds (the configuration, the keys, the certificates), \
                            and before Alyvix is installed every user of this machine can put files there.";
@@ -58,7 +58,7 @@ fn refuse_foreign(path: &Path, data: &Path) -> Result<bool> {
         );
     }
     let owner = acl::owner(path).with_context(|| format!("read the owner of {}", path.display()))?;
-    if ![SYSTEM_SID, ADMINISTRATORS_SID, TRUSTED_INSTALLER_SID].contains(&owner.0.as_str()) {
+    if !acl::owns_the_machine(&owner) {
         bail!(
             "{} belongs to {}, not to the Administrators or to the system. {TRUSTED} If you put it there yourself, give the \
              data folder to the Administrators from an elevated prompt with: icacls \"{}\" /setowner *{ADMINISTRATORS_SID} /T /L. \
@@ -261,20 +261,21 @@ mod windows_tests {
     use std::path::PathBuf;
 
     use super::refuse_foreign_trees;
-    use crate::platform::identity;
+    use crate::platform::acl;
 
     #[test]
     fn only_what_the_administrators_or_the_system_own_is_trusted() {
         let windows = PathBuf::from(std::env::var_os("SystemRoot").unwrap());
         refuse_foreign_trees(vec![windows.join("System32").join("kernel32.dll"), windows.join("no such file")], &windows).unwrap();
 
-        // What this test creates belongs to its account, or to the Administrators when it runs
-        // as one of them.
+        // What this test creates belongs to its account, or to the Administrators group when
+        // it runs elevated. Without User Account Control an account of the group is trusted as
+        // the group is.
         let folder = std::env::temp_dir().join(format!("alyvix-planted-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(folder.join("certs")).unwrap();
         std::fs::write(folder.join("certs").join("ca.crt"), "planted").unwrap();
         let outcome = refuse_foreign_trees(vec![folder.clone()], &folder);
-        if identity::current_process_is_admin() {
+        if acl::owns_the_machine(&acl::owner(&folder).unwrap()) {
             outcome.unwrap();
         } else {
             let message = format!("{:#}", outcome.unwrap_err());
