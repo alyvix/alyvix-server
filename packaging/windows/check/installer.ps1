@@ -148,6 +148,14 @@ try {
     Set-Content -Encoding ascii -NoNewline -Path "$work\pg-password" -Value $password
     & "$env:PGBIN\initdb.exe" "--pgdata=$work\pg" --username=alyvix "--pwfile=$work\pg-password" --auth=scram-sha-256 --encoding=UTF8 | Out-Null
     & $Server --db-tls-init "$work\pgtls"
+    $rights = (Get-Acl "$work\pgtls\server.key").Access | ForEach-Object { $_.IdentityReference.Value }
+    if (Compare-Object ($rights | Sort-Object) @('BUILTIN\Administrators', 'NT AUTHORITY\SYSTEM')) {
+        throw "the key of PostgreSQL can be reached by: $($rights -join ', ')"
+    }
+    Ok 'only the system and the administrators can read the new key of PostgreSQL'
+    # As the command says: the account that runs PostgreSQL is given the right to read the key.
+    # pg_ctl starts PostgreSQL as this user without the rights of an administrator.
+    icacls "$work\pgtls\server.key" /grant "${env:USERNAME}:R" | Out-Null
     # The role of Alyvix only over TLS, as the lines that --db-tls-init prints.
     Set-Content -Encoding ascii "$work\pg\pg_hba.conf" @(
         'hostssl   all  alyvix  127.0.0.1/32  scram-sha-256'

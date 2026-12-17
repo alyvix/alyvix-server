@@ -880,7 +880,7 @@ Windows installer give it on the standard input with `--configure -`.
 | `--uninstall-service` | Windows: removes the two services. The configuration, the data and the [values left for the installer](#the-values-left-for-the-installer) stay. |
 | `--install-runner-service` / `--uninstall-runner-service` | Windows: installs / removes the service of a runner (see [section 12](#12-services)). |
 | `--fix-permissions` | Applies the permissions of [section 11](#11-file-and-folder-permissions) now. |
-| `--db-tls-init DIR` | Certificates and configuration lines for PostgreSQL TLS. |
+| `--db-tls-init DIR` | Certificates and configuration lines for PostgreSQL TLS. The key is born closed: mode `0600` on Linux; on Windows (elevated prompt only) the system and the Administrators, whatever the permissions of `DIR`, and the administrator gives the account of PostgreSQL the right to read it after the move. |
 | `--new-master-key` | Encrypts every secret and `encrypted_password` again under a new master key. It writes the new key as `master.key.next` first, so an interrupted run can simply be repeated. The orchestrator must be stopped. |
 | `--export-secrets FILE` / `--import-secrets FILE` | Disaster recovery ([section 15](#15-disaster-recovery)). |
 | `--migrate-legacy` | Copies the database of the Python version; secrets go to the store. |

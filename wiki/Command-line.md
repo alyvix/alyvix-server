@@ -55,7 +55,7 @@ The options with two words also take an underscore (`--license_request`), as ear
 
 | Option | Who | What it does |
 | --- | --- | --- |
-| `--db-tls-init DIR` | anyone who can write `DIR` | Writes `root.crt`, `server.crt`, `server.key` into `DIR` for a PostgreSQL on this machine, and prints the settings to change |
+| `--db-tls-init DIR` | Windows: admin. Linux: anyone who can write `DIR` | Writes `root.crt`, `server.crt`, `server.key` into `DIR` for a PostgreSQL on this machine, and prints the settings to change. The key is readable only by who made it (Linux, mode `0600`) or by the administrators (Windows) |
 | `--migrate-legacy` | admin | Copies the old database `alyvix_service` into the database of the server (see [Database](Database#the-move-from-the-old-database)) |
 | `--migrate-legacy --dry-run` | admin | Only counts what would be copied |
 | `--migrate-legacy --force` | admin | Empties a database of the server that already has data, then copies |

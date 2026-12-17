@@ -29,7 +29,38 @@ fn name(common_name: &str) -> DistinguishedName {
     name
 }
 
+/// Windows: a new file takes the permissions of its folder, and this folder is one that the
+/// administrator chose. So the key is written in a new folder that is closed first, gets
+/// permissions of its own there, and is moved into place with them.
+#[cfg(windows)]
+fn write_key(file: &Path, pem: &[u8]) -> Result<()> {
+    use crate::platform::acl;
+
+    let dir = file.parent().context("the key file has no folder")?;
+    let closed = dir.join(format!(".alyvix-key-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir(&closed).with_context(|| format!("create {}", closed.display()))?;
+    let written = (|| {
+        acl::private(&closed)?;
+        let inside = closed.join(KEY_FILE);
+        write_atomic(&inside, pem)?;
+        acl::private(&inside)?;
+        std::fs::rename(&inside, file).with_context(|| format!("move the key to {}", file.display()))
+    })();
+    let _ = std::fs::remove_dir_all(&closed);
+    written
+}
+
+/// Linux: a file of `write_atomic` is born with mode 0600.
+#[cfg(unix)]
+fn write_key(file: &Path, pem: &[u8]) -> Result<()> {
+    write_atomic(file, pem)
+}
+
 pub fn run(dir: &Path) -> Result<()> {
+    // Windows: only an administrator can close the key, and a data folder made by somebody else
+    // is refused later by the installation.
+    #[cfg(windows)]
+    crate::commands::require_admin("--db-tls-init")?;
     std::fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
     let now = OffsetDateTime::now_utc();
 
@@ -62,13 +93,19 @@ pub fn run(dir: &Path) -> Result<()> {
     let ca_file = dir.join(CA_FILE);
     write_atomic(&ca_file, ca_certificate.pem().as_bytes())?;
     write_atomic(&dir.join(CERT_FILE), certificate.pem().as_bytes())?;
-    write_atomic(&dir.join(KEY_FILE), key.serialize_pem().as_bytes())?;
+    write_key(&dir.join(KEY_FILE), key.serialize_pem().as_bytes())?;
 
     let ca_path = std::path::absolute(&ca_file).unwrap_or(ca_file);
     println!("Created {CA_FILE}, {CERT_FILE} and {KEY_FILE} in {}.", dir.display());
     println!();
-    println!("1. Copy {CERT_FILE} and {KEY_FILE} into the PostgreSQL data folder. The key must be readable");
+    println!("1. Move {CERT_FILE} and {KEY_FILE} into the PostgreSQL data folder. The key must be readable");
     println!("   only by the PostgreSQL service account (Linux: owner postgres, mode 0600).");
+    #[cfg(windows)]
+    {
+        println!("   Here only the administrators can read {KEY_FILE}, and a move keeps that. After the move let the");
+        println!("   account of the PostgreSQL service read it (services.msc shows the account in \"Log On As\"):");
+        println!("     icacls \"<data folder>\\{KEY_FILE}\" /grant \"<account>:R\"");
+    }
     println!("2. postgresql.conf:");
     println!("     ssl = on");
     println!("     ssl_cert_file = '{CERT_FILE}'");

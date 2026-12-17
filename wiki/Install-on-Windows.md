@@ -129,6 +129,9 @@ finds the server as it was.
    .\alyvix-server.exe --db-tls-init "C:\ProgramData\Alyvix\db-tls"
    ```
 
+   Run it from an elevated prompt ("Run as administrator"): only the administrators and the
+   system can read the key that it writes.
+
    The command writes `root.crt`, `server.crt` and `server.key`. The certificate is valid for
    `localhost`, `127.0.0.1` and the name of this machine. The command prints what to change next;
    the steps below are the same.
@@ -137,6 +140,14 @@ finds the server as it was.
 
    ```powershell
    Move-Item "C:\ProgramData\Alyvix\db-tls\server.crt", "C:\ProgramData\Alyvix\db-tls\server.key" "$pg\data"
+   ```
+
+   The key keeps its permissions in the move, so let the account of the PostgreSQL service
+   read it (PostgreSQL does not start without):
+
+   ```powershell
+   $account = (Get-CimInstance Win32_Service -Filter "Name LIKE 'postgresql%'").StartName
+   icacls "$pg\data\server.key" /grant "${account}:R"
    ```
 
 5. In `$pg\data\postgresql.conf` set:
