@@ -417,6 +417,25 @@ save; each has a stable `code` and a `message`:
 The last two are the decisions of `RunnerPool::take` made in advance: the run itself would be
 stored as failed with the same code.
 
+**Browser engines.** A revision whose test case needs a browser also requires the engine of its
+settings (`settings.browser.engine` of `testcase.json`), as the capability `browser:chromium`,
+`browser:firefox` or `browser:webkit` (`ingest/report.rs: stored`, for a saved test case and for
+the test case of a report). A runner states the engines that its runtime has installed (see
+[On the machine of the runner](#on-the-machine-of-the-runner)). One rule says what a place lacks,
+for the warnings and for `RunnerPool::take` (`pool.rs: lacks`): a capability lacks when the place
+does not state it, except an engine, which lacks only when the place states at least one engine
+and not this one. A place that states no engine, such as a runner of an older version or one
+whose runtime did not answer, is not counted as lacking any. A missing engine has its own message,
+with the same code:
+
+```text
+No runner of the tenant at the location "rome" has the browser Firefox. An administrator can add
+it to a runner (the container image is built with the browsers of BROWSERS, for example "chromium
+firefox"), or the test case can use another browser: its settings, Browser engine.
+```
+
+A revision saved before the runners stated engines requires no engine.
+
 **The places of a tenant** are the runners of the tenant in the registry that are not revoked,
 connected or not, with the capabilities they said at their last connection
 (`repositories/runners.rs: of_tenant`); and `local` when the server has local slots, as the
@@ -1486,7 +1505,7 @@ with no connection is no place. Today the pool of the orchestrator has no local 
 flowchart TB
     need["Need: tenant, capabilities, location"]
     tenant{"Places with slots that serve the tenant, at the location if one is asked"}
-    able{"Places with every capability"}
+    able{"Places that lack no capability (pool.rs: lacks)"}
     free{"Places with a free slot"}
     none["NoPlace: no_runner_available"]
     missing["NoPlace: capability_missing"]
@@ -2235,7 +2254,7 @@ cannot read. Version 4 adds `prepare` and `prepared`, and `browser_sandbox` in `
 | `enrol` | runner | protocol version, one-time token, certificate request |
 | `enrolled` | orchestrator | client certificate and its end |
 | `refused` | orchestrator | code and message, then the connection is closed |
-| `hello` | runner | protocol version, versions of the executable and of the runtime, platform, capabilities, `browser_sandbox` (`true`, `false`, or `null` when the browser does not start or there is no runtime) |
+| `hello` | runner | protocol version, versions of the executable and of the runtime, platform, capabilities (with `browser:<engine>` for each installed browser engine), `browser_sandbox` (`true`, `false`, or `null` when the browser does not start or there is no runtime) |
 | `welcome` | orchestrator | name, slots, heartbeat |
 | `prepare` | orchestrator | one package list: name, version and hashes of each package, as in `start` |
 | `prepared` | runner | `code`: `null` when the list is installed, else `packages_unavailable`, `packages_hash_mismatch` or `packages_time_limit` |
@@ -2412,7 +2431,13 @@ that a runner which was stopped left behind, and runs `python -I -m alyvix brows
 in a folder like the one of a run, with its environment and its limits (`runner.rs:
 check_browser`): exit code 0 says that the browser starts with its sandbox, 3 that it starts only
 without it, 1 that it does not start. For 3 and 1 the runner writes a warning, and `hello` says
-`false` or `null`. The role runs on Windows and on Linux, as the process of a run.
+`false` or `null`. Then it runs `python -I -m alyvix browsers installed <engine>` the same way for
+`chromium`, `firefox` and `webkit` (`runner.rs: installed_engines`, at most 90 seconds each): exit
+code 0 says that the engine is installed, 1 that it is not. `hello` states `browser`, `network`,
+`filesystem` and `browser:<engine>` for each installed engine. When one answer is anything else,
+or does not come in time, the runner writes a warning and states no engine, so the orchestrator
+does not count it as lacking one. A runner without the runtime asks nothing. The role runs on
+Windows and on Linux, as the process of a run.
 
 Its settings are the file `runner.json` of the configuration folder, and variables
 `ALYVIX_RUNNER_<KEY>` over it (for example `ALYVIX_RUNNER_ORCHESTRATOR`):

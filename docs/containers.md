@@ -206,6 +206,14 @@ docker build --file alyvix-server/packaging/container/Dockerfile --target runner
 The runner target takes two build arguments: `BROWSERS` (default `chromium`) and
 `EXTRA_PYTHON_PACKAGES` (default none), as in `images.env`.
 
+A runner states the browser engines of its image when it connects. A test case whose settings
+name another engine (Firefox or WebKit on an image with `BROWSERS=chromium`) gets the warning
+`capability_missing` when it is saved with a schedule, and a run of it does not start, with the
+message: `No runner of the tenant has the browser Firefox. An administrator can add it to a runner
+(the container image is built with the browsers of BROWSERS, for example "chromium firefox"), or
+the test case can use another browser: its settings, Browser engine.` Build the image with that
+engine in `BROWSERS`, or change the engine of the test case.
+
 - **The private crate `timeperiod` is compiled into the executable on the build machine.** Its
   sources are never part of a build context, of an image layer or of any file of the images.
 - The wheel is mounted for one step of the build only (`RUN --mount=type=bind`), so it is in no
