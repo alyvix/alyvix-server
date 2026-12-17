@@ -90,7 +90,7 @@ The orchestrator sets these at every start, and `--fix-permissions` sets them at
 | `certs/internal/ca.crt` | Administrators full, Users read | root `0644` |
 | `secrets/`, `license/`, `certs/local/`, logs of the orchestrator | Administrators only | root `0700` / `0600` |
 | Logs of the web server | Administrators full, web server modify | `alyvix-web` `0750` |
-| The file of `password_file` | Administrators only, content encrypted with DPAPI | Checked, not set: owner root, no right for the group and the others (`0400` or `0600`, for example) |
+| The file of `password_file` | Administrators only, content encrypted with DPAPI | Checked, not set: it belongs to root, no right for the group and the others (`0400` or `0600`, for example) |
 
 At every start the orchestrator also checks that the installation folder and `python_home` can be
 changed only by root (Windows: only by the Administrators and the system), and writes an error
