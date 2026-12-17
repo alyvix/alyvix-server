@@ -9,6 +9,8 @@
 
 mod endpoint;
 pub mod permissions;
+#[cfg(windows)]
+mod proof;
 mod upgrade;
 
 use std::collections::HashSet;
@@ -72,6 +74,9 @@ pub struct Orchestrator {
     web_account: Option<AccountId>,
     /// Web server processes (PID, start time) whose executable was hashed and found identical.
     verified_web: std::sync::Mutex<HashSet<(u32, u64)>>,
+    /// What a caller shows besides being the account that the system names.
+    #[cfg(windows)]
+    proofs: proof::Proofs,
     pub accounts: AccountCache,
     pub folders: Arc<TenantFolders>,
     pub license: Arc<LicenseService>,
@@ -235,6 +240,11 @@ pub async fn run(overrides: Overrides, on_ready: Option<Box<dyn FnOnce() + Send>
     if !identity::current_process_is_admin() {
         bail!("the Alyvix Orchestrator needs LocalSystem / root: start it as a service, or from an elevated prompt (sudo)");
     }
+    #[cfg(windows)]
+    {
+        let paths = paths.clone();
+        tokio::task::spawn_blocking(move || permissions::refuse_foreign_items(&paths)).await??;
+    }
     {
         let paths = paths.clone();
         if let Err(err) = tokio::task::spawn_blocking(move || platform::ensure_server_id(&paths)).await? {
@@ -349,6 +359,11 @@ pub async fn run(overrides: Overrides, on_ready: Option<Box<dyn FnOnce() + Send>
         (None, Vec::new())
     };
 
+    #[cfg(windows)]
+    let proofs = {
+        let dir = paths.proof_dir();
+        tokio::task::spawn_blocking(move || proof::Proofs::open(dir)).await??
+    };
     let state = Arc::new(Orchestrator {
         db: db.clone(),
         database_password,
@@ -359,6 +374,8 @@ pub async fn run(overrides: Overrides, on_ready: Option<Box<dyn FnOnce() + Send>
         own_hash,
         web_account,
         verified_web: std::sync::Mutex::default(),
+        #[cfg(windows)]
+        proofs,
         accounts: AccountCache::default(),
         folders: Arc::clone(&folders),
         license: Arc::clone(&license),

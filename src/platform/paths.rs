@@ -84,7 +84,8 @@ impl Paths {
         self.config_dir.join("certs")
     }
 
-    fn state_certs(&self) -> PathBuf {
+    /// The `certs` folder of the state (internal CA, local keys, certificates of old versions).
+    pub fn state_certs(&self) -> PathBuf {
         self.state_dir.join("certs")
     }
 
@@ -130,6 +131,12 @@ impl Paths {
     /// The secrets store of the orchestrator.
     pub fn secrets_dir(&self) -> PathBuf {
         self.state_dir.join("secrets")
+    }
+
+    /// Windows: one file for each account that calls the orchestrator, which only that account
+    /// reads: the proof that a caller is the account the system names.
+    pub fn proof_dir(&self) -> PathBuf {
+        self.state_dir.join("proofs")
     }
 
     /// The internal CA certificate, readable by every local user.

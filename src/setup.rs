@@ -451,7 +451,10 @@ fn read_lines(input: impl std::io::BufRead) -> Result<Vec<String>> {
 pub fn configure(arguments: &[String]) -> Result<()> {
     require_admin("--configure")?;
     let assignments = if arguments == ["-"] { parse_arguments(&read_lines(std::io::stdin().lock())?)? } else { parse_arguments(arguments)? };
-    let file = Paths::resolve()?.config_file();
+    let paths = Paths::resolve()?;
+    #[cfg(windows)]
+    crate::orchestrator::permissions::refuse_foreign_items(&paths)?;
+    let file = paths.config_file();
     let (text, changed) = prepare(&file, &assignments)?;
     write_and_report(&file, &text, &changed)
 }
@@ -576,7 +579,10 @@ pub fn setup() -> Result<()> {
     if !std::io::stdin().is_terminal() {
         bail!("--setup asks its questions in a console, and its input is not one: give the values with alyvix-server --configure KEY=VALUE … instead");
     }
-    let file = Paths::resolve()?.config_file();
+    let paths = Paths::resolve()?;
+    #[cfg(windows)]
+    crate::orchestrator::permissions::refuse_foreign_items(&paths)?;
+    let file = paths.config_file();
     let questions = questions(&parse(&read_config(&file)?, &file)?, &detect::found())?;
     println!("The answers go into {}. Enter takes the answer in brackets; nothing is written before you confirm.", file.display());
     let assignments = interview(&questions, &mut std::io::stdout(), read_answer)?;

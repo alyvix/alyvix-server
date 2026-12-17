@@ -75,10 +75,32 @@ pub fn tenant_folder(path: &Path, accounts: &[AccountId]) -> Result<()> {
 /// The accounts that can change a file, or what a folder holds: its owner, who may always
 /// rewrite the permissions, and every account that an entry of the permission list lets write
 /// the file (in a folder: add a file or delete one), delete it or change its permissions. A file
-/// without a permission list is open to everyone.
+/// without a permission list is open to everyone. The owner comes first.
 #[cfg(windows)]
 pub fn writers(path: &Path) -> Result<Vec<AccountId>> {
     imp::writers(path)
+}
+
+/// The owner of a file or folder: the account that created it, until somebody gives it away.
+#[cfg(windows)]
+pub fn owner(path: &Path) -> Result<AccountId> {
+    Ok(imp::writers(path)?.swap_remove(0))
+}
+
+/// The names of the accounts that can change `path`, without the ones that own the machine
+/// anyway (the system, the Administrators, the Windows installer).
+#[cfg(windows)]
+pub fn others_who_can_change(path: &Path) -> Result<Vec<String>> {
+    use super::identity::{ADMINISTRATORS_SID, SYSTEM_SID, TRUSTED_INSTALLER_SID, account_name};
+
+    let mut others: Vec<String> = writers(path)?
+        .iter()
+        .filter(|account| ![SYSTEM_SID, ADMINISTRATORS_SID, TRUSTED_INSTALLER_SID].contains(&account.0.as_str()))
+        .map(account_name)
+        .collect();
+    others.sort();
+    others.dedup();
+    Ok(others)
 }
 
 /// How the owner and the mode are chosen on Linux; on Windows the entries, and whether the

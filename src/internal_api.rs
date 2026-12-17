@@ -61,6 +61,20 @@ pub mod agent {
     pub const HANDSHAKE: &str = "/agent/v1/handshake";
     pub const PERFORMANCES: &str = "/agent/v1/performances/{testcase_id}";
     pub const LOG: &str = "/agent/v1/log";
+    /// Does nothing: an agent asks it to learn the proof of its account before it sends measures.
+    pub const READY: &str = "/agent/v1/ready";
+}
+
+/// Windows: the header of the answer 401 that asks for the proof of the caller's account. Its
+/// value is the name of the file with the proof, in the proofs folder of the data folder.
+pub const PROOF_FILE_HEADER: &str = "alyvix-proof-file";
+/// The proof is the password of Basic credentials with this user name.
+pub const PROOF_USER: &str = "alyvix";
+
+/// The name of a proof file is the identifier of a Windows account (`S-1-5-21-...`), and
+/// nothing that could lead out of the proofs folder.
+pub fn is_proof_file_name(name: &str) -> bool {
+    name.strip_prefix("S-1-").is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|byte| byte.is_ascii_digit() || byte == b'-'))
 }
 
 /// The tenant that asks where one of its "run now" requests is.

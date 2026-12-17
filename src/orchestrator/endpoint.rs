@@ -7,6 +7,7 @@
 //! client socket. `/web/v1` answers only the web server (its service account, or an elevated
 //! administrator, running this very executable); `/agent/v1` answers only the OS account of an
 //! agent, and every answer is limited to that agent and its tenant. Every refusal is logged.
+//! On Windows the caller also shows the proof of that account (`proof.rs`).
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
@@ -28,6 +29,8 @@ use crate::alpha::scheduler::{Asked, RunNow, Status};
 use crate::alpha::tenant_secrets;
 use crate::entities::agents;
 use crate::integrations::core_version;
+#[cfg(windows)]
+use crate::internal_api::PROOF_FILE_HEADER;
 use crate::internal_api::{
     AGENT_BODY_LIMIT, AgentsChanged, DatabasePassword, ErrorBody, Filenames, Handshake, LicenseRequest, LicenseStatus,
     LicenseUpload, NatsCertificates, OtelCredentials, Presence, PresenceKind, PresenceQuery, Registration, RunRequestQuery,
@@ -129,6 +132,7 @@ pub fn router(state: Shared) -> Router {
     let agent = Router::new()
         .route(agent::HANDSHAKE, post(handshake))
         .route(agent::LOG, post(agent_log))
+        .route(agent::READY, get(agent_ready))
         .layer(DefaultBodyLimit::max(WEB_BODY_LIMIT))
         .merge(Router::new().route(agent::PERFORMANCES, post(performances)).layer(DefaultBodyLimit::max(AGENT_BODY_LIMIT)))
         .layer(axum::middleware::from_fn_with_state(Arc::clone(&state), authorize_agent));
@@ -162,6 +166,31 @@ async fn caller(state: &Orchestrator, address: Option<SocketAddr>) -> Result<Pee
     })
 }
 
+/// Windows: None when `shown`, the proof of a request, is the one of the account of `peer`;
+/// otherwise the answer 401 that names the file where the account reads it.
+#[cfg(windows)]
+async fn proof_missing(state: &Shared, peer: &Peer, shown: Option<String>) -> Option<Response> {
+    let wrong = shown.is_some();
+    let (orchestrator, account) = (Arc::clone(state), peer.account.clone());
+    let held = tokio::task::spawn_blocking(move || orchestrator.proofs.check(&account, shown.as_deref())).await;
+    match held {
+        Ok(Ok(true)) => None,
+        Ok(Ok(false)) => {
+            if wrong {
+                tracing::warn!(
+                    class_name = "OrchestratorEndpoint",
+                    "A caller showed a proof that is not the one of its account: {}",
+                    describe(peer)
+                );
+            }
+            let body = ErrorBody { code: "proof-required".to_owned(), message: "show the proof of this account".to_owned() };
+            Some((StatusCode::UNAUTHORIZED, [(PROOF_FILE_HEADER, peer.account.0.clone())], Json(body)).into_response())
+        }
+        Ok(Err(err)) => Some(Refusal::Internal(err).into_response()),
+        Err(err) => Some(Refusal::Internal(err.into()).into_response()),
+    }
+}
+
 async fn authorize_web(State(state): State<Shared>, request: Request, next: Next) -> Response {
     let what = format!("{} {}", request.method(), request.uri().path());
     let peer = match caller(&state, client_address(&request)).await {
@@ -171,6 +200,10 @@ async fn authorize_web(State(state): State<Shared>, request: Request, next: Next
     if let Err(reason) = state.check_web_caller(&peer).await {
         tracing::error!(class_name = "WebServerAuthorization", "Refused {what} to {}: {reason}", describe(&peer));
         return Refusal::Forbidden(reason).into_response();
+    }
+    #[cfg(windows)]
+    if let Some(answer) = proof_missing(&state, &peer, super::proof::shown(request.headers())).await {
+        return answer;
     }
     next.run(request).await
 }
@@ -183,6 +216,10 @@ async fn authorize_agent(State(state): State<Shared>, mut request: Request, next
     };
     match state.agent_of(&peer).await {
         Ok(agent) => {
+            #[cfg(windows)]
+            if let Some(answer) = proof_missing(&state, &peer, super::proof::shown(request.headers())).await {
+                return answer;
+            }
             request.extensions_mut().insert(AgentCaller { agent, peer });
             next.run(request).await
         }
@@ -285,6 +322,10 @@ async fn agent_log(
     }
     admin::add_log(&state.db, row).await.map_err(|err| Refusal::Internal(anyhow::anyhow!("log row not stored: {err}")))?;
     Ok(Json(serde_json::json!({"success": true})))
+}
+
+async fn agent_ready() -> Json<Value> {
+    Json(serde_json::json!({"success": true}))
 }
 
 // --- web server routes ----------------------------------------------------------------------------

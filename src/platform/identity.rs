@@ -61,8 +61,8 @@ pub fn hex(bytes: &[u8]) -> String {
 
 #[cfg(windows)]
 pub use windows_impl::{
-    ADMINISTRATORS_SID, SYSTEM_SID, USERS_SID, account_name, current_process_is_admin, resolve_account,
-    runner_service_account, web_server_account,
+    ADMINISTRATORS_SID, SYSTEM_SID, TRUSTED_INSTALLER_SID, USERS_SID, account_name, current_process_is_admin,
+    resolve_account, runner_service_account, web_server_account,
 };
 #[cfg(unix)]
 pub use unix_impl::{current_process_is_admin, resolve_account, web_server_account};
@@ -81,6 +81,9 @@ mod windows_impl {
     pub const SYSTEM_SID: &str = "S-1-5-18";
     pub const ADMINISTRATORS_SID: &str = "S-1-5-32-544";
     pub const USERS_SID: &str = "S-1-5-32-545";
+    /// `NT SERVICE\TrustedInstaller`, the installer of Windows: it owns what is under
+    /// `Program Files` and the files of Windows.
+    pub const TRUSTED_INSTALLER_SID: &str = "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464";
 
     /// A SID allocated by `ConvertStringSidToSidW`, freed on drop.
     pub struct OwnedSid(PSID);

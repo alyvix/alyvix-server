@@ -17,6 +17,8 @@ Security model (see SECURITY.md of Alyvix Server):
   and screenshot to the web server.
 - The orchestrator is verified with the internal CA. It identifies the agent by the OS account
   that owns the connection, so the agent never says who it is.
+- On Windows the orchestrator also asks for the proof of the account: the text of a file that only
+  this account reads, in the folder `proofs` of the data folder. Its answer 401 names the file.
 - Only one copy runs per account: a second logon finds the lock file taken and exits.
 """
 
@@ -187,7 +189,13 @@ if os.name != "nt":
     os.environ.setdefault("username", USERNAME)
 PRIVATE_FOLDER = private_folder()
 CA_CERT = arguments.ca_cert
-ORCHESTRATOR = f"https://127.0.0.1:{arguments.orchestrator_port}"
+ORCHESTRATOR_ADDRESS = f"127.0.0.1:{arguments.orchestrator_port}"
+ORCHESTRATOR = f"https://{ORCHESTRATOR_ADDRESS}"
+# The internal CA is <data folder>/certs/internal/ca.crt; the proofs are in <data folder>/proofs.
+PROOF_FOLDER = Path(CA_CERT).resolve().parents[2] / "proofs"
+PROOF_USER = "alyvix"
+# The proof of this account, once the orchestrator asked for it.
+proof = None
 error_level = {"off": ErrorLevel.OFF, "debug": ErrorLevel.DEBUG}.get(arguments.log_level, ErrorLevel.ERROR)
 
 run_data = {}
@@ -198,12 +206,51 @@ test_case_id = None
 lock = threading.Lock()
 
 
+# --- requests to the orchestrator ---------------------------------------------------------------
+
+
+def read_proof(response):
+    """True when the answer asked for the proof of this account and its file was read."""
+    global proof
+    name = response.headers.get("alyvix-proof-file", "")
+    # The name is the identifier of this account, never a path.
+    if response.status_code != 401 or re.fullmatch(r"S-1-[0-9-]+", name) is None:
+        return False
+    proof = (PROOF_FOLDER / name).read_text(encoding="ascii").strip()
+    return True
+
+
+def ask_orchestrator(method, path, body=None):
+    """One request to the orchestrator; it goes a second time when the proof was asked for."""
+    for attempt in range(2):
+        response = requests.request(
+            method,
+            ORCHESTRATOR + path,
+            json=body,
+            auth=(PROOF_USER, proof) if proof else None,
+            timeout=REQUEST_TIMEOUT,
+            verify=CA_CERT,
+        )
+        if attempt == 1 or not read_proof(response):
+            break
+    return response
+
+
+def orchestrator_with_proof():
+    """The address of the orchestrator for a request that the Alyvix library sends itself."""
+    # The request that does nothing makes sure that the proof is the one of this moment.
+    ask_orchestrator("GET", "/agent/v1/ready")
+    if not proof:
+        return ORCHESTRATOR
+    return f"https://{PROOF_USER}:{proof}@{ORCHESTRATOR_ADDRESS}"
+
+
 # --- logging ----------------------------------------------------------------------------------
 
 
 def send_log(message_dict):
     try:
-        response = requests.post(ORCHESTRATOR + "/agent/v1/log", json=message_dict, timeout=REQUEST_TIMEOUT, verify=CA_CERT)
+        response = ask_orchestrator("POST", "/agent/v1/log", message_dict)
         if response.status_code != 200:
             write_log(message_dict)
     except Exception:
@@ -427,7 +474,7 @@ def run_one_test_case(data):
             "tenant_id": data["tenant_id"],
         }
         AlyvixServerManager().publish_message_v2(
-            ORCHESTRATOR + "/agent/v1/performances/" + str(current_test_case_id),
+            orchestrator_with_proof() + "/agent/v1/performances/" + str(current_test_case_id),
             objects=performances,
             start_time=start_time,
             filename=filename_no_extension,
@@ -622,7 +669,7 @@ def handshake(port, fingerprint):
     body = {"port": port, "certificate_sha256": fingerprint}
     while True:
         try:
-            response = requests.post(ORCHESTRATOR + "/agent/v1/handshake", json=body, timeout=REQUEST_TIMEOUT, verify=CA_CERT)
+            response = ask_orchestrator("POST", "/agent/v1/handshake", body)
             if response.status_code == 200:
                 log_debug(f"registered on port {port}")
                 return

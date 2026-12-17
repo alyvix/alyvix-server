@@ -5,11 +5,15 @@
 //!
 //! It trusts only the internal CA (`ca.crt`, writable only by admins), so a process that took the
 //! orchestrator's port while it was stopped cannot receive the secrets the web server forwards.
+//!
+//! On Windows the orchestrator also asks for the proof of the account of the caller: a file that
+//! only that account reads. The first answer names the file; the request goes again with it.
 
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use anyhow::{Context, Result, anyhow};
-use reqwest::Method;
+use anyhow::{Context, Result, anyhow, ensure};
+use reqwest::{Method, StatusCode};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
@@ -22,9 +26,10 @@ use crate::alpha::scheduler::{Asked, RunNow, Status};
 use crate::internal_api::{
     AgentsChanged, DatabasePassword, ErrorBody, Filenames, LicenseRequest, LicenseStatus, LicenseUpload,
     NatsCertificates, OtelCredentials, Presence, PresenceKind, Registration, SecretChanged, SecretNameQuery, SecretNames,
-    SecretValue, TenantSecret, Version, web,
+    PROOF_FILE_HEADER, PROOF_USER, SecretValue, TenantSecret, Version, is_proof_file_name, web,
 };
 use crate::pki;
+use crate::platform::Paths;
 use crate::secrets::SecretString;
 
 const TIMEOUT: Duration = Duration::from_secs(120);
@@ -41,6 +46,8 @@ pub struct Refused {
 pub struct OrchestratorClient {
     client: reqwest::Client,
     base: String,
+    /// The proof of the account of this process, once the orchestrator asked for it.
+    proof: Arc<Mutex<Option<SecretString>>>,
 }
 
 impl OrchestratorClient {
@@ -50,15 +57,41 @@ impl OrchestratorClient {
             .no_proxy()
             .timeout(TIMEOUT)
             .build()?;
-        Ok(Self { client, base: format!("https://127.0.0.1:{port}") })
+        Ok(Self { client, base: format!("https://127.0.0.1:{port}"), proof: Arc::default() })
     }
 
-    async fn call<T: DeserializeOwned, B: Serialize>(&self, method: Method, path: &str, body: Option<&B>) -> Result<T> {
+    async fn ask<B: Serialize>(&self, method: Method, path: &str, body: Option<&B>) -> Result<reqwest::Response> {
         let mut request = self.client.request(method, format!("{}{path}", self.base));
+        let proof = self.proof.lock().unwrap_or_else(PoisonError::into_inner).as_ref().map(|proof| proof.expose().to_owned());
+        if let Some(proof) = proof {
+            request = request.basic_auth(PROOF_USER, Some(proof));
+        }
         if let Some(body) = body {
             request = request.json(body);
         }
-        let response = request.send().await.with_context(|| format!("cannot reach the orchestrator for {path}"))?;
+        request.send().await.with_context(|| format!("cannot reach the orchestrator for {path}"))
+    }
+
+    /// Reads the proof of this account from the file that the orchestrator named.
+    async fn read_proof(&self, name: &str) -> Result<()> {
+        ensure!(is_proof_file_name(name), "the orchestrator named a proof file that is not the one of an account");
+        let file = Paths::resolve()?.proof_dir().join(name);
+        let text = tokio::fs::read_to_string(&file)
+            .await
+            .with_context(|| format!("cannot read {}, the proof that this account calls the orchestrator", file.display()))?;
+        *self.proof.lock().unwrap_or_else(PoisonError::into_inner) = Some(SecretString::new(text.trim()));
+        Ok(())
+    }
+
+    async fn call<T: DeserializeOwned, B: Serialize>(&self, method: Method, path: &str, body: Option<&B>) -> Result<T> {
+        let mut response = self.ask(method.clone(), path, body).await?;
+        let named = response.headers().get(PROOF_FILE_HEADER).and_then(|name| name.to_str().ok()).map(str::to_owned);
+        if response.status() == StatusCode::UNAUTHORIZED
+            && let Some(name) = named
+        {
+            self.read_proof(&name).await?;
+            response = self.ask(method, path, body).await?;
+        }
         let status = response.status();
         if !status.is_success() {
             let code = response.json::<ErrorBody>().await.map(|error| error.code).unwrap_or_default();

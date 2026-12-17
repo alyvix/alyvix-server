@@ -128,6 +128,8 @@ pub async fn migrate_legacy(overrides: &Overrides, options: MigrateOptions) -> R
 pub fn fix_permissions() -> Result<()> {
     require_admin("--fix-permissions")?;
     let paths = Paths::resolve()?;
+    #[cfg(windows)]
+    permissions::refuse_foreign_items(&paths)?;
     permissions::create_folders(&paths)?;
     SecretStore::open(&paths.secrets_dir(), true)?;
     let web_account = identity::web_server_account().ok();
@@ -317,14 +319,9 @@ mod windows_services {
     use super::require_admin;
     use crate::alpha::runner::RunnerSettings;
     use crate::desktop::logon_task::delete_task;
-    use crate::platform::identity::{
-        self, ADMINISTRATORS_SID, ORCHESTRATOR_SERVICE_NAME, RUNNER_SERVICE_NAME, SYSTEM_SID, WEB_SERVICE_NAME,
-    };
+    use crate::platform::acl::others_who_can_change;
+    use crate::platform::identity::{self, ORCHESTRATOR_SERVICE_NAME, RUNNER_SERVICE_NAME, WEB_SERVICE_NAME};
     use crate::platform::{Paths, acl};
-
-    /// `NT SERVICE\TrustedInstaller`, the installer of Windows: it owns what is under
-    /// `Program Files`.
-    const TRUSTED_INSTALLER_SID: &str = "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464";
 
     /// Names of the services of the previous versions: the single service of the first versions
     /// of this server, and `Alyvix Service` of the older product.
@@ -584,18 +581,6 @@ mod windows_services {
             }
         }
         Ok(())
-    }
-
-    /// The accounts that can change `path`, without the ones that own the machine anyway.
-    fn others_who_can_change(path: &Path) -> Result<Vec<String>> {
-        let mut others: Vec<String> = acl::writers(path)?
-            .iter()
-            .filter(|account| ![SYSTEM_SID, ADMINISTRATORS_SID, TRUSTED_INSTALLER_SID].contains(&account.0.as_str()))
-            .map(identity::account_name)
-            .collect();
-        others.sort();
-        others.dedup();
-        Ok(others)
     }
 
     /// `runner.json` as the runner service will read it. The runner starts the programs of the
