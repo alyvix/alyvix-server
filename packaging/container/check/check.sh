@@ -163,6 +163,10 @@ jq --arg name "$runner_name" '.[] | select(.name == $name) | {executable_version
 jq --exit-status --arg name "$runner_name" '.[] | select(.name == $name) | .runtime_version != null and (.capabilities | index("browser") != null)' \
     "$work/body" > /dev/null || fail "the runner reported no runtime or no browser"
 ok "the runner reported its runtime and the capability browser"
+# Every image has Chromium: the runner found it and states it as its engine.
+jq --exit-status --arg name "$runner_name" '.[] | select(.name == $name) | .capabilities | index("browser:chromium") != null' \
+    "$work/body" > /dev/null || fail "the runner did not state the browser engine chromium"
+ok "the runner stated the browser engine chromium"
 # What the runner found when it started, with the check of the runtime.
 jq --exit-status --arg name "$runner_name" '.[] | select(.name == $name) | .browser_sandbox == true' "$work/body" > /dev/null ||
     fail "the runner did not report a browser that starts with its sandbox"
