@@ -97,7 +97,7 @@ It rejects a source database older than 2.9.0. When the destination database alr
 
 - The tracing layer enqueues the row (queue of 10_000, non-blocking send).
 - A task writes them in batches of 100.
-- When the database is not attached yet, the queue is full, the channel is closed, or the INSERT fails, a dedicated thread (`log-fallback`) appends the row to `<log_dir>/YYYYMMDD_AlyvixService.log`.
+- When the database is not attached yet, the queue is full, the channel is closed, or the INSERT fails, a dedicated thread (`log-fallback`) appends the row to `YYYYMMDD_AlyvixService.log` in the log folder of the process (`<log_dir>/orchestrator` or `<log_dir>/webserver`).
 - Two targets are not persisted: `alyvix_server::access` (one line per request) and `alyvix_server::logging` (so a writer failure does not re-enter the queue).
 - In the table the level is only `ERROR` (tracing warn and error) or `DEBUG` (everything else). The console prints the same events of this crate (dependencies: the same level, never below WARN); `server.access_log` adds the HTTP request lines on the console only. The filter that decides what enters the table is `server.log_level`: `error` (default), `debug`, `off`.
 - HTTP lines reach the console when `server.access_log` is `true` (environment variable `ALYVIX_SERVER__ACCESS_LOG=true`), or when `server.log_level` is `debug`. The flag prints only those lines; `debug` prints them together with every other debug event. Default is `false`.
