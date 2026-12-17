@@ -133,7 +133,7 @@ a valid token without a role gets 403 `forbidden`.
     "local_slots": 0,
     "runners": [
       { "name": "rome-1", "tenant_id": 3, "location": "rome", "slots": 2, "free": 1, "busy": 1 },
-      { "name": "shared-1", "tenant_id": null, "location": "default", "slots": 4, "free": 4, "busy": 0 }
+      { "name": "office-1", "tenant_id": 5, "location": "default", "slots": 4, "free": 4, "busy": 0 }
     ]
   },
   "scheduler": { "seats": 3, "waiting": 2, "in_progress": 3, "longest_wait_seconds": 41 }
@@ -255,18 +255,20 @@ _Where an error of `/alpha/v1` gets its body. The route does not know the reques
 | `forbidden` | 403 | The token is valid, but the role or the tenants of the caller do not allow the request, or the tenant does not exist |
 | `user_required` | 403 | See [Personal access tokens](#personal-access-tokens) |
 | `not_found` | 404 | No such address, or nothing of the tenant there: a test case, a run, a picture or an artifact of another tenant is not found |
+| `request_unknown` | 404 | See [Schedules in the API](#schedules-in-the-api) |
 | `method_not_allowed` | 405 | The address does not take the method |
-| `name_taken`, `testcase_exists`, `lease_held`, `runner_revoked`, `testcase_unavailable`, `run_exists` | 409 | See the routes |
+| `name_taken`, `testcase_exists`, `lease_held`, `runner_revoked`, `testcase_unavailable`, `run_exists`, `report_missing`, `report_too_large` | 409 | See the routes |
 | `head_changed` | 412 | See [Saving a new head](#saving-a-new-head) |
 | `too_large` | 413 | The body is over the limit of the route |
 | `range_not_satisfiable` | 416 | See [Runs in the API](#runs-in-the-api) |
-| `invalid_request`, `archive_invalid`, `report_invalid`, `testcase_mismatch`, `tenant_unknown`, `testcase_unknown`, `timeperiod_unknown`, `role_not_allowed` | 422 | The request breaks a rule |
+| `invalid_request`, `archive_invalid`, `report_invalid`, `testcase_mismatch`, `tenant_unknown`, `testcase_unknown`, `timeperiod_unknown`, `location_unknown`, `role_not_allowed` | 422 | The request breaks a rule |
 | `package_not_allowed`, `requirements_invalid` | 422 | See [The package allow list](#the-package-allow-list) |
 | `too_many_secrets` | 422 | See [Parameters and secrets of a tenant](#parameters-and-secrets-of-a-tenant) |
 | `too_many_files`, `files_too_large` | 422 | See [Files of a tenant](#files-of-a-tenant) |
 | `if_match_missing` | 428 | See [Saving a new head](#saving-a-new-head) |
 | `internal_error` | 500 | Anything else; the details are in the log |
 | `queue_full` | 503 | See [Schedules in the API](#schedules-in-the-api) |
+| `report_timeout` | 503 | See [The report file of a run](#the-report-file-of-a-run) |
 | `server_busy` | 503 | Too many large bodies, or too many uploaded files to unpack, at the same time: the request waited 30 seconds for its turn. Send it again |
 
 ## Test cases in the API
@@ -355,7 +357,8 @@ their tenant (`ON DELETE RESTRICT`). The route of every version that deletes a t
 (`DELETE /v6/super-admin/tenants/{tenant_id}`) asks first (`alpha::db::keeps_tenant`) and answers
 409 with a message when the tenant has such rows, before the orchestrator deletes the folder of
 the tenant. Without the schema `alpha` it answers as before. Only what configures a tenant goes
-with it: its allow list of packages and its parameters (`ON DELETE CASCADE`), and its secrets,
+with it: its allow list of packages, its parameters, its files, the access tokens limited to it
+and its rows of `sync_state` (`ON DELETE CASCADE`), and its secrets,
 which the orchestrator removes with the other secrets of a tenant that no longer exists.
 
 ## Schedules in the API
@@ -805,7 +808,7 @@ of it.
 | `GET .../runs/{run_id}/screenshots/{span_id}/{role}` | A screenshot of a span (`success`, `failure` or `annotation`) as one image file: WebP, or PNG with `?format=png` |
 | `GET .../runs/{run_id}/artifacts/{kind}` | An artifact (`video`, `network_log`, `diagnostic_trace`, `flow` or `log`), whole or one range of its bytes. `?number=<n>` picks a video of a later page: the `number` that the run lists for it; without it, the first one |
 | `GET .../runs/{run_id}/report` | The run as one report file (`.report.alyvix`), which the runtime and the editor open as a file of `alyvix run`, see [The report file of a run](#the-report-file-of-a-run) |
-| `POST /alpha/v1/{tenant_name}/runs` | Editors only: stores the report file of a run made outside the server, see [Uploading a report](#uploading-a-report) |
+| `POST /alpha/v1/{tenant_name}/runs` | Editors, administrators and uploaders: stores the report file of a run made outside the server, see [Uploading a report](#uploading-a-report) |
 
 - **The times of `from` and `to`** are written as in RFC 3339, with `Z` or an offset whose `+` is
   sent as `%2B`. With them PostgreSQL reads only the partitions of their months: the statement has
@@ -1881,7 +1884,7 @@ sequenceDiagram
     P->>D: StoredRun::read: the run, its spans and metrics, the names of the test case and of the tenant
     par each OpenTelemetry channel
         P->>O: the spans of the trace, sent by the batch processor of the channel to /v1/traces
-        P->>O: the points of alyvix.measure.duration to /v1/metrics, at most 12 seconds
+        P->>O: the points of alyvix.measure.duration to /v1/metrics, at most 10 seconds
     and each NATS channel
         P->>N: line protocol version 2 on the subject of the channel with .v2, at most 20 seconds
     end
