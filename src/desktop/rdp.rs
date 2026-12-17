@@ -21,6 +21,12 @@ use tokio::sync::oneshot;
 /// Worker did: some RDP stacks refuse a loopback client on `127.0.0.1`.
 pub const LOCAL_HOST: &str = "127.0.0.2";
 const OUTPUT_CAPACITY: usize = 64;
+/// The port of xrdp.
+#[cfg(unix)]
+const RDP_PORT: u16 = 3389;
+/// The accounts of people start here; the accounts of the system are below.
+#[cfg(unix)]
+const FIRST_USER_ID: u32 = 1000;
 /// How long a graceful disconnect may take before the connection is dropped.
 const CLOSE_GRACE: Duration = Duration::from_secs(15);
 
@@ -103,7 +109,35 @@ impl RdpTarget {
             // The session gets the keyboard layout of the client, as with the Microsoft client.
             builder = builder.with_keyboard_layout(layout);
         }
+        #[cfg(windows)]
+        if self.host == LOCAL_HOST {
+            // Only Network Level Authentication: the password goes to a server that has proved
+            // that it knows it already, never to a program that only listens on the port.
+            builder = builder.with_tls(false);
+        }
         builder.build().context("invalid RDP configuration")
+    }
+
+    /// xrdp gets the password before it proves anything, and every user can listen on its port
+    /// while xrdp is stopped. So the local connection starts only when the listener belongs to
+    /// the system: as long as that one listens, nobody else can take the port.
+    #[cfg(unix)]
+    fn refuse_foreign_listener(&self) -> Result<()> {
+        if self.host != LOCAL_HOST {
+            return Ok(());
+        }
+        let address: std::net::Ipv4Addr = LOCAL_HOST.parse().context("invalid local RDP address")?;
+        let listeners = crate::platform::peer::listener_uids(address, RDP_PORT);
+        if listeners.is_empty() {
+            anyhow::bail!("nothing listens on port {RDP_PORT} of this machine: start xrdp (systemctl start xrdp)");
+        }
+        if let Some(uid) = listeners.iter().find(|uid| **uid >= FIRST_USER_ID) {
+            anyhow::bail!(
+                "the program that listens on port {RDP_PORT} belongs to the user with id {uid}, not to the system, \
+                 so the password of the account is not sent to it: stop that program and start xrdp"
+            );
+        }
+        Ok(())
     }
 }
 
@@ -135,6 +169,8 @@ impl RdpConnection {
     pub fn start(target: &RdpTarget) -> Result<Self> {
         let config = target.headless_config()?;
         let account = target.account();
+        #[cfg(unix)]
+        let target = target.clone();
         let (output, mut events) = output_channel(OUTPUT_CAPACITY);
         let client = RdpClient::new(config, output).with_desktop_updates();
         let input = client.input_sender();
@@ -143,6 +179,12 @@ impl RdpConnection {
             .name(format!("rdp {account}"))
             .spawn(move || {
                 let _done = done_sender;
+                // Read here: this thread may wait for the files of the kernel.
+                #[cfg(unix)]
+                if let Err(err) = target.refuse_foreign_listener() {
+                    tracing::error!(class_name = "RdpConnection", "No connection for {account}: {err:#}");
+                    return;
+                }
                 let runtime = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
                     Ok(runtime) => runtime,
                     Err(err) => {

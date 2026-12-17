@@ -122,7 +122,9 @@ the `client`, `connector`, `pdu` and `rustls` features: no window, no clipboard,
 (the WebAuthn redirection of IronRDP needs exports that `webauthn.dll` of Windows Server 2019
 does not have).
 
-- Target: `127.0.0.2:3389`, CredSSP, colour depth 32, the
+- Target: `127.0.0.2:3389`. On Windows only CredSSP is offered to it (`with_tls(false)`); on
+  Linux the connection starts only when every listener of the port belongs to a system account
+  (`peer::listener_uids`, read on the thread of the connection). Colour depth 32, the
   width, height and scaling factor of the session, the keyboard layout of the service process on
   Windows. Bulk compression is off because xrdp sends reactivation PDUs compressed.
 - The decoded screen updates are dropped: the agent works on the server side.

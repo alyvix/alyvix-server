@@ -41,6 +41,12 @@ pub fn listener_account(port: u16) -> Result<Option<AccountId>> {
     imp::listener_account(port)
 }
 
+/// The uids of the sockets that listen on `port` of `address` or of every address.
+#[cfg(unix)]
+pub fn listener_uids(address: std::net::Ipv4Addr, port: u16) -> Vec<u32> {
+    imp::listener_uids(&imp::rows(), address, port)
+}
+
 /// The file to hash to check the executable of `peer`.
 pub fn executable_to_hash(peer: &Peer) -> PathBuf {
     #[cfg(unix)]
@@ -250,7 +256,7 @@ mod imp {
             .collect()
     }
 
-    fn rows() -> Vec<Row> {
+    pub(super) fn rows() -> Vec<Row> {
         ["/proc/net/tcp", "/proc/net/tcp6"]
             .iter()
             .filter_map(|file| std::fs::read_to_string(file).ok())
@@ -325,6 +331,17 @@ mod imp {
             })
             .map(|row| AccountId(row.uid)))
     }
+
+    pub(super) fn listener_uids(rows: &[Row], address: std::net::Ipv4Addr, port: u16) -> Vec<u32> {
+        // The kernel prints the four bytes of an address as one number of the machine.
+        let plain = format!("{:08X}", u32::from_ne_bytes(address.octets()));
+        let mapped = format!("0000000000000000FFFF0000{plain}");
+        rows.iter()
+            .filter(|row| row.state == LISTEN && row.local.1 == port)
+            .filter(|row| row.local.0 == plain || row.local.0 == mapped || is_any(&row.local.0))
+            .map(|row| row.uid)
+            .collect()
+    }
 }
 
 #[cfg(test)]
@@ -358,7 +375,25 @@ mod own_process_tests {
 
 #[cfg(all(test, unix))]
 mod tests {
-    use super::imp::parse_table;
+    use std::net::Ipv4Addr;
+
+    use super::imp::{listener_uids, parse_table};
+
+    #[test]
+    fn finds_who_listens_on_a_port_of_an_address() {
+        let table = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n\
+            0: 00000000:0D3D 00000000:0000 0A 00000000:00000000 00:00000000 00000000     0        0 1 1 0\n\
+            1: 0200007F:0D3D 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1001        0 2 1 0\n\
+            2: 0100007F:0D3D 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1002        0 3 1 0\n\
+            3: 0200007F:0D3E 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1003        0 4 1 0\n\
+            4: 0200007F:C350 0200007F:0D3D 01 00000000:00000000 00:00000000 00000000  1004        0 5 1 0\n\
+            5: 0000000000000000FFFF00000200007F:0D3D 00000000000000000000000000000000:0000 0A 00000000:00000000 00:00000000 00000000  1005        0 6 1 0\n";
+        let rows = parse_table(table);
+        assert_eq!(rows.len(), 6);
+        // Another address, another port and a connection are not listeners of 127.0.0.2:3389.
+        assert_eq!(listener_uids(&rows, Ipv4Addr::new(127, 0, 0, 2), 3389), vec![0, 1001, 1005]);
+        assert_eq!(listener_uids(&rows, Ipv4Addr::new(127, 0, 0, 2), 3391), Vec::<u32>::new());
+    }
 
     #[test]
     fn reads_the_kernel_table() {
