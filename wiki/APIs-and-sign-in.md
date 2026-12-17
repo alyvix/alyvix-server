@@ -23,8 +23,9 @@ The handlers are shared: the same request gives the same answer under `/v4`, `/v
 `/v6` for new work.
 
 The documentation page of the API is `https://<server>/v6/apidocs`, and its OpenAPI document is
-`https://<server>/v6/openapi.json`. Both, and `/static/`, are the only paths that need no token. With
-`alpha.enabled` the document includes `/alpha/v1`.
+`https://<server>/v6/openapi.json`. Both, `/static/`, `GET /alpha/v1/sign-in` and every `OPTIONS`
+request are the only ones that need no token. With `alpha.enabled` the document includes
+`/alpha/v1`.
 
 ## Roles
 
@@ -32,10 +33,11 @@ The documentation page of the API is `https://<server>/v6/apidocs`, and its Open
 | --- | --- |
 | `admin` | Everything, on every tenant, and the `super-admin` routes |
 | `editor` | Read and change the data of its tenants |
-| `viewer` | Read the data of its tenants |
+| `viewer` | Read the data of its tenants, but the tags |
 | `uploader` | Only upload the reports of runs made outside the server (`POST /alpha/v1/{tenant_name}/runs`) |
 
-Only an administrator may act on a tenant that the token does not list.
+Only an administrator, or a personal access token made for all the tenants (below), may act on a
+tenant that the token does not list.
 
 ## Signed tokens of the key file
 
@@ -51,8 +53,9 @@ This is the token of NetEye, and the way in for every version.
 On **NetEye**, NetEye signs the tokens: put its public key in `certs/jwt/public.pem` and its role
 mapping in `mapping.json`.
 
-The web server reads both files when it starts. Without them every request is refused. After a
-change, restart the web server.
+The web server reads both files when it starts. Without them every request with a signed token of
+the key file is refused (on `/alpha/v1` the personal access tokens and the tokens of an identity
+provider still work). After a change, restart the web server.
 
 ### mapping.json
 
@@ -151,8 +154,8 @@ scripts and pipelines. A token starts with `axp_`, is shown once, and only its h
 | Route | Who | Does |
 | --- | --- | --- |
 | `POST /alpha/v1/super-admin/tokens` | admin | A token with any role, for one tenant or for all (`tenant_id: null`, which the role `admin` needs) |
-| `POST /alpha/v1/{tenant_name}/tokens` | any user of the tenant | A token of the user for the tenant, with a role not above the user's own, never `admin` |
-| `GET` and `DELETE` on the same routes | | List and revoke |
+| `POST /alpha/v1/{tenant_name}/tokens` | a signed-in user of the tenant who may read it (not an `uploader`, not a personal access token) | A token of the user for the tenant, with a role not above the user's own, never `admin` |
+| `GET` on the same routes, `DELETE` on `.../tokens/{token_id}` | | List and revoke |
 
 Body: `name` (1 to 100 characters), `role`, `expires_in_days` (1 to 366, default 90), and
 `tenant_id` for the administrator route. A personal access token is not accepted by `/v4`, `/v5`
@@ -180,7 +183,8 @@ the users of the new test cases sign in. Add to `config.json`:
 ```
 
 - `issuer` must equal the `iss` of the tokens, letter for letter; `audience` must be in `aud`.
-- `jwks_url` is the `jwks_uri` of the discovery document of the provider, over HTTPS. The web
+- `jwks_url` is the `jwks_uri` of the discovery document of the provider, over HTTPS (plain
+  `http://` only for a provider on `localhost`, `127.0.0.1` or `[::1]`). The web
   server reads the keys from there, keeps them for one hour, and reads them again when a token names
   a key it does not know (at most once a minute).
 - Signatures with a private key only (RS256, RS384, RS512, PS256, PS384, PS512, ES256, ES384); a

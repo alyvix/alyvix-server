@@ -16,11 +16,12 @@ in `SECURITY.md` of the repository.
 | Web server | `NT SERVICE\AlyvixWebServer`, only `SeChangeNotifyPrivilege` | `alyvix-web`, only `CAP_NET_BIND_SERVICE` | `alyvix-web`, no capability | Read its configuration, write its log folder, listen on its port |
 | Runner | `NT SERVICE\AlyvixRunner`, only `SeChangeNotifyPrivilege` | `alyvix-runner`, no capability | `10001`, no capability | Read its settings and the runtime, write its own folders, start the runtime |
 | Agent | The account of the agent | The account of the agent | | Its desktop and the folder of its tenant |
-| Admin commands | Elevated prompt | root | One-time container | Every command checks this and stops otherwise |
+| Admin commands | Elevated prompt | root | One-time container | Every command marked **admin** in [Command line](Command-line) checks this and stops otherwise |
 
-The web server is assumed to be the first target of an attacker: it never receives the passwords
-of the agents, the keys of the test cases or the credentials of the channels. It holds only, in
-memory, the database password and its own client certificate.
+The web server is assumed to be the first target of an attacker: it never keeps the passwords of
+the agents, the keys of the test cases or the credentials of the channels. When a request brings
+one, it passes it on to the orchestrator and keeps nothing. It holds only, in memory, the database
+password, its own client certificate and its HTTPS key.
 
 ## Channels
 
@@ -45,7 +46,7 @@ up to 30 seconds and then get the answer 503, which says to try again.
 ## Secrets store
 
 - Every secret is in the store of the orchestrator: `secrets/` of the state folder, one file for
-  each value, encrypted with AES-256-GCM under the **master key** `secrets/master.key`.
+  each value (one file for all the secrets of a tenant of the new test cases), encrypted with AES-256-GCM under the **master key** `secrets/master.key`.
 - **Windows:** the master key is wrapped with DPAPI in the scope of the machine. A copy of
   `secrets\` is useless on another machine.
 - **Linux:** the master key is a raw file, `root:root 0600`. Whoever reads it decrypts every
@@ -89,11 +90,11 @@ The orchestrator sets these at every start, and `--fix-permissions` sets them at
 | `certs/internal/ca.crt` | Administrators full, Users read | root `0644` |
 | `secrets/`, `license/`, `certs/local/`, logs of the orchestrator | Administrators only | root `0700` / `0600` |
 | Logs of the web server | Administrators full, web server modify | `alyvix-web` `0750` |
-| The file of `password_file` | Administrators only, content encrypted with DPAPI | Checked, not set: root `0400` or `0600` |
+| The file of `password_file` | Administrators only, content encrypted with DPAPI | Checked, not set: owner root, no right for the group and the others (`0400` or `0600`, for example) |
 
-On Linux the orchestrator also checks that the installation folder and `python_home` can be changed
-by root only, and writes an error otherwise. On Windows this check does not exist yet: check it
-yourself.
+At every start the orchestrator also checks that the installation folder and `python_home` can be
+changed only by root (Windows: only by the Administrators and the system), and writes an error
+otherwise.
 
 ## What you must protect
 

@@ -61,7 +61,7 @@ Channels belong to a tenant. An administrator manages them in the API (see
   store of the orchestrator, never into the database. The API never shows them again.
 - **NATS:** the server connects to `tls://<nats_ip_port>`, requires TLS, checks the NATS server
   with `nats_ca`, and shows its client certificate `nats_cert` with `nats_key`. It allows 10
-  seconds to connect and 20 seconds in all.
+  seconds to connect and 10 seconds to send; the lines of a new run have 20 seconds in all.
 - **OpenTelemetry:** the server sends OTLP over HTTP with protobuf to `<endpoint>/v1/traces` and
   `<endpoint>/v1/metrics`, with the header `Authorization: <authorization_header>`, and checks the
   collector with `ca_certificate`. Each request has 10 seconds.
@@ -93,7 +93,7 @@ sequenceDiagram
     O->>O: replace domain, user and tenant with the account that the system names
     O->>D: store, unless the time period of the test case says outside
     O->>N: one line for each transaction, on the subject of the channel (version 1)
-    O->>T: one trace: a span for the test case, a child span for each executed transaction
+    O->>T: one trace: a span for the test case, a child span for each transaction with a time
 ```
 
 _One run of an Alyvix 4 test case. The orchestrator does not trust the identity in the message:
@@ -196,5 +196,5 @@ from the screen, when the test case extracts one.
 ## When a channel fails
 
 A channel that cannot be reached, or refuses a message, is written in the log of the server with
-the tenant and the channel. The measures stay in the database; they are not sent again later. See
+the id of the channel (and of the run, for a new run). The measures stay in the database; they are not sent again later. See
 [Troubleshooting](Troubleshooting).

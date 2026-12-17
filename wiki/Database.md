@@ -19,8 +19,11 @@ CREATE ROLE alyvix LOGIN CREATEDB;
 ```
 
 - `CREATEDB` is needed only when the database does not exist yet: the orchestrator creates it at
-  its first start, connected to the database `postgres`. If you create the database yourself
+  its first start. If you create the database yourself
   (`CREATE DATABASE alyvix_server OWNER alyvix;`), you can leave `CREATEDB` out.
+- At every start the orchestrator first connects to the database `postgres` to see whether its
+  database exists, so the role must always be able to connect to `postgres` (the `hostssl postgres`
+  lines of the access file).
 - The role owns its database and creates the tables in it.
 - The password goes into `config.json` or into a password file (see
   [Configuration](Configuration#the-database-password)).
@@ -126,12 +129,12 @@ alyvix-server --migrate-legacy             # copies
 
 What it does:
 
-- reads the old database only, and writes the new one in **one transaction**: everything or
-  nothing;
+- reads the old database only; it creates the new database and its tables when they are missing,
+  then writes the data in **one transaction**: everything or nothing;
 - keeps the ids, and continues the sequences after them;
 - turns the old `sessions` into `agents`, and the columns `flow_<id>` of `testcases` into rows of
   `agent_testcases`;
-- copies every table of measures with its indexes;
+- copies every table of measures, and makes its indexes as this version defines them;
 - moves the secrets of the old columns (agent passwords, keys, channel credentials) into the
   secrets store, never into the new database.
 

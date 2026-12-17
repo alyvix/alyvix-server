@@ -39,7 +39,7 @@ sequenceDiagram
     V-->>A: the license file
     A->>S: --import-license FILE (or POST /v6/super-admin/license)
     S->>S: check the signature and the instance code, save license/license.txt
-    S-->>A: valid, status, expiration, sessions, plan
+    S-->>A: the command: valid, status, expiration, sessions, plan. The API: success
 ```
 
 _The server never contacts the vendor: the request and the license travel as files that you
