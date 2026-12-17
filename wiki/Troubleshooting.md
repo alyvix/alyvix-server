@@ -78,6 +78,7 @@ time of the search, and `server.access_log` to `true` to see every request of th
 | `browser_sandbox` is `false` | In a container: start it with `runner-seccomp.json`. On a host: check that unprivileged user namespaces are allowed (on Ubuntu, AppArmor may restrict them) |
 | `browser_sandbox` is `null`, or `The browser of the test cases does not start on this runner` | The runtime or its browsers are missing, or `browsers` points to another folder: `alyvix browsers install` |
 | `The license lets N headless runs go at the same time; the server has M slots` | The license limits the runs: see [License](License#seats) |
+| A schedule warns, or a run does not start, with `No runner of the tenant ... has the browser Firefox` (`capability_missing`) | The test case asks for a browser that no runner of that place has. On a host: `alyvix browsers install firefox` in the browsers folder of the runner, then restart the runner. In a container: build the runner image with that browser in `BROWSERS`. Or choose another browser in the settings of the test case |
 | A run failed with `runner_lost` | The runner stopped or lost its connection during the run |
 | A run failed with a package code (`package_not_allowed`, `packages_unavailable`, ...) | See [Running new test cases](Running-new-test-cases#python-packages) and `docs/packages.md` |
 

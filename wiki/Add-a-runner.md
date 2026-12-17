@@ -112,6 +112,14 @@ PLAYWRIGHT_BROWSERS_PATH=/opt/alyvix-runtime/browsers /opt/alyvix-runtime/bin/al
 chmod -R a+rX,go-w /opt/alyvix-runtime
 ```
 
+`alyvix browsers install` without a name installs Chromium. A test case can also ask for Firefox
+or WebKit (its settings in Alyvix Studio, Browser engine): install them on the runner with
+`alyvix browsers install chromium firefox webkit`, in the same folder. A runner looks for its
+browsers once, when it starts, and tells the server which ones it has: **restart the runner after
+you install a browser**. A test case that asks for a browser that no runner has is not sent to
+any runner: the user sees a warning when they save it with a schedule, and a run does not start
+(see [Troubleshooting](Troubleshooting#runners)).
+
 Whoever can add or change a file in these folders runs code as the runner. Keep them closed to
 other users.
 

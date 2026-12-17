@@ -125,6 +125,11 @@ The folder `context/certs` holds the two public keys of the license; the server 
 The runner target also takes the build arguments `BROWSERS` (default `chromium`) and
 `EXTRA_PYTHON_PACKAGES` (default none), the values of the same names in `images.env`.
 
+A runner tells the server which browsers its image has. With the default image, a test case whose
+settings ask for Firefox or WebKit is not sent to the runner: the user is warned when they save
+it with a schedule, and a run does not start. To run such test cases, build the runner image with
+`BROWSERS="chromium firefox"` (or `webkit`) and start the runner from the new image.
+
 ## Compose
 
 `packaging/container/compose.yaml` starts PostgreSQL 18 with TLS, the server and one runner.
