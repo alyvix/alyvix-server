@@ -8,6 +8,14 @@
 # measures in an OpenTelemetry collector); then check/first-start.sh starts it again from nothing
 # with packaging/container/start.sh, as an administrator does. Nothing is published.
 #
+# The job "End to end with Studio" takes the same two images and the same wheel of the runtime,
+# starts the deployment with check/end-to-end.sh and drives the built Alyvix Studio against it:
+# a page is recorded, edited, run, saved to the server with a schedule, uploaded from the command
+# line, run once and replayed (apps/desktop/e2e/real-server.test.ts of the public repository
+# `alyvix/alyvix-studio`, with its submodule). Studio is taken at the input `studio_ref` of a run
+# on demand; on a push to a branch `ci/end-to-end...` at the branch of the same name; otherwise at
+# `main`. It needs the license below.
+#
 # The build needs two things next to the folder of this repository:
 #   alyvix-alpha                 the runtime, from the branch `alpha` of the public repository
 #                                `alyvix/alyvix`
@@ -23,14 +31,22 @@
 #   ALYVIX_CHECK_LICENSE_BUNDLE  base64 of the .tar.gz of a license made for the host name
 #                                `alyvix-server` (docs/containers.md, "The license"). Without it
 #                                the scheduler starts no run: the check leaves out the scheduled
-#                                runs and says so with a warning.
+#                                runs and says so with a warning, and the job "End to end with
+#                                Studio" fails.
 
 name: Containers
 
 on:
   push:
-    branches: [main]
+    branches: [main, "ci/end-to-end**"]
   workflow_dispatch:
+    inputs:
+      studio_ref:
+        description: The branch, tag or commit of Alyvix Studio for the job "End to end with Studio"
+        default: main
+  schedule:
+    # Every night: Studio changes on its own repository too.
+    - cron: "17 2 * * *"
 
 permissions:
   contents: read
@@ -142,6 +158,19 @@ jobs:
         run: |
           bash alyvix-server/packaging/container/build-images.sh
           docker image ls 'alyvix-*'
+      - name: Put the images and the wheel aside for the job "End to end with Studio"
+        run: |
+          mkdir "$RUNNER_TEMP/end-to-end-images"
+          docker save --output "$RUNNER_TEMP/end-to-end-images/images.tar" alyvix-server:latest alyvix-runner:latest
+          cp alyvix-server/packaging/container/alyvix_alpha-*.whl "$RUNNER_TEMP/end-to-end-images/"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: end-to-end-images
+          path: ${{ runner.temp }}/end-to-end-images
+          if-no-files-found: error
+          retention-days: 1
+          # The fastest compression: the images are large, and kept for one day only.
+          compression-level: 1
 
       - name: Get the license of the check
         env:
@@ -159,3 +188,105 @@ jobs:
       - name: First start with start.sh, from images.env as it is in the repository
         working-directory: alyvix-server
         run: bash packaging/container/check/first-start.sh
+
+  end-to-end:
+    name: End to end with Studio
+    needs: compose
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      STUDIO_REF: ${{ inputs.studio_ref || (startsWith(github.ref_name, 'ci/end-to-end') && github.ref_name) || 'main' }}
+      # The Carbon and IBM Plex packages of Studio send a report of their use to IBM when they are
+      # installed on a server of continuous integration; this turns that off.
+      IBM_TELEMETRY_DISABLED: "true"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: alyvix-server
+      - name: Get Alyvix Studio
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: alyvix/alyvix-studio
+          ref: ${{ env.STUDIO_REF }}
+          path: alyvix-studio
+          submodules: true
+          persist-credentials: false
+      - name: Get the images and the wheel of the runtime of the job "Images and Compose check"
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: end-to-end-images
+          path: ${{ runner.temp }}/end-to-end-images
+      - name: Load the images
+        run: |
+          docker load --input "$RUNNER_TEMP/end-to-end-images/images.tar"
+          docker image ls 'alyvix-*'
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Install the runtime of the images for Studio, with its browser
+        run: |
+          python -m venv "$RUNNER_TEMP/runtime"
+          "$RUNNER_TEMP/runtime/bin/python" -m pip install "$RUNNER_TEMP"/end-to-end-images/alyvix_alpha-*.whl
+          "$RUNNER_TEMP/runtime/bin/alyvix" browsers install --with-deps
+          echo "ALYVIX_STUDIO_PYTHON=$RUNNER_TEMP/runtime/bin/python" >> "$GITHUB_ENV"
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: alyvix-studio/package-lock.json
+      - name: Build Studio
+        working-directory: alyvix-studio
+        run: |
+          npm ci
+          npm run build
+      # The recorder takes only what a user does, so the test moves the pointer and types with the
+      # input of the system; scrot keeps a picture of the screen when a step fails.
+      - name: Install xdotool and scrot
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends xdotool scrot
+      # The sandbox of the window needs user namespaces, which the Linux image gives only to
+      # programs with a profile of their own.
+      - name: Let the sandbox of the window start
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+      - name: Download the Electron binary
+        working-directory: alyvix-studio
+        run: npx electron --version
+
+      - name: Get the license of the check
+        env:
+          LICENSE_BUNDLE: ${{ secrets.ALYVIX_CHECK_LICENSE_BUNDLE }}
+        run: |
+          if [ -z "$LICENSE_BUNDLE" ]; then
+            echo "::error::The secret ALYVIX_CHECK_LICENSE_BUNDLE is not set: without a license no run starts. See the top of this workflow file."
+            exit 1
+          fi
+          (umask 0077 && base64 --decode <<< "$LICENSE_BUNDLE" > "$RUNNER_TEMP/license.tar.gz")
+          echo "ALYVIX_CHECK_LICENSE_BUNDLE=$RUNNER_TEMP/license.tar.gz" >> "$GITHUB_ENV"
+      # Studio here and the runner in its container open the page of the site at the same address.
+      - name: The name site is this machine
+        run: echo "127.0.0.1 site" | sudo tee --append /etc/hosts
+      - name: Start the deployment, prepared as an administrator does
+        working-directory: alyvix-server
+        run: |
+          bash packaging/container/check/end-to-end.sh start "$RUNNER_TEMP/end-to-end"
+          cat "$RUNNER_TEMP/end-to-end/studio.env" >> "$GITHUB_ENV"
+          echo "ALYVIX_E2E_EVIDENCE_DIR=$RUNNER_TEMP/end-to-end-evidence" >> "$GITHUB_ENV"
+      - name: Record, edit, run, save, upload, schedule and replay with Studio
+        working-directory: alyvix-studio
+        run: |
+          xvfb-run --auto-servernum --server-args="-screen 0 1920x1200x24" \
+            npx vitest run --config vitest.e2e.config.ts apps/desktop/e2e/real-server.test.ts
+      - name: Keep the logs of the containers and remove the deployment
+        if: always()
+        working-directory: alyvix-server
+        run: bash packaging/container/check/end-to-end.sh stop "$RUNNER_TEMP/end-to-end" "$RUNNER_TEMP/end-to-end-evidence"
+      - name: Keep the pictures of the failed step and the logs
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: end-to-end-evidence
+          path: ${{ runner.temp }}/end-to-end-evidence
+          if-no-files-found: ignore
+          retention-days: 7

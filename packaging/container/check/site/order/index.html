@@ -1,0 +1,24 @@
+<!doctype html>
+<!-- SPDX-FileCopyrightText: 2026 Alan Pipitone -->
+<!-- SPDX-License-Identifier: AGPL-3.0-or-later -->
+<!-- The page that the end-to-end check records. The field and the button are large and at fixed
+     places of the page, because the check reaches them with the pointer of the system, as a user
+     does. The bar of the recorder is at the top, from the middle to the right. -->
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <title>Order form of the check</title>
+    <style>
+      body { margin: 0; font: 28px sans-serif; }
+      label { position: fixed; top: 4vh; left: 2vw; width: 44vw; height: 36vh; display: flex; flex-direction: column; }
+      input { flex: 1; font: inherit; }
+      button { position: fixed; left: 2vw; right: 2vw; bottom: 2vh; height: 46vh; font: inherit; }
+    </style>
+  </head>
+  <body>
+    <form action="sent/">
+      <label>Name <input name="name" autocomplete="off"></label>
+      <button>Send the order</button>
+    </form>
+  </body>
+</html>

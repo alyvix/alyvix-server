@@ -515,3 +515,31 @@ chart.
 | The Helm chart in a cluster (password Secret `0400` with no `fsGroup`, the init container that copies `mapping.json` and the key, runners with the filter on the nodes) | **Not tried**: only `helm lint` and `helm template` |
 | The orchestrator as a Windows service with `password_file` | **Not tried** here (not a container topic) |
 | Publishing the images to a registry | Not done: the workflow publishes nothing |
+
+### The check with Studio
+
+The job "End to end with Studio" of the same workflow checks the whole way of a user, with the
+real products: it takes the two images and the wheel of the runtime from the job before, starts the
+deployment with [check/end-to-end.sh](../packaging/container/check/end-to-end.sh) and runs the test
+`apps/desktop/e2e/real-server.test.ts` of [Alyvix Studio](https://github.com/alyvix/alyvix-studio)
+under a virtual screen. Studio trusts the certificate of the server, signs in with a token,
+records the page `check/site/order/`, edits and runs the test case, saves it to the server with a
+schedule; the command line uploads a run of it; Studio runs it once on the runner, replays the
+scheduled runs, saves a new revision and checks the list of the runs. The documentation of Studio
+(`docs/desktop.md`, "The check with a real server") shows the steps. The job runs on a push to
+`main` or to a branch `ci/end-to-end...`, every night and on demand, and needs the license secret.
+When it fails, the artifact `end-to-end-evidence` holds a picture of the window and of the screen
+at the failed step, the logs of the containers and the file of the collector.
+
+By hand, on a Linux machine with Docker, the images and the license:
+
+```bash
+echo "127.0.0.1 site" | sudo tee --append /etc/hosts
+ALYVIX_CHECK_LICENSE_BUNDLE=/path/to/license.tar.gz \
+  bash packaging/container/check/end-to-end.sh start /tmp/end-to-end
+# In the folder of Studio, built, with ALYVIX_STUDIO_PYTHON set to a Python with the runtime:
+set -a; source /tmp/end-to-end/studio.env; set +a
+npx vitest run --config vitest.e2e.config.ts apps/desktop/e2e/real-server.test.ts
+# Then, in this folder:
+bash packaging/container/check/end-to-end.sh stop /tmp/end-to-end /tmp/end-to-end-evidence
+```

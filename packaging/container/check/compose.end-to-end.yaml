@@ -1,0 +1,16 @@
+# SPDX-FileCopyrightText: 2026 Alan Pipitone
+# SPDX-License-Identifier: AGPL-3.0-or-later
+
+# Added after check/compose.check.yaml by end-to-end.sh. Studio records the page of the site on
+# the machine of the check, and the runner opens the recorded address inside the Compose network:
+# both reach it as http://site:8080, so the port is published on the loopback address of the
+# machine, where the name `site` is 127.0.0.1. The collector writes its file as the user of the
+# check, who reads it.
+
+services:
+  site:
+    ports:
+      - "127.0.0.1:8080:8080"
+
+  otel-collector:
+    user: ${CHECK_COLLECTOR_USER:?the user and the group that own the file of the collector}
