@@ -83,7 +83,8 @@ the `.msi` and `alyvix-server.exe`; the executable alone is what step 1.3 needs.
 - open *Settings > Apps > Alyvix Server > Modify* (or the `.msi` again) and choose **Change**: the
   pages show the current values, and only what you change is written. The services start again
   with the new values;
-- `alyvix-server --configure KEY=VALUE` or `--setup`, then restart the services (step 5);
+- `alyvix-server --configure KEY=VALUE` or `--setup`, then restart the services as the command
+  prints (`Restart-Service AlyvixOrchestrator -Force; Start-Service AlyvixWebServer`);
 - edit `config.json` by hand, then restart the services.
 
 The three ways write the same file, so you can mix them.
@@ -388,7 +389,7 @@ Invoke-RestMethod -Headers $headers "$api/super-admin/license_status"
    ```
 
 3. Within a few seconds the orchestrator opens the desktop of `alyvix01`, creates the logon task
-   `alyvix_client_<computer>_alyvix01`, and the agent starts in it. Check the status:
+   `alyvix_client_<computer>_alyvix01` (in lower case), and the agent starts in it. Check the status:
 
    ```powershell
    (Invoke-RestMethod -Headers $headers "$api/demo/sessions").sessions | Select-Object id, username, status

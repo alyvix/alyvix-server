@@ -46,9 +46,10 @@ _The order of the steps. Each step needs the one before it._
 ## With the package
 
 The package `alyvix-server_<version>-1_amd64.deb` (Ubuntu 22.04 and 24.04, Debian 12 and 13) or
-`alyvix-server-<version>-1.x86_64.rpm` (Enterprise Linux 9) does step 5 for you: it installs the
-executable, the agent, the units, the users, the folders and the public keys of the license. It
-enables no service. You still do steps 1 to 4 before it and steps 6 to 11 after it.
+`alyvix-server-<version>-1.x86_64.rpm` (Enterprise Linux 9) does steps 5.1 to 5.3 for you: it
+installs the executable, the agent, the units, the users, the folders and the public keys of the
+license. It enables no service. You still do steps 1 to 4 before it, and step 5.4 (the folder of
+the test cases) and steps 6 to 11 after it.
 
 Until a release is published, the packages are an artifact of the workflow **Linux packages** of
 the repository (Actions > Linux packages > the last run > Artifacts).
@@ -192,6 +193,7 @@ echo 'PLAYWRIGHT_BROWSERS_PATH=/opt/alyvix4/ms-playwright' >> /etc/environment
    ```bash
    install -D -m 0755 alyvix-server /usr/lib/alyvix/server/alyvix-server
    install -D -m 0644 alyvix_client/alyvix_client.py /usr/lib/alyvix/alyvix_client/alyvix_client.py
+   ln -s /usr/lib/alyvix/server/alyvix-server /usr/bin/alyvix-server
    ```
 
 2. The users, the folders and the units, from `packaging/linux` of the repository:

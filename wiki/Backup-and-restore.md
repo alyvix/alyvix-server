@@ -74,9 +74,9 @@ alyvix-server --import-secrets /safe/place/alyvix-secrets.export
 - `--import-secrets` refuses to run while the orchestrator runs. It stores every value with the
   master key of the new machine.
 - Put the database password in `config.json` again (or keep `password_file`).
-- Restore `server_id` (the file on Linux, the registry value on Windows) and
-  `certs/local/` of the state folder before the first start, to keep the license on a machine with
-  the same full name.
+- Restore `server_id` (the file on Linux, the registry value on Windows), and `certs/local/` and
+  `license/` of the state folder, before the first start, to keep the license on a machine with
+  the same full name (or import the license file again with `--import-license`).
 - The new machine makes a new internal authority. For each runner: copy the new
   `certs/internal/ca.crt` to it, make a new enrolment token
   (`POST /alpha/v1/super-admin/runners/{runner_id}/enrolment-token`), write it into its token

@@ -10,7 +10,10 @@ the page says so: choose a version that its vendor still supports.
 
 ## The program
 
-There is no installer and no published container image yet. You need the executable
+There is no published release and no published container image yet. The workflows of the
+repository build the Windows installer (`.msi`) and the Linux packages (`.deb`, `.rpm`) and keep
+them for 7 days as artifacts of each run (see [Install on Windows](Install-on-Windows#with-the-installer)
+and [Install on Linux](Install-on-Linux#with-the-package)). Without them you need the executable
 `alyvix-server` (`alyvix-server.exe` on Windows) built for your system, and the files of this
 repository that the install pages name (`packaging/`, `alyvix_client/`). For containers you need
 no build: the images are made from the `.deb` package, see

@@ -55,7 +55,7 @@ flowchart LR
     orch -->|"SQL over TLS, migrations"| db
     orch -->|"RDP, one connection per agent"| rdp
     rdp -->|"opens the desktop"| desktop
-    orch -->|"HTTPS to the agent port: run, stop, screenshot"| agent
+    orch -->|"HTTPS to the agent port: run, is it busy"| agent
     web -->|"HTTPS to the agent port: stop, break, screenshot"| agent
     agent -->|"HTTPS 127.0.0.1:7443: handshake, measures, log"| orch
     agent -->|"starts"| a4
