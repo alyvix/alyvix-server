@@ -1,0 +1,197 @@
+# SPDX-FileCopyrightText: 2026 Alan Pipitone
+# SPDX-License-Identifier: AGPL-3.0-or-later
+
+# What check.sh and end-to-end.sh share: the helpers, and the steps of an administrator that
+# prepare the Compose deployment of the checks. Sourced, never run. The script that sources it
+# sets first:
+#   here           the folder of compose.yaml
+#   compose_files  the Compose files that come after compose.yaml, as an array
+#   work           an empty folder of this run
+#   tenant         the name of the tenant to create
+#   runner_name    the name of the runner to create
+# ALYVIX_CHECK_LICENSE_BUNDLE: see check.sh.
+# shellcheck shell=bash disable=SC2154
+
+license_bundle=${ALYVIX_CHECK_LICENSE_BUNDLE:-}
+base=https://127.0.0.1:8443
+
+log() { printf '\n== %s\n' "$*"; }
+ok() { printf 'ok      %s\n' "$*"; }
+fail() {
+    printf 'FAILED  %s\n' "$*" >&2
+    exit 1
+}
+compose() {
+    local files=(-f "$here/compose.yaml") file
+    for file in "${compose_files[@]}"; do
+        files+=(-f "$file")
+    done
+    docker compose --project-directory "$here" "${files[@]}" "$@"
+}
+random() { openssl rand -hex 24; }
+
+# Runs "$@" every 3 seconds until it succeeds, for at most $1 seconds.
+wait_until() {
+    local seconds=$1 what=$2
+    shift 2
+    local deadline=$((SECONDS + seconds))
+    until "$@"; do
+        [ "$SECONDS" -lt "$deadline" ] || fail "$what (waited ${seconds} s)"
+        sleep 3
+    done
+    ok "$what"
+}
+
+# request METHOD PATH [curl options]: the status of the answer; the body is in $work/body.
+request() {
+    local method=$1 path=$2
+    shift 2
+    local status
+    status=$(curl --silent --insecure --max-time 60 --request "$method" --header "Authorization: Bearer $token" \
+        --output "$work/body" --write-out '%{http_code}' "$base$path" "$@") || true
+    echo "${status:-000}"
+}
+
+# expect STATUS METHOD PATH [curl options]: the body of the answer, or a failure with it.
+expect() {
+    local wanted=$1 status
+    shift
+    status=$(request "$@")
+    if [ "$status" != "$wanted" ]; then
+        cat "$work/body" >&2 || true
+        echo >&2
+        fail "$1 $2 answered $status, not $wanted"
+    fi
+    cat "$work/body"
+}
+
+json() { expect "$1" "$2" "$3" --header 'Content-Type: application/json' --data "$4"; }
+base64url() { base64 --wrap 0 | tr '+/' '-_' | tr --delete '='; }
+
+# The files of this run in $work, as an administrator gives them: the database password, the
+# empty files of the authority and of the token of the runner, the folder of the collector, and in
+# $seed the role mapping, the key of the signed tokens and the license. Sets $token, a token of an
+# administrator of $tenant.
+make_files() {
+    # The database password, a file of root with mode 0600, as the orchestrator asks.
+    export DB_PASSWORD_FILE="$work/db-password"
+    (umask 0077 && random > "$DB_PASSWORD_FILE")
+    sudo chown root:root "$DB_PASSWORD_FILE"
+    # Filled once the server and the runner exist. A bind mount keeps the file, so it is written in
+    # place, never replaced.
+    export AUTHORITY_FILE="$work/authority.crt" RUNNER_TOKEN_FILE="$work/runner-token"
+    touch "$AUTHORITY_FILE" "$RUNNER_TOKEN_FILE"
+    export CHECK_OTEL_DIR="$work/otel"
+    mkdir "$CHECK_OTEL_DIR"
+    # The collector writes as its own user.
+    chmod 0777 "$CHECK_OTEL_DIR"
+    export ALYVIX_LOG_LEVEL=debug
+
+    # The key file of the signed tokens and the role mapping, as an administrator gives them.
+    openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out "$work/jwt.key" 2> /dev/null
+    seed="$work/seed"
+    mkdir -p "$seed/etc/alyvix/certs/jwt"
+    openssl pkey -in "$work/jwt.key" -pubout -out "$seed/etc/alyvix/certs/jwt/public.pem"
+    cat > "$seed/etc/alyvix/mapping.json" <<'JSON'
+{
+  "role": {
+    "admin": [["$.roles[?(@ == 'admin')]"]],
+    "editor": [["$.roles[?(@ == 'editor')]"]],
+    "viewer": [["$.roles[?(@ == 'viewer')]"]]
+  },
+  "tenants": "$.tenants"
+}
+JSON
+    if [ -n "$license_bundle" ]; then
+        tar --extract --gzip --file "$license_bundle" --directory "$seed"
+    fi
+
+    local header claims signature
+    header=$(printf '{"alg":"RS512","typ":"JWT"}' | base64url)
+    claims=$(printf '{"user":"check","roles":["admin"],"tenants":["%s"],"exp":%d}' "$tenant" $(($(date +%s) + 3 * 3600)) | base64url)
+    signature=$(printf '%s.%s' "$header" "$claims" | openssl dgst -sha512 -sign "$work/jwt.key" -binary | base64url)
+    token="$header.$claims.$signature"
+    ok "made a database password, a key for the signed tokens and a token of an administrator"
+}
+
+# PostgreSQL, then the files of $seed in the volumes of the server.
+start_database() {
+    compose up --detach --wait --wait-timeout 180 postgres
+    ok "PostgreSQL 18 runs with TLS"
+
+    log "configuration of the server"
+    # A one-time container on the volumes of the server puts the files in place before the first
+    # start, as an administrator does.
+    # shellcheck disable=SC2046
+    (cd "$seed" && tar --create --file - etc $([ -d var ] && echo var)) |
+        compose run --rm --no-deps -T --entrypoint tar server --extract --file - --no-same-owner --no-overwrite-dir --directory /
+    ok "mapping.json and the key of the signed tokens are in the configuration volume"
+}
+
+https_answers() { [ "$(curl --silent --insecure --max-time 5 --output /dev/null --write-out '%{http_code}' "$base/" || true)" != 000 ]; }
+api_answers() { [ "$(request GET /alpha/v1/server)" = 200 ]; }
+start_server() {
+    compose up --detach --no-deps "$@" server
+    wait_until 180 "the web server answers on HTTPS" https_answers
+    wait_until 60 "GET /alpha/v1/server answers 200 to an administrator" api_answers
+}
+
+# The tenant ($tenant_id) and its OpenTelemetry channel towards the collector of the check.
+create_tenant() {
+    tenant_id=$(json 200 POST /v6/super-admin/tenants "{\"name\": \"$tenant\"}" | jq --exit-status '.id')
+    ok "tenant $tenant ($tenant_id)"
+
+    # The collector speaks plain HTTP inside the Compose network; the channel still needs a CA.
+    openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -keyout /dev/null -subj /CN=check-collector \
+        -days 2 -out "$work/collector-ca.crt" 2> /dev/null
+    # A channel is sent to only when its three credentials are stored.
+    local channel
+    channel=$(jq --null-input --arg tenant "$tenant" --rawfile ca "$work/collector-ca.crt" --arg authorization "Bearer $(random)" \
+        --arg secret "$(random)" \
+        '{tenant_name: $tenant, ca_certificate: $ca, endpoint: "http://otel-collector:4318", service_name: "alyvix-check",
+          deployment_environment: "check", authorization_header: $authorization, tenant_secret: $secret}')
+    json 200 POST /v6/super-admin/otel "$channel" > /dev/null
+    ok "OpenTelemetry channel of the tenant towards the collector"
+}
+
+# The runner $runner_name of the tenant ($runner_id), its enrolment token in its file and the
+# certificate of the internal authority.
+create_runner() {
+    local created
+    created=$(json 201 POST /alpha/v1/super-admin/runners "{\"name\": \"$runner_name\", \"tenant_id\": $tenant_id, \"slots\": 1}")
+    runner_id=$(jq --exit-status '.runner.id' <<< "$created")
+    # Written in place, then given to the user of the runner.
+    jq --exit-status --raw-output --join-output '.enrolment.token' <<< "$created" > "$RUNNER_TOKEN_FILE"
+    sudo chown 10001:10001 "$RUNNER_TOKEN_FILE"
+    sudo chmod 0400 "$RUNNER_TOKEN_FILE"
+    ok "runner $runner_name ($runner_id) created; its token is a file of the runner user, mode 400"
+
+    compose exec -T server cat /var/lib/alyvix/certs/internal/ca.crt > "$AUTHORITY_FILE"
+    chmod 0644 "$AUTHORITY_FILE"
+    grep --quiet 'BEGIN CERTIFICATE' "$AUTHORITY_FILE" || fail "the certificate of the internal authority is missing"
+    ok "the certificate of the internal authority, copied for the runner"
+}
+
+runner_connected() {
+    [ "$(request GET /alpha/v1/super-admin/runners)" = 200 ] &&
+        jq --exit-status --arg name "$runner_name" \
+            '.[] | select(.name == $name) | .enrolled and (.open_connections // 0) >= 1' "$work/body" > /dev/null
+}
+# The site, the collector and the runner; the list of the runners stays in $work/body.
+start_runner() {
+    compose up --detach site otel-collector runner
+    wait_until 180 "the runner enrolled and connected" runner_connected
+}
+
+seats() {
+    [ "$(request GET /alpha/v1/server)" = 200 ] && jq --exit-status '(.scheduler.seats // 0) >= 1' "$work/body" > /dev/null
+}
+# Waits until the license of ALYVIX_CHECK_LICENSE_BUNDLE gives the scheduler a seat.
+wait_for_seat() {
+    local waited
+    if ! waited=$(wait_until 60 "the license gives the scheduler a seat" seats 2>&1); then
+        expect 200 GET /v6/super-admin/license_status | jq '{service_status, subscription_plan, expiration_date, licensed_sessions}' >&2 || true
+        fail "the license of ALYVIX_CHECK_LICENSE_BUNDLE gives no seat, so no run can start (docs/containers.md, \"The license\")"
+    fi
+    echo "$waited"
+}
