@@ -24,13 +24,13 @@ things and run in different places.
 flowchart LR
     subgraph old["Alyvix 4 test case"]
         file4[".alyvix file in the tenant folder"]
-        worker["Orchestrator: worker of the agent"]
+        worker["Orchestrator: worker of the agent<br/>and internal endpoint"]
         agent["Agent in a desktop session"]
         python4["Python of Alyvix 4"]
     end
     subgraph new["New test case"]
         archive["Test case archive in the database"]
-        scheduler["Orchestrator: scheduler"]
+        scheduler["Orchestrator: scheduler<br/>and runner endpoint"]
         runner["Runner"]
         runtime["Alyvix runtime and browser"]
     end

@@ -27,7 +27,7 @@ flowchart LR
     sch -->|"due every interval_minutes, inside its time period"| queue
     queue -->|"waits for"| seat
     seat -->|"yes: start, test case file, files, parameters, secrets"| runner
-    runner -->|"report file"| store
+    runner -->|"report file, through the runner endpoint of the orchestrator"| store
     store -->|"published after storing"| chan
 ```
 
