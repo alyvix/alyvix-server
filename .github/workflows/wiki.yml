@@ -5,9 +5,10 @@
 # wiki repository of GitHub, which they replace. Change the pages in `wiki/`, never in the browser:
 # a change made in the browser is lost at the next publication.
 #
-# The check: tools/check_wiki.py (links between pages, anchors, forbidden words, SPDX lines), then
-# every mermaid block is drawn by the official mermaid command line, so a diagram that does not
-# parse stops the publication.
+# The check: tools/check_wiki.py (links between pages, anchors, forbidden words, SPDX lines), the
+# relative links of README.md and docs/*.md (the file must exist), then every mermaid block is
+# drawn by the official mermaid command line, so a diagram that does not parse stops the
+# publication.
 #
 # Before the first publication, the wiki must exist: open the tab "Wiki" of the repository and save
 # its first page once, by hand. GitHub creates the wiki repository only then.
@@ -19,6 +20,8 @@ on:
     branches: [main]
     paths:
       - "wiki/**"
+      - "README.md"
+      - "docs/**"
       - "tools/check_wiki.py"
       - ".github/workflows/wiki.yml"
   workflow_dispatch:
@@ -45,6 +48,21 @@ jobs:
         run: python3 tools/check_wiki.py --self-test
       - name: Check links, anchors and words
         run: python3 tools/check_wiki.py --mermaid-out "$RUNNER_TEMP/mermaid"
+      - name: Check the relative links and pictures of README.md and docs
+        run: |
+          python3 - <<'EOF'
+          import pathlib, re, sys
+          failed = False
+          for page in [pathlib.Path("README.md"), *sorted(pathlib.Path("docs").glob("*.md"))]:
+              # Code blocks and code spans are examples, not links.
+              text = re.sub(r"```.*?```|`[^`\n]*`", "", page.read_text(encoding="utf-8"), flags=re.S)
+              for target in re.findall(r"\]\(([^)\s]+)\)", text):
+                  path = target.split("#")[0]
+                  if path and not re.match(r"[a-z][a-z0-9+.-]*:", path) and not (page.parent / path).exists():
+                      print(f"::error file={page}::The link {target} points to a file that does not exist.")
+                      failed = True
+          sys.exit(failed)
+          EOF
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "24"
