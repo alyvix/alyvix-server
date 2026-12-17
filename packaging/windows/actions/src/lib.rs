@@ -274,6 +274,15 @@ fn browse(session: &Session, folder: bool) -> Result<(), String> {
 #[unsafe(no_mangle)]
 pub extern "system" fn PrepareActions(handle: MSIHANDLE) -> u32 {
     action(handle, |session| {
+        // Windows Installer repairs a product installed for the machine with full rights for
+        // every user, and would write the answers that such a user gives on the command line.
+        let removal = session.property("REMOVE").eq_ignore_ascii_case("ALL");
+        if !session.property("Installed").is_empty() && !removal && !session::started_by_an_administrator() {
+            return Err("Only an administrator can change or repair Alyvix Server. Start the installer from an account of \
+                        the Administrators group, or from a command prompt opened with \"Run as administrator\". \
+                        Nothing was changed."
+                .to_owned());
+        }
         let role = session.property("INSTALL_ROLE");
         if ![SERVER_ROLE, RUNNER_ROLE].contains(&role.as_str()) {
             return Err(format!("INSTALL_ROLE is \"{role}\": it must be {SERVER_ROLE} or {RUNNER_ROLE}. Nothing was installed."));

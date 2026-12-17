@@ -14,7 +14,8 @@
 #     installs over it: the services stop, are replaced and run again. An answer given to the
 #     new version is written; a value changed by hand in config.json stays.
 #  4. The installed version run again with two answers changes those values only; one of them
-#     turns the new test cases on, and their API answers.
+#     turns the new test cases on, and their API answers. The same run started by a user who
+#     is not an administrator is refused and changes nothing.
 #  5. The removal takes away the services and the files and keeps the configuration and the data.
 #  6. An installation for a runner only puts the program there and registers no service of the
 #     server; its removal takes the program away.
@@ -49,6 +50,41 @@ function Invoke-Installer([string] $name, [string[]] $arguments) {
     $process = Start-Process msiexec.exe -ArgumentList ($arguments + '/qn', '/norestart', '/l*v', "`"$log`"") -Wait -PassThru
     Write-Host "msiexec $name ended with $($process.ExitCode)"
     $process.ExitCode
+}
+
+# The same as a user who is not an administrator, made for this run only. Windows Installer
+# works with full rights also for such a user when the product is installed for the machine.
+function Invoke-InstallerAsStandardUser([string] $name, [string[]] $arguments) {
+    if ($PSVersionTable.PSEdition -eq 'Core') {
+        # The commands of the local accounts are a module of Windows PowerShell.
+        Import-Module Microsoft.PowerShell.LocalAccounts -UseWindowsPowerShell -WarningAction SilentlyContinue
+    }
+    $user = 'alyvix-check-user'
+    $password = ConvertTo-SecureString ([guid]::NewGuid().ToString('N') + 'aA1!') -AsPlainText -Force
+    New-LocalUser -Name $user -Password $password | Out-Null
+    try {
+        # The group of the users: a new account is in no group, and cannot log on without one.
+        Add-LocalGroupMember -SID 'S-1-5-32-545' -Member $user
+        # msiexec writes its log as that user.
+        $folder = Join-Path $work 'standard-user'
+        New-Item -ItemType Directory -Force $folder | Out-Null
+        $rights = Get-Acl $folder
+        $rights.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($user, 'Modify', 'ContainerInherit,ObjectInherit', 'None', 'Allow'))
+        Set-Acl $folder $rights
+        $log = Join-Path $folder "$name.log"
+        $credential = [pscredential]::new("$env:COMPUTERNAME\$user", $password)
+        $process = Start-Process msiexec.exe -ArgumentList ($arguments + '/qn', '/norestart', '/l*v', "`"$log`"") `
+            -Credential $credential -WorkingDirectory $env:SystemRoot -PassThru
+        # Without the handle the exit code of a process of another user cannot be read.
+        $null = $process.Handle
+        $process.WaitForExit()
+        Copy-Item $log $work -ErrorAction SilentlyContinue
+        Write-Host "msiexec $name ended with $($process.ExitCode)"
+        $process.ExitCode
+    }
+    finally {
+        Remove-LocalUser -Name $user
+    }
 }
 
 function Assert-NothingInstalled([string] $after) {
@@ -211,6 +247,18 @@ try {
         throw "after the change: log_level $($changed.server.log_level), port $($changed.server.port), alpha.enabled $($changed.alpha.enabled)"
     }
     Ok 'the change wrote the log level and the switch of the new test cases, and nothing else'
+
+    Log 'a change started by a user who is not an administrator'
+    $before = Get-Content $config -Raw
+    $orchestrator = Get-ServiceProcess 'AlyvixOrchestrator'
+    $code = Invoke-InstallerAsStandardUser 'standard-user' @('/i', "`"$Upgrade`"", 'LOG_LEVEL=debug', 'SERVER_PORT=9444')
+    if ($code -eq 0) { throw 'a user who is not an administrator changed the installation' }
+    if ((Get-Content $config -Raw) -cne $before) { throw 'the refused change wrote config.json' }
+    Assert-Running
+    if ((Get-ServiceProcess 'AlyvixOrchestrator') -ne $orchestrator) { throw 'the refused change restarted the orchestrator' }
+    $refusal = Select-String -Path "$work\standard-user.log" -Pattern 'Only an administrator can change or repair' -Quiet
+    if ($refusal) { Ok 'the installer refused the change and nothing was written or stopped' }
+    else { Ok 'Windows refused the change before the installer was asked, and nothing was written or stopped' }
 
     # --- 5. Removal ---------------------------------------------------------------------------
 

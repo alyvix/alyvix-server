@@ -50,7 +50,7 @@ sequenceDiagram
     Pages->>Actions: ValidatePage (each page)
     Admin->>Pages: Install
     Pages->>Elevated: the answers (secure properties)
-    Elevated->>Actions: PrepareActions: which services run, which answers changed
+    Elevated->>Actions: PrepareActions, as the account that started the installer: an administrator (asked for a change or a repair)? which services run, which answers changed
     Elevated->>Actions: StopServices
     Actions->>Services: stop web server, orchestrator, runner
     Elevated->>Elevated: remove the old files, copy the new ones
@@ -108,6 +108,13 @@ Without pages:
 msiexec /i alyvix-server-2.9.1-x64.msi /qn /l*v install.log `
     DB_USERNAME=alyvix DB_PASSWORD=... DB_HOST=db.example DB_SSL_ROOT_CERT="C:\ProgramData\Alyvix\db-root.crt"
 ```
+
+A change or a repair of an installed server is refused, before anything is stopped or written,
+when the account that started the installer is not one of the Administrators (`PrepareActions`
+reads the groups of its token; a group held "for refusals only", as before the consent of User
+Account Control, counts). Windows Installer would otherwise do the work with full rights for
+every user, with the answers of that user. The check of the workflow tries it with a user made
+for the run.
 
 A first installation without `DB_USERNAME` and `DB_PASSWORD` is refused before anything is
 changed. A value given on the command line of `msiexec` is visible to the other administrators of
