@@ -43,7 +43,7 @@ The schema says "agent" where the public API still says "session": `m0002_agents
 | `log` | all of them | Tracing pipeline, plus `POST .../log` | This is not the HTTP access log |
 | `nats_influx`, `open_telemetry` | address, subject, endpoint | Admin API | One row = one channel of the tenant; the authorization header, the tenant secret and the certificates are in the secrets store |
 
-`disable_api_below_v3` is the "strict multi-tenant mode" flag: the worker requires the session, the test case, and the timeperiod to share the same tenant, and it looks for files in `<test_case_path>/<name>-<id>`. With the flag false it uses the global path and the session tenant.
+`disable_api_below_v3` was the "strict multi-tenant mode" flag. The settings API still stores and returns it, but the worker no longer reads it: it always requires the agent, the test case, and the timeperiod to share the same tenant, and it takes the files from the tenant folder `<test_case_path>/tenants/<folder name>` (`tenants/generic` for the agents without a tenant).
 
 The columns of `performances_*` are the `COLUMNS` list in `src/db/performances.rs` (timestamp, test case outcome, transaction fields, screenshots as text, `tenant_id`). Screenshots are three columns and can be omitted from read SELECTs.
 
