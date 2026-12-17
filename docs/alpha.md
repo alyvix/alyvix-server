@@ -94,7 +94,7 @@ web server through the internal endpoint, as every other thing the web server ca
 | Capability | It is there when | Otherwise the reason says |
 | --- | --- | --- |
 | `desktop_sessions` | The process is not in a container, and the system keeps desktops: Windows, or Linux with `xrdp` in `/usr/sbin` or `/usr/local/sbin` | "A container keeps no desktops." or "xrdp is not installed." |
-| `local_runs` | The process is not in a container, `alpha.runtime_home` is set, and the runtime is installed there | "In a container every run goes to a runner.", "alpha.runtime_home is not set." or "The Alyvix runtime is not installed in the folder of alpha.runtime_home." |
+| `local_runs` | Never in this version: the orchestrator runs no test case itself, on a host too | "Every run goes to a runner." |
 
 - **Nothing is started to find them.** The orchestrator is LocalSystem or root and never starts a
   program from a path that a configuration value chooses. The version of the runtime is read from
@@ -112,7 +112,7 @@ web server through the internal endpoint, as every other thing the web server ca
   ```text
   Capabilities of this machine:
     desktop sessions: yes
-    local runs: no (alpha.runtime_home is not set.)
+    local runs: no (Every run goes to a runner.)
     runtime: not installed
   ```
 
@@ -127,7 +127,7 @@ a valid token without a role gets 403 `forbidden`.
   "runtime_version": "0.4.0",
   "capabilities": {
     "desktop_sessions": { "available": true },
-    "local_runs": { "available": false, "reason": "alpha.runtime_home is not set." }
+    "local_runs": { "available": false, "reason": "Every run goes to a runner." }
   },
   "capacity": {
     "local_slots": 0,

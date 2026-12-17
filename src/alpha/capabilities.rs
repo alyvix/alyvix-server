@@ -24,7 +24,7 @@ pub struct Capability {
     pub available: bool,
     /// Why it is not available, in words for an administrator.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schema(example = "alpha.runtime_home is not set.")]
+    #[schema(example = "xrdp is not installed.")]
     pub reason: Option<String>,
 }
 
@@ -43,7 +43,8 @@ impl Capability {
 pub struct Capabilities {
     /// The desktops of the agents can be kept (Alyvix 4 test cases).
     pub desktop_sessions: Capability,
-    /// A test case can run on this machine, headless, as a child with the identity of its tenant.
+    /// A test case can run on this machine without a runner. Never yet: the pool of the
+    /// orchestrator has no local slots, so the answer is no until they are built.
     pub local_runs: Capability,
 }
 
@@ -62,8 +63,6 @@ pub struct Host {
     pub in_container: bool,
     /// Windows, or Linux with xrdp installed.
     pub keeps_desktops: bool,
-    /// `alpha.runtime_home` names a folder.
-    pub runtime_configured: bool,
     pub runtime_version: Option<String>,
 }
 
@@ -107,7 +106,6 @@ impl Host {
         Ok(Self {
             in_container,
             keeps_desktops,
-            runtime_configured: !settings.runtime_home.is_empty(),
             runtime_version: core_version::installed_version(&settings.runtime_home, core_version::RUNTIME).await,
         })
     }
@@ -120,16 +118,7 @@ impl Host {
         } else {
             Capability::yes()
         };
-        let local_runs = if self.in_container {
-            Capability::no("In a container every run goes to a runner.")
-        } else if !self.runtime_configured {
-            Capability::no("alpha.runtime_home is not set.")
-        } else if self.runtime_version.is_none() {
-            Capability::no("The Alyvix runtime is not installed in the folder of alpha.runtime_home.")
-        } else {
-            Capability::yes()
-        };
-        Capabilities { desktop_sessions, local_runs }
+        Capabilities { desktop_sessions, local_runs: Capability::no("Every run goes to a runner.") }
     }
 }
 
@@ -158,14 +147,14 @@ mod tests {
     use super::*;
 
     fn host() -> Host {
-        Host { in_container: false, keeps_desktops: true, runtime_configured: true, runtime_version: Some("1.0.0".to_owned()) }
+        Host { in_container: false, keeps_desktops: true, runtime_version: Some("1.0.0".to_owned()) }
     }
 
     #[test]
-    fn a_host_with_the_runtime_does_everything() {
+    fn a_host_keeps_desktops_and_runs_nothing_itself() {
         let capabilities = host().capabilities();
         assert_eq!(capabilities.desktop_sessions, Capability::yes());
-        assert_eq!(capabilities.local_runs, Capability::yes());
+        assert_eq!(capabilities.local_runs, Capability::no("Every run goes to a runner."));
     }
 
     #[test]
@@ -173,24 +162,12 @@ mod tests {
         let capabilities = Host { in_container: true, ..host() }.capabilities();
         assert!(!capabilities.desktop_sessions.available);
         assert!(!capabilities.local_runs.available);
-        assert_eq!(capabilities.local_runs.reason.as_deref(), Some("In a container every run goes to a runner."));
-    }
-
-    #[test]
-    fn no_local_runs_without_the_runtime() {
-        let unset = Host { runtime_configured: false, runtime_version: None, ..host() }.capabilities();
-        assert_eq!(unset.local_runs.reason.as_deref(), Some("alpha.runtime_home is not set."));
-        let missing = Host { runtime_version: None, ..host() }.capabilities();
-        assert!(!missing.local_runs.available);
-        assert!(missing.local_runs.reason.is_some_and(|reason| reason.contains("not installed")));
-        assert!(missing.desktop_sessions.available);
     }
 
     #[test]
     fn linux_without_xrdp_keeps_no_desktops() {
         let capabilities = Host { keeps_desktops: false, ..host() }.capabilities();
         assert_eq!(capabilities.desktop_sessions.reason.as_deref(), Some("xrdp is not installed."));
-        assert!(capabilities.local_runs.available);
     }
 
     #[test]
@@ -199,13 +176,14 @@ mod tests {
         assert_eq!(report.len(), 4);
         assert_eq!(report[1], "  desktop sessions: no (A container keeps no desktops.)");
         assert_eq!(report[3], "  runtime: not installed");
-        assert_eq!(Detected::of(&host()).report()[2], "  local runs: yes");
+        assert_eq!(report[2], "  local runs: no (Every run goes to a runner.)");
+        assert_eq!(Detected::of(&host()).report()[1], "  desktop sessions: yes");
     }
 
     #[test]
     fn a_reason_is_left_out_of_the_json_when_there_is_none() {
         let json = serde_json::to_value(Detected::of(&host())).unwrap();
-        assert_eq!(json["capabilities"]["local_runs"], serde_json::json!({"available": true}));
+        assert_eq!(json["capabilities"]["desktop_sessions"], serde_json::json!({"available": true}));
         assert_eq!(serde_json::from_value::<Detected>(json).unwrap(), Detected::of(&host()));
     }
 }
