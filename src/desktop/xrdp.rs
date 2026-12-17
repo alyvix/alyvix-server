@@ -28,7 +28,7 @@ const LOGOFF_POLL: Duration = Duration::from_millis(100);
 
 pub fn list_sessions() -> Result<Vec<OsSession>> {
     let table = std::fs::read_to_string(SOCKET_TABLE).with_context(|| format!("read {SOCKET_TABLE}"))?;
-    let mut displays: Vec<((u32, u32), bool)> = display_states(&table).into_iter().collect();
+    let mut displays: Vec<((u32, u32), bool)> = display_states(&table, belongs_to_its_session).into_iter().collect();
     displays.sort_unstable_by_key(|(key, _)| *key);
     let sesexec = sesexec_by_display();
     Ok(displays
@@ -82,8 +82,18 @@ fn status_value<'a>(status: &'a str, key: &str) -> Option<&'a str> {
         .map(|(_, value)| value.trim())
 }
 
-/// `(uid, display) -> connected` from the rows of the socket table.
-fn display_states(table: &str) -> HashMap<(u32, u32), bool> {
+/// Every user can make a socket named like the one of a display, in a folder named after
+/// another account, and so show a session of that account that does not exist. Such a socket
+/// belongs to who made it: the real one belongs to the account of the session, or to root.
+fn belongs_to_its_session(path: &str, uid: u32) -> bool {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+
+    std::fs::symlink_metadata(path)
+        .is_ok_and(|metadata| metadata.file_type().is_socket() && (metadata.uid() == uid || metadata.uid() == 0))
+}
+
+/// `(uid, display) -> connected` from the rows of the socket table whose socket `trusted` takes.
+fn display_states(table: &str, trusted: impl Fn(&str, u32) -> bool) -> HashMap<(u32, u32), bool> {
     let mut states = HashMap::new();
     for line in table.lines().skip(1) {
         // Num RefCount Protocol Flags Type St Inode Path
@@ -94,6 +104,9 @@ fn display_states(table: &str) -> HashMap<(u32, u32), bool> {
         let (Ok(state), Some(identity)) = (u32::from_str_radix(state, 16), display_identity(path)) else {
             continue;
         };
+        if !trusted(path, identity.0) {
+            continue;
+        }
         *states.entry(identity).or_insert(false) |= state == SOCKET_CONNECTED;
     }
     states
@@ -173,10 +186,33 @@ mod tests {
             0000: 00000003 00000000 00000000 0001 03 2 /run/xrdp/sockdir/1002/xrdp_display_11\n\
             0000: 00000002 00000000 00010000 0001 01 3 /run/xrdp/sockdir/1003/xrdp_display_12\n\
             0000: 00000002 00000000 00010000 0001 01 4 /run/xrdp/sockdir/1003/xrdp_disconnect_display_12\n";
-        let states = display_states(table);
+        let states = display_states(table, |_, _| true);
         assert_eq!(states.get(&(1002, 11)), Some(&true));
         assert_eq!(states.get(&(1003, 12)), Some(&false));
         assert_eq!(states.len(), 2);
+        // A socket that does not belong to its account shows no session.
+        let states = display_states(table, |_, uid| uid != 1002);
+        assert_eq!(states.keys().collect::<Vec<_>>(), [&(1003, 12)]);
+    }
+
+    #[test]
+    fn a_socket_counts_only_for_its_owner_or_root() {
+        use std::os::unix::fs::MetadataExt;
+
+        let folder = std::env::temp_dir().join(format!("alyvix-display-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&folder).unwrap();
+        let socket = folder.join("xrdp_display_10");
+        let _listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        let (path, owner) = (socket.to_str().unwrap(), std::fs::metadata(&socket).unwrap().uid());
+        assert!(belongs_to_its_session(path, owner));
+        // Root owns nothing here unless the test runs as root.
+        assert_eq!(belongs_to_its_session(path, owner + 1), owner == 0);
+        // A file with the name of a socket is not one.
+        let file = folder.join("xrdp_display_11");
+        std::fs::write(&file, "").unwrap();
+        assert!(!belongs_to_its_session(file.to_str().unwrap(), owner));
+        assert!(!belongs_to_its_session(folder.join("missing").to_str().unwrap(), owner));
+        std::fs::remove_dir_all(&folder).unwrap();
     }
 
     #[test]
