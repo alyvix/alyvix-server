@@ -140,7 +140,8 @@ fn certificate_message(certificate: RunnerCertificate) -> Certificate {
 }
 
 /// The longest version or capability that a runner may state, and how many capabilities: they
-/// are stored and shown, and a real runner states a version number and three short words.
+/// are stored and shown, and a real runner states a version number, three short words and at
+/// most three browser engines.
 const HELLO_TEXT_MAX: usize = 64;
 const HELLO_CAPABILITIES_MAX: usize = 16;
 

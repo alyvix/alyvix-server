@@ -13,7 +13,8 @@
 //! run, kills every process of the run at the end and removes the folder. Before a run whose test
 //! case asks for Python packages, it has the runtime install them, checked by their hashes; the
 //! lists that the schedules of its tenant need are installed already when it connects. When it
-//! starts it checks once whether the browser starts with its sandbox, and says it in `hello`.
+//! starts it checks once whether the browser starts with its sandbox, and asks the runtime which
+//! browser engines are installed; `hello` says both.
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
@@ -24,7 +25,9 @@ use alyvix_format::Sha256Digest;
 use anyhow::{Context, Result, anyhow, bail};
 use figment::Figment;
 use figment::providers::{Env, Format, Json};
+use futures_util::future::join_all;
 use rustls::pki_types::ServerName;
+use sea_orm::{ActiveEnum, Iterable};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use serde_json::json;
@@ -36,9 +39,10 @@ use tokio_rustls::TlsConnector;
 use tokio_rustls::client::TlsStream;
 use tokio_util::sync::CancellationToken;
 
-use crate::alpha::entities::enums::Platform;
+use crate::alpha::entities::enums::{BrowserEngine, Platform};
 use crate::alpha::repositories::files::{COUNT_MAX, FILE_MAX_BYTES, TOTAL_MAX_BYTES};
 use crate::alpha::runs::local::{self, PACKAGES_VARIABLE, Place, SHUTDOWN_GRACE};
+use crate::alpha::runs::pool::BROWSER_ENGINE;
 use crate::alpha::runs::process::{Limits, Pipes, Process, Spec};
 use crate::alpha::runs::run::{RUNNER_ENDED, RunFile};
 use crate::alpha::runs::wire::{self, Certificate, Ended, FileHeader, FromOrchestrator, FromRunner, INSTALL_TIME_LIMIT, NotPrepared, Package};
@@ -69,6 +73,9 @@ const PLATFORM: Platform = if cfg!(windows) {
 const MAX_ARCHIVE_BYTES: u64 = framing::MAX_MESSAGE_BYTES;
 /// How long `alyvix browsers check` may take: the start of a browser and its end.
 const BROWSER_CHECK_TIME_LIMIT: Duration = Duration::from_secs(120);
+/// How long `alyvix browsers installed` may take for one engine: the runtime gives the installer
+/// of the browsers 60 seconds to list their folders.
+const ENGINE_CHECK_TIME_LIMIT: Duration = Duration::from_secs(90);
 
 fn default_processes() -> u32 {
     200
@@ -212,6 +219,9 @@ struct Runner {
     runtime_version: Option<String>,
     /// What `alyvix browsers check` said when the runner started.
     browser_sandbox: Option<bool>,
+    /// What `hello` states: the capabilities of a headless process and the browser engines that
+    /// were installed when the runner started.
+    capabilities: Vec<String>,
     identity: Mutex<Identity>,
     /// One connection at a time asks a new certificate.
     renewing: tokio::sync::Mutex<()>,
@@ -259,7 +269,8 @@ impl Runner {
         tokio::fs::create_dir_all(&settings.work_dir).await.with_context(|| format!("create {}", settings.work_dir.display()))?;
         remove_leftovers(&settings.work_dir).await;
         let place = settings.place()?;
-        let browser_sandbox = if runtime_version.is_some() { check_browser(&place).await } else { None };
+        let (browser_sandbox, engines) = if runtime_version.is_some() { (check_browser(&place).await, installed_engines(&place, ENGINE_CHECK_TIME_LIMIT).await) } else { (None, Vec::new()) };
+        let capabilities = CAPABILITIES.map(str::to_owned).into_iter().chain(engines).collect();
 
         let identity_file = settings.state_dir.join("identity.json");
         let identity = match tokio::fs::read(&identity_file).await {
@@ -277,6 +288,7 @@ impl Runner {
             authority_pem,
             runtime_version,
             browser_sandbox,
+            capabilities,
             identity: Mutex::new(identity),
             renewing: tokio::sync::Mutex::new(()),
             slots: watch::Sender::new(0),
@@ -317,7 +329,7 @@ impl Runner {
             executable_version: SERVER_VERSION.to_owned(),
             runtime_version: self.runtime_version.clone(),
             platform: PLATFORM,
-            capabilities: CAPABILITIES.map(str::to_owned).to_vec(),
+            capabilities: self.capabilities.clone(),
             browser_sandbox: self.browser_sandbox,
         };
         wire::send(&mut writer, &hello).await?;
@@ -563,10 +575,7 @@ async fn install_in(place: &Place, folder: &Path, packages: &[Package]) -> Resul
 /// browsers check` finds it in a folder like the one of a run, with the limits of a run. `None`:
 /// it does not start. A warning says when it starts only without its sandbox, or not at all.
 async fn check_browser(place: &Place) -> Option<bool> {
-    let folder = place.new_folder();
-    let checked = check_browser_in(place, &folder).await;
-    local::remove_folder(&folder).await;
-    match checked {
+    match ask_runtime(place, &["browsers", "check"], BROWSER_CHECK_TIME_LIMIT).await {
         Ok((Some(0), _)) => Some(true),
         Ok((Some(3), _)) => {
             tracing::warn!("The browser of the test cases starts only without its sandbox on this runner, so a page that takes the browser over reaches the account of the runner. In a container, give the runner the system call filter of its image.");
@@ -583,17 +592,52 @@ async fn check_browser(place: &Place) -> Option<bool> {
     }
 }
 
-/// `python -m alyvix browsers check` in a new folder with the environment of a run. The exit code
-/// of the check, and its standard error.
-async fn check_browser_in(place: &Place, folder: &Path) -> Result<(Option<u32>, String)> {
+/// The browser engines that are installed on this runner, as `alyvix browsers installed <engine>`
+/// says it for each engine, as capabilities `browser:<engine>`. When one answer is neither
+/// "installed" (exit code 0) nor "not installed" (1), the runner does not know its engines and
+/// states none: the orchestrator then counts it as a place that may have any of them.
+async fn installed_engines(place: &Place, time_limit: Duration) -> Vec<String> {
+    let engines: Vec<String> = BrowserEngine::iter().map(|engine| engine.to_value()).collect();
+    let questions: Vec<[&str; 3]> = engines.iter().map(|engine| ["browsers", "installed", engine.as_str()]).collect();
+    let answers = join_all(questions.iter().map(|question| ask_runtime(place, question, time_limit))).await;
+    let mut installed = Vec::new();
+    for (engine, answer) in engines.iter().zip(answers) {
+        match answer {
+            Ok((Some(0), _)) => installed.push(format!("{BROWSER_ENGINE}{engine}")),
+            Ok((Some(1), _)) => {}
+            Ok((code, stderr)) => {
+                let code = code.map_or_else(|| "none: it did not end in time".to_owned(), |code| code.to_string());
+                tracing::warn!("The runtime did not say whether the browser {engine} is installed on this runner (exit code {code}), so the runner states no browser engine: {}", stderr.trim());
+                return Vec::new();
+            }
+            Err(error) => {
+                tracing::warn!("The browser engines of this runner could not be checked, so the runner states none: {error:#}");
+                return Vec::new();
+            }
+        }
+    }
+    installed
+}
+
+/// `python -I -m alyvix <arguments>` in a new folder with the environment and the limits of a run;
+/// the folder is removed after it. The exit code, `None` when the program was stopped at
+/// `time_limit`, and the end of its standard error.
+async fn ask_runtime(place: &Place, arguments: &[&str], time_limit: Duration) -> Result<(Option<u32>, String)> {
+    let folder = place.new_folder();
+    let asked = ask_runtime_in(place, &folder, arguments, time_limit).await;
+    local::remove_folder(&folder).await;
+    asked
+}
+
+async fn ask_runtime_in(place: &Place, folder: &Path, arguments: &[&str], time_limit: Duration) -> Result<(Option<u32>, String)> {
     for made in [folder, &folder.join("tmp"), &folder.join("home")] {
         tokio::fs::create_dir(made).await.context("create the folder of the check")?;
     }
-    let arguments = ["-I", "-m", "alyvix", "browsers", "check"].map(str::to_owned).to_vec();
+    let arguments = ["-I", "-m", "alyvix"].iter().chain(arguments).map(|argument| (*argument).to_owned()).collect();
     let spec = Spec { program: place.runtime_home.join(local::PYTHON), arguments, folder: folder.to_owned(), environment: local::environment(place, folder)?, limits: place.limits };
     let (process, Pipes { stdin, mut stdout }) = Process::spawn(spec).await.context("start the check")?;
     drop(stdin);
-    let drained = tokio::time::timeout(BROWSER_CHECK_TIME_LIMIT, tokio::io::copy(&mut stdout, &mut tokio::io::sink())).await;
+    let drained = tokio::time::timeout(time_limit, tokio::io::copy(&mut stdout, &mut tokio::io::sink())).await;
     drop(stdout);
     let ended = process.end(if drained.is_err() { Duration::ZERO } else { SHUTDOWN_GRACE }).await.context("end the check")?;
     Ok((ended.exit_code, ended.stderr))
@@ -860,7 +904,9 @@ mod tests {
 
         let known = runners::Entity::find_by_id(registered.id).one(server.db()).await.unwrap().unwrap();
         assert_eq!(known.certificate_sha256, Some(fingerprint(&stored_identity(&settings).certificate_pem)));
-        assert_eq!((known.executable_version.as_deref(), known.capabilities.len()), (Some(SERVER_VERSION), 3));
+        // The capabilities of a headless process, and the engine that the runtime of the tests has.
+        assert_eq!((known.executable_version.as_deref(), &known.capabilities[..3]), (Some(SERVER_VERSION), CAPABILITIES.map(str::to_owned).as_slice()));
+        assert!(known.capabilities.contains(&"browser:chromium".to_owned()), "{:?}", known.capabilities);
         assert!(known.enrolment_used_at.is_some() && known.last_seen_at.is_some() && known.runtime_version.is_some());
         // The browser starts there: with its sandbox, or without it where the sandbox cannot start.
         assert!(known.browser_sandbox.is_some());
@@ -1049,6 +1095,57 @@ mod tests {
         assert!(!files_fit(&[vec![file(FILE_MAX_BYTES); 6], vec![file(rest + 1)]].concat()));
         // Sizes that would overflow a sum do not pass either.
         assert!(!files_fit(&[file(u64::MAX), file(u64::MAX)]));
+    }
+
+    /// A small runtime that answers `alyvix browsers installed <engine>` as the file `answers.json`
+    /// says: an exit code for each engine, or "sleep" for an answer that does not come. It is a
+    /// virtual environment of the Python of the runtime with a package `alyvix` of its own. The
+    /// folder of its Python, and the file of the answers.
+    async fn answering_runtime(root: &Path) -> (PathBuf, PathBuf) {
+        const MAIN: &str = r#"
+import json, sys, time
+from pathlib import Path
+if sys.argv[1:3] != ["browsers", "installed"] or len(sys.argv) != 4:
+    sys.exit(9)
+answer = json.loads(Path(__file__).with_name("answers.json").read_text())[sys.argv[3]]
+if answer == "sleep":
+    time.sleep(600)
+sys.exit(answer)
+"#;
+        let made = tokio::process::Command::new(testing::python()).args(["-I", "-m", "venv", "--without-pip"]).arg(root.join("venv")).status().await.unwrap();
+        assert!(made.success());
+        let home = root.join("venv").join(if cfg!(windows) { "Scripts" } else { "bin" });
+        let site = tokio::process::Command::new(home.join(local::PYTHON)).args(["-I", "-c", "import sysconfig; print(sysconfig.get_path('purelib'))"]).output().await.unwrap();
+        let package = PathBuf::from(String::from_utf8(site.stdout).unwrap().trim()).join("alyvix");
+        std::fs::create_dir_all(&package).unwrap();
+        std::fs::write(package.join("__init__.py"), "").unwrap();
+        std::fs::write(package.join("__main__.py"), MAIN).unwrap();
+        (home, package.join("answers.json"))
+    }
+
+    #[tokio::test]
+    #[ignore = "needs ALYVIX_TEST_RUNTIME_HOME"]
+    async fn a_runner_states_its_browser_engines_only_when_the_runtime_answers_for_each_one() {
+        let root = std::env::temp_dir().join(format!("alyvix-engines-test-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(root.join("work")).unwrap();
+        let (runtime_home, answers) = answering_runtime(&root).await;
+        let limits = Limits { processes: default_processes(), memory_bytes: default_memory_mb() * 1024 * 1024 };
+        let place = Place { runtime_home, browsers: root.join("browsers"), packages: None, work_root: root.join("work"), limits, report_max_bytes: 0 };
+        let answer = |codes: Value| std::fs::write(&answers, codes.to_string()).unwrap();
+
+        // Installed (0) or not installed (1): the installed engines are stated.
+        answer(json!({"chromium": 0, "firefox": 1, "webkit": 0}));
+        assert_eq!(installed_engines(&place, SOON).await, ["browser:chromium", "browser:webkit"]);
+        // Any other answer, or no answer in time: the runner does not know, and states none.
+        answer(json!({"chromium": 0, "firefox": 2, "webkit": 0}));
+        assert!(installed_engines(&place, SOON).await.is_empty());
+        answer(json!({"chromium": 0, "firefox": 1, "webkit": "sleep"}));
+        let asked = Instant::now();
+        assert!(installed_engines(&place, Duration::from_secs(2)).await.is_empty());
+        assert!(asked.elapsed() < SOON);
+        // The folders of the questions are removed.
+        assert_eq!(std::fs::read_dir(root.join("work")).unwrap().count(), 0);
+        local::remove_folder(&root).await;
     }
 
     /// A built package with one module, as the package index would give it, made by the Python of

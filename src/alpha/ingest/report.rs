@@ -20,6 +20,7 @@ use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 
 use crate::alpha::entities::enums::{ArtifactKind, BlobCodec, BlobKind, BrowserEngine, Platform, RunExit, SpanKind, SpanStatus, TimingSource, ValueKind};
+use crate::alpha::runs::pool::BROWSER_ENGINE;
 
 /// The most lines of `spans.jsonl`, of `values.jsonl` and of `log.jsonl` that a report may have.
 const MAX_LINES: usize = 200_000;
@@ -448,8 +449,15 @@ fn definition(report: &Archive) -> Result<Definition, Invalid> {
 fn stored(testcase: &Archive) -> Result<Definition, Invalid> {
     let manifest = testcase.testcase_manifest()?;
     let entry = |name: &str| testcase.get(name).map(|json| serde_json::from_slice::<Value>(&without_zero_characters(json))).transpose().map_err(|_| Invalid::Rule(format!("{name} of the test case is not JSON")));
-    let graph = json!({"testcase": entry("testcase.json")?, "layout": entry("layout.json")?});
-    let required_capabilities = serde_json::to_value(&manifest.required_capabilities).and_then(serde_json::from_value).map_err(|error| Invalid::Rule(error.to_string()))?;
+    let testcase_json = entry("testcase.json")?;
+    let mut required_capabilities: Vec<String> = serde_json::to_value(&manifest.required_capabilities).and_then(serde_json::from_value).map_err(|error| Invalid::Rule(error.to_string()))?;
+    if required_capabilities.iter().any(|capability| capability == "browser") {
+        // The browser of the test case is its engine; an engine that is not known adds nothing,
+        // and the runtime says what is wrong when the run starts.
+        let engine = testcase_json.as_ref().and_then(|testcase| testcase.pointer("/settings/browser/engine")).filter(|engine| BrowserEngine::deserialize(*engine).is_ok()).and_then(Value::as_str);
+        required_capabilities.extend(engine.map(|engine| format!("{BROWSER_ENGINE}{engine}")));
+    }
+    let graph = json!({"testcase": testcase_json, "layout": entry("layout.json")?});
     let requirements = testcase.get("requirements.txt").map(|text| String::from_utf8_lossy(text).replace('\0', "\u{fffd}"));
     Ok(Definition { archive: testcase.to_bytes()?, graph, required_capabilities, requirements })
 }
@@ -805,5 +813,26 @@ mod tests {
         assert!(matches!(read_testcase(&report.definition.archive, &small), Err(Invalid::Archive(_))));
         assert_eq!((definition.archive, definition.graph, definition.required_capabilities), (report.definition.archive, report.definition.graph, report.definition.required_capabilities));
         assert!(matches!(read_testcase(&fixture(), &Limits::default()), Err(Invalid::NotATestcase)));
+    }
+
+    /// A test case that needs a browser needs the engine of its settings too; a test case without
+    /// browser nodes needs no engine.
+    #[test]
+    fn a_test_case_that_needs_a_browser_needs_the_engine_of_its_settings() {
+        let folder = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../alyvix-alpha/alyvix/spec/fixtures/archives");
+        let archive = |name: &str| Archive::read(&std::fs::read(folder.join(name)).unwrap(), &Limits::default()).unwrap();
+        let with_engine = |engine: &str| {
+            let mut testcase = archive("portal_login.alyvix");
+            let mut definition: Value = serde_json::from_slice(testcase.get("testcase.json").unwrap()).unwrap();
+            definition["settings"]["browser"]["engine"] = json!(engine);
+            testcase.insert("testcase.json", serde_json::to_vec(&definition).unwrap()).unwrap();
+            testcase.seal().unwrap();
+            stored(&testcase).unwrap().required_capabilities
+        };
+        for engine in ["chromium", "firefox", "webkit"] {
+            assert_eq!(with_engine(engine), ["browser".to_owned(), format!("browser:{engine}")]);
+        }
+        assert_eq!(with_engine("opera"), ["browser"]);
+        assert!(stored(&archive("minimal.alyvix")).unwrap().required_capabilities.is_empty());
     }
 }

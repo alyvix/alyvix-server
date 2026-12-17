@@ -16,6 +16,9 @@ use utoipa::ToSchema;
 
 /// The location of the local slots of the host.
 pub const LOCAL: &str = "local";
+/// The start of the capability of one browser engine, as `browser:firefox`: a runner states the
+/// engines that it has, and a revision that needs a browser needs the engine of its test case.
+pub const BROWSER_ENGINE: &str = "browser:";
 
 /// The slots of the server as they are now.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
@@ -103,12 +106,43 @@ pub struct Need<'a> {
 pub enum NoPlace {
     #[error("No place can run this test case{}.", at(.location))]
     NoRunnerAvailable { location: Option<String> },
-    #[error("No place{} has what this test case needs: {}.", at(.location), .missing.join(", "))]
+    #[error("{}", missing_sentence(.location, .missing))]
     CapabilityMissing { location: Option<String>, missing: Vec<String> },
 }
 
 fn at(location: &Option<String>) -> String {
     location.as_ref().map(|location| format!(" at the location \"{location}\"")).unwrap_or_default()
+}
+
+/// What a place lacks, in words: the browser engines by their names and with what to do, the
+/// other capabilities as a list.
+fn missing_sentence(location: &Option<String>, missing: &[String]) -> String {
+    let (engines, others): (Vec<&str>, Vec<&str>) = missing.iter().map(String::as_str).partition(|capability| capability.starts_with(BROWSER_ENGINE));
+    let mut sentences = Vec::new();
+    if !others.is_empty() {
+        sentences.push(format!("No place{} has what this test case needs: {}.", at(location), others.join(", ")));
+    }
+    for engine in engines {
+        let name = match engine.strip_prefix(BROWSER_ENGINE).unwrap_or(engine) {
+            "chromium" => "Chromium",
+            "firefox" => "Firefox",
+            "webkit" => "WebKit",
+            other => other,
+        };
+        sentences.push(format!(
+            "No runner of the tenant{} has the browser {name}. An administrator can add it to a runner (the container image is built with the browsers of BROWSERS, for example \"chromium firefox\"), or the test case can use another browser: its settings, Browser engine.",
+            at(location)
+        ));
+    }
+    sentences.join(" ")
+}
+
+/// What a place that states `capabilities` lacks of `needed`. A browser engine is lacking only
+/// when the place states at least one engine and not this one: a place that states none could
+/// not tell which engines it has, and may have any of them.
+pub fn lacks(capabilities: &[String], needed: &[String]) -> Vec<String> {
+    let states_engines = capabilities.iter().any(|capability| capability.starts_with(BROWSER_ENGINE));
+    needed.iter().filter(|need| !capabilities.contains(need) && (states_engines || !need.starts_with(BROWSER_ENGINE))).cloned().collect()
 }
 
 impl NoPlace {
@@ -133,7 +167,7 @@ fn choose<C>(places: &[Place<C>], need: Need<'_>) -> Result<Option<usize>, NoPla
     if allowed.is_empty() {
         return Err(NoPlace::NoRunnerAvailable { location: location() });
     }
-    let lacks = |place: &Place<C>| need.capabilities.iter().filter(|needed| !place.capabilities.contains(needed)).cloned().collect::<Vec<String>>();
+    let lacks = |place: &Place<C>| lacks(&place.capabilities, need.capabilities);
     let able: Vec<(usize, &Place<C>)> = allowed.iter().copied().filter(|(_, place)| lacks(place).is_empty()).collect();
     if able.is_empty() {
         // The place that lacks least says what to install.
@@ -406,6 +440,41 @@ mod tests {
         assert_eq!(refused.to_string(), "No place has what this test case needs: desktop.");
         // A container has no local slots, and without a runner it has no place.
         assert_eq!(pool(0, Vec::new()).take(ANY).err().unwrap().code(), "no_runner_available");
+    }
+
+    fn texts(capabilities: &[&str]) -> Vec<String> {
+        capabilities.iter().map(|capability| (*capability).to_owned()).collect()
+    }
+
+    #[test]
+    fn an_engine_is_lacking_only_where_the_place_states_other_engines() {
+        let firefox = texts(&["browser", "browser:firefox"]);
+        // The place states the engine: nothing lacks.
+        assert!(lacks(&texts(&["browser", "network", "browser:chromium", "browser:firefox"]), &firefox).is_empty());
+        // The place states its engines, and not this one.
+        assert_eq!(lacks(&texts(&["browser", "browser:chromium"]), &firefox), ["browser:firefox"]);
+        // The place states no engine: it could not tell, so it is not lacking.
+        assert!(lacks(&texts(&["browser", "network", "filesystem"]), &firefox).is_empty());
+        // Any other capability lacks whenever the place does not state it.
+        assert_eq!(lacks(&texts(&["network"]), &firefox), ["browser"]);
+    }
+
+    #[test]
+    fn a_missing_engine_is_named_with_what_to_do() {
+        let firefox = texts(&["browser", "browser:firefox"]);
+        let chromium_only = pool(0, vec![Runner { capabilities: texts(&["browser", "browser:chromium"]), ..runner("rome-1", 1, "rome", 1) }]);
+        let refused = chromium_only.take(Need { capabilities: &firefox, location: Some("rome"), ..ANY }).err().unwrap();
+        assert_eq!(refused.code(), "capability_missing");
+        assert_eq!(
+            refused.to_string(),
+            "No runner of the tenant at the location \"rome\" has the browser Firefox. An administrator can add it to a runner (the container image is built with the browsers of BROWSERS, for example \"chromium firefox\"), or the test case can use another browser: its settings, Browser engine."
+        );
+        // A runner that states no engine takes the run.
+        let unknown = pool(0, vec![runner("oslo-1", 1, "oslo", 1)]);
+        assert!(unknown.take(Need { capabilities: &firefox, ..ANY }).unwrap().is_some());
+
+        let both = NoPlace::CapabilityMissing { location: None, missing: texts(&["desktop", "browser:webkit"]) }.to_string();
+        assert!(both.starts_with("No place has what this test case needs: desktop. No runner of the tenant has the browser WebKit. "), "{both}");
     }
 
     #[test]

@@ -24,7 +24,7 @@ use super::error::{ApiError, ApiResult};
 use crate::alpha::repositories::schedules::{self, Fields};
 use crate::alpha::repositories::{runners, testcases};
 use crate::alpha::run_requests::RequestStatus;
-use crate::alpha::runs::pool::{Capacity, LOCAL, NoPlace};
+use crate::alpha::runs::pool::{self, Capacity, LOCAL, NoPlace};
 use crate::alpha::scheduler::{Asked, RunNow};
 use crate::alpha::schemas::{ErrorBody, LocationList, Paging, PlaceLocation, RunOnceBody, RunRequested, ScheduleBody, SchedulePage, ScheduleSaved, ScheduleWarning};
 use crate::api::extract::{Read, Tenant, ValidJson, ValidPath, ValidQuery, Write};
@@ -86,7 +86,7 @@ fn warnings(places: &[Place], location: Option<&str>, required: &[String]) -> Ve
         warnings.push(ScheduleWarning { code: "location_unset".to_owned(), message });
     }
     let allowed: Vec<&Place> = places.iter().filter(|(label, _)| location.is_none_or(|asked| asked == label.as_str())).collect();
-    let lacks = |capabilities: &Option<Vec<String>>| capabilities.as_ref().map_or_else(Vec::new, |have| required.iter().filter(|needed| !have.contains(needed)).cloned().collect());
+    let lacks = |capabilities: &Option<Vec<String>>| capabilities.as_ref().map_or_else(Vec::new, |have| pool::lacks(have, required));
     let no_place = if allowed.is_empty() {
         Some(NoPlace::NoRunnerAvailable { location: location.map(str::to_owned) })
     } else {
@@ -411,6 +411,13 @@ mod tests {
         // The local slots, whose capabilities are not known, are not counted as lacking any.
         assert!(warnings(&[(LOCAL.to_owned(), None)], None, &desktop).is_empty());
         assert_eq!(codes(&warnings(&[(LOCAL.to_owned(), None), rome], None, &desktop)), ["location_unset"]);
+
+        // A browser engine lacks only at a place that states other engines.
+        let firefox = ["browser".to_owned(), "browser:firefox".to_owned()];
+        let engines = warnings(&[place("rome", &["browser", "browser:chromium"])], None, &firefox);
+        assert_eq!(codes(&engines), ["capability_missing"]);
+        assert!(engines[0].message.starts_with("No runner of the tenant has the browser Firefox. An administrator can add it"), "{}", engines[0].message);
+        assert!(warnings(&[place("rome", &["browser", "network"])], None, &firefox).is_empty());
     }
 
     #[tokio::test]
@@ -497,6 +504,16 @@ mod tests {
         // The revoked runner is no place: its location has none.
         let revoked = save(db, ours, None, body(json!({"testcase_id": login, "interval_minutes": 5, "location": "paris"})), &Capacity::default()).await.unwrap();
         assert_eq!(codes(&revoked.warnings), ["no_runner_available"]);
+        assert!(save(db, ours, None, body(json!({"testcase_id": login, "interval_minutes": 5, "location": "rome"})), &Capacity::default()).await.unwrap().warnings.is_empty());
+
+        // A runner that states its browser engines lacks the one of the test case that it does
+        // not have; a runner that states none is not counted as lacking it.
+        runner(db, "milan-1", ours, "milan", &["browser", "browser:chromium"]).await;
+        let firefox = vec!["browser".to_owned(), "browser:firefox".to_owned()];
+        testcase_revisions::Entity::update_many().col_expr(testcase_revisions::Column::RequiredCapabilities, Expr::value(firefox)).filter(testcase_revisions::Column::TestcaseId.eq(login)).exec(db).await.unwrap();
+        let milan = save(db, ours, None, body(json!({"testcase_id": login, "interval_minutes": 5, "location": "milan"})), &Capacity::default()).await.unwrap();
+        assert_eq!(codes(&milan.warnings), ["capability_missing"]);
+        assert!(milan.warnings[0].message.starts_with("No runner of the tenant at the location \"milan\" has the browser Firefox."), "{}", milan.warnings[0].message);
         assert!(save(db, ours, None, body(json!({"testcase_id": login, "interval_minutes": 5, "location": "rome"})), &Capacity::default()).await.unwrap().warnings.is_empty());
         database.drop().await;
     }
