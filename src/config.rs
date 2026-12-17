@@ -113,7 +113,8 @@ pub struct ServerConfig {
     /// Print one line per HTTP request on the console. The lines stay out of the `log` table.
     #[serde(default)]
     pub access_log: bool,
-    #[serde(rename = "webapi_payload_MB", default = "default_payload_mb")]
+    // The alias is the name as the environment gives it: its keys arrive in lower case.
+    #[serde(rename = "webapi_payload_MB", alias = "webapi_payload_mb", default = "default_payload_mb")]
     pub webapi_payload_mb: f64,
     #[serde(default = "default_port")]
     pub port: u16,
@@ -561,6 +562,15 @@ mod tests {
             assert!(names_a_password(variable), "{variable}");
         }
         assert!(!names_a_password("SERVER__DATABASE__NAME"));
+    }
+
+    #[test]
+    fn the_payload_limit_has_the_name_the_environment_gives_it_too() {
+        for name in ["webapi_payload_MB", "webapi_payload_mb"] {
+            let settings: Settings =
+                serde_json::from_str(&format!(r#"{{"server": {{"{name}": 7, "database": {{"username": "alyvix"}}}}}}"#)).unwrap();
+            assert_eq!(settings.server.webapi_payload_mb, 7.0, "{name}");
+        }
     }
 
     fn store() -> (PathBuf, SecretStore) {

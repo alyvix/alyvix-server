@@ -97,7 +97,7 @@ struct Cli {
     /// old Alyvix Service with its task alyvix_check_service included).
     #[arg(long)]
     install_service: bool,
-    /// Windows: remove the two services and the values left for the installer in the registry.
+    /// Windows: remove the two services. The values kept for the installer in the registry stay.
     #[arg(long)]
     uninstall_service: bool,
     /// Windows: install the service of a runner, with the settings of `runner.json`.
