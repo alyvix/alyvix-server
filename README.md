@@ -1,13 +1,15 @@
 # Alyvix Server
 
-One executable, `alyvix-server`, that runs as two services on Windows and Linux:
+One executable, `alyvix-server`, that runs as two services on Windows and Linux (a third role,
+the runner of the new test cases, runs on the machines that execute them: see `--runner` below):
 
 - the **Alyvix Orchestrator** (LocalSystem / root): the **desktop keeper** (one headless RDP
   connection per licensed agent, so that its desktop stays logged on, and the logon task that
   starts the agent `alyvix_client.py` inside it), the agent monitors and the test case scheduler,
   the publication of the measures to NATS and OpenTelemetry, the tenant folders, the license, the
-  cleaner, and the **secrets store**. It listens only on `127.0.0.1:<orchestrator.port>`, for the
-  web server and the agents;
+  cleaner, and the **secrets store**. It listens on `127.0.0.1:<orchestrator.port>`, for the
+  web server and the agents, and, only when `alpha.runner.listen` is set, on that address for the
+  runners;
 - the **Alyvix Web Server** (`NT SERVICE\AlyvixWebServer` / `alyvix-web`, without administrator
   rights): only the public API.
 
@@ -69,8 +71,9 @@ for how each caller is authenticated.*
 LocalSystem / root → server id → secrets store (master key), `password` of `config.json` becomes
 `encrypted_password`, self-signed web certificate when none, permissions of every file and folder →
 internal CA → database (TLS), migrations up to `m0002`, secrets of the previous version moved into
-the store, `m0003` → license → desktop watcher and keeper, supervisor, folder sync, license reload,
-cleaner → internal endpoint.
+the store, `m0003` (and the schema `alpha` when `alpha.enabled`) → license → runner endpoint and
+scheduler of the new test cases (when `alpha.enabled`) → desktop watcher and keeper, supervisor,
+folder sync, license reload, cleaner → internal endpoint.
 
 **Web server start** (`src/webserver/mod.rs`): paths and `config.json` → refuses a clear database
 password → registration with the orchestrator (its account and executable are checked) → database
@@ -170,7 +173,7 @@ Details: [docs/desktop.md](docs/desktop.md#status-written-to-the-database) and
 | `alyvix-server --runner` | A runner of the new test cases in this terminal, until Ctrl+C: a place on another machine that executes the runs a server gives it. It needs no elevated prompt, no database and no `config.json`; its settings are in `runner.json`. On Windows and on Linux. See [Runners](docs/alpha.md#runners). The systemd unit of a runner runs it this way. |
 | `alyvix-server --configure KEY=VALUE …` | Sets values of `config.json` (elevated / root), with the dotted names of the [table below](#setting-the-values-with-a-command); `KEY=` takes the member away, so that the server uses its default, and a key that is not given stays as it is; `--configure -` reads the pairs from the standard input, one per line. Every other member and the order of the members are kept; the file is written whole, and only when a server would start with it. Prints each changed key (never the password) and how to start the services again. |
 | `alyvix-server --setup` | Asks the same keys one by one in the console (elevated / root): Enter takes the value in brackets (the current one, else one found on the machine, else the default), the password is typed without showing it. Shows the changes, asks to confirm, then writes as `--configure` does. Refused when the input is not a console. |
-| `alyvix-server --install-service` / `--uninstall-service` | Windows: installs / removes the two services. The installation also removes the services of the previous versions, the older `Alyvix Service` included (stopped first, its program folder kept) with its scheduled task `alyvix_check_service`; the tasks `alyvix_client_*` stay, the orchestrator rewrites them. The removal also deletes the values left for the installer in the registry. |
+| `alyvix-server --install-service` / `--uninstall-service` | Windows: installs / removes the two services. The installation also removes the services of the previous versions, the older `Alyvix Service` included (stopped first, its program folder kept) with its scheduled task `alyvix_check_service`; the tasks `alyvix_client_*` stay, the orchestrator rewrites them. The removal keeps the configuration, the data and the values left for the installer in the registry. |
 | `alyvix-server --install-runner-service` / `--uninstall-runner-service` | Windows, elevated: installs / removes the service `AlyvixRunner`, a runner under its own virtual account. The installation checks `runner.json` and protects the folders it names; the removal keeps them. Not part of `--install-service`. See [A runner on a host](docs/alpha.md#a-runner-on-a-host). |
 | `alyvix-server --fix-permissions` | Applies again the permissions of every file and folder of Alyvix. |
 | `alyvix-server --db-tls-init DIR` | Certificates and configuration lines to turn TLS on in a local PostgreSQL. In the printed `pg_hba.conf` lines (`hostssl` for `<alyvix_server_db_name>`, `postgres` and, only until `--migrate-legacy` is done, `<alyvix_service_old_db_name>`, on `127.0.0.1/32` and `::1/128`), `<db_username>` is `server.database.username` of `config.json`, `<alyvix_server_db_name>` is `server.database.name` (default `alyvix_server`) and `<alyvix_service_old_db_name>` is `alyvix_service`. Details: [SECURITY.md](SECURITY.md#9-database). |
@@ -185,7 +188,7 @@ Details: [docs/desktop.md](docs/desktop.md#status-written-to-the-database) and
 
 Every admin command is described in [SECURITY.md](SECURITY.md#16-admin-commands).
 
-`--port N` and `--database NAME` override `server.port` and `server.database.name` of `config.json`. The underscore spellings (`--client_rdp`, `--scaling_factor`, …) are accepted too.
+`--port N` and `--database NAME` override `server.port` and `server.database.name` of `config.json`. The underscore spellings of the options of earlier versions (`--client_rdp`, `--scaling_factor`, …) are accepted too.
 
 `config.json` is read from `%ProgramData%\Alyvix\config.json` on Windows and `/etc/alyvix/config.json` on Linux, unless `ALYVIX_CONFIG_FILE` or `ALYVIX_CONFIG_DIR` is set. The web server certificate is `cert.crt` and `cert.key` under `certs\webserver\from_ca` (a certificate of a recognised CA); without it, the orchestrator creates a self-signed one under `certs\webserver\self_signed` at its first start.
 
@@ -230,7 +233,7 @@ Write it with `alyvix-server --setup` or `--configure` (below), or by hand.
       "ssl_root_cert": "C:\\ProgramData\\Alyvix\\pg\\root.crt"
     },
     "web_api": {
-      "timeout_ext_to_int": 65
+      "timeout_ext_to_int": 60
     },
     "log_level": "error",
     "access_log": false,
@@ -252,7 +255,7 @@ Write it with `alyvix-server --setup` or `--configure` (below), or by hand.
 | `server.database.username` | required | PostgreSQL user. |
 | `server.database.password` | required once, unless `password_file` is set | Password of that user, in clear text. At its next start the orchestrator replaces it with `encrypted_password`; write `password` again to change it. The web server refuses to start while it is in clear text. |
 | `server.database.encrypted_password` | written by the orchestrator | The password encrypted with the master key of the secrets store. |
-| `server.database.password_file` | none | A file that holds the password and nothing else. It takes the place of `password` and `encrypted_password`, which are then an error. The orchestrator reads it at every start, stores the password nowhere else and never rewrites `config.json`. Linux (a secret mounted by a container platform): the file is only read, and the orchestrator refuses to start unless it belongs to root with mode 0400 or 0600. Windows: at its next start the orchestrator encrypts the file with DPAPI, so a copy of it is useless on another machine, and lets only administrators read it; write the clear password in the file again to change it. See [SECURITY.md](SECURITY.md#the-database-password-in-its-own-file). |
+| `server.database.password_file` | none | A file that holds the password and nothing else. It takes the place of `password` and `encrypted_password`, which are then an error. The orchestrator reads it at every start, stores the password nowhere else and never rewrites `config.json`. Linux (a secret mounted by a container platform): the file is only read, and the orchestrator refuses to start unless it belongs to root and gives no right to the group and to the others (mode 0400 or 0600, for example). Windows: at its next start the orchestrator encrypts the file with DPAPI, so a copy of it is useless on another machine, and lets only administrators read it; write the clear password in the file again to change it. See [SECURITY.md](SECURITY.md#the-database-password-in-its-own-file). |
 | `server.database.ssl_root_cert` | required | CA certificate of the PostgreSQL server certificate. TLS with a verified certificate is mandatory (see `--db-tls-init`). |
 | `server.database.host` | `localhost` | PostgreSQL host; it must be a name of the server certificate. |
 | `server.database.port` | 5432 | PostgreSQL port. |
@@ -261,10 +264,10 @@ Write it with `alyvix-server --setup` or `--configure` (below), or by hand.
 | `server.web_api.timeout_ext_to_int` | 60 | Timeout, in seconds, of the requests to the agents. |
 | `server.log_level` | `error` | `error`, `debug` or `off`. Any other value means `error`. |
 | `server.access_log` | `false` | Print one line per HTTP request on the console (not stored in the `log` table). |
-| `server.webapi_payload_MB` | 10 | Largest request body accepted by the API, in MB. |
+| `server.webapi_payload_MB` | 10 | Largest answer of the measure routes of the old test cases, in MB. The largest request body is fixed at 64 MiB. |
 | `server.port` | 443 | HTTPS port of the web server. `--port` overrides it. |
 | `alpha.enabled` | `false` | Turns on the new test cases, which run headless. While it is `false` the server works exactly as before. See [The new test cases](docs/alpha.md). |
-| `alpha.runtime_home` | empty | Folder of the Python executable of the runtime of the new test cases, apart from `system.python_home`. Empty: no new test case runs on this machine. |
+| `alpha.runtime_home` | empty | Folder of the Python executable of the runtime of the new test cases, apart from `system.python_home`. Today it is only read to report the version of the runtime: the server runs no new test case on its own machine, every run goes to a runner. |
 | `alpha.run_time_limit_minutes` | `30` | The longest time of one run of a new test case. After it the run is killed and stored as failed. See [The scheduler](docs/alpha.md#the-scheduler). |
 | `alpha.identity_provider` | missing | An identity provider (OpenID Connect) whose tokens the routes of the new test cases take too: `issuer`, `jwks_url`, `audience`, `mapping`. See [A second issuer of signed tokens](docs/alpha.md#a-second-issuer-of-signed-tokens). |
 | `alpha.runner.listen` | empty | Address and port where the orchestrator listens for runners of the new test cases. Empty: no runner can connect. The callers that the endpoint turns away are not logged one by one at the default level: the log gets one `error` line every ten minutes with their count, and each caller is a line at the level `debug`. See [Runners](docs/alpha.md#runners). |
@@ -304,8 +307,9 @@ propose them again (see [SECURITY.md](SECURITY.md#the-values-left-for-the-instal
 | `server.log_level` | `error`, `debug` or `off` | `LOG_LEVEL` |
 
 A key that is not in the table, a value of the wrong type or a text with a control character is
-refused, naming the key, and nothing is written. An empty value cannot clear a member: edit the
-file for that. A missing `config.json` is created. A password given on the command line is seen by
+refused, naming the key, and nothing is written. An empty value (`KEY=`) takes the member away, so
+that the server uses its default; the password cannot be taken away like this, only replaced. A
+missing `config.json` is created. A password given on the command line is seen by
 the other local users while the command runs: `--setup` asks it without showing it, and
 `--configure -` reads the `KEY=VALUE` pairs from the standard input, one per line (the Windows
 installer passes its answers this way).

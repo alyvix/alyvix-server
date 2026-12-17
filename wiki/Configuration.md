@@ -46,7 +46,9 @@ The orchestrator sets the owning account and the permissions of these files at e
 
 ## config.json
 
-Only `server.database.username` is required. Every other key has a default.
+Only `server.database.username`, the database password (`server.database.password` the first time,
+or `server.database.password_file`) and `server.database.ssl_root_cert` are required. Every other
+key has a default.
 
 ### Setting the values with a command
 
@@ -114,7 +116,7 @@ The windows of the Windows installer run without administrator rights and cannot
 password, as text values under `HKLM\SOFTWARE\Alyvix\Server\Setup`, named as the installer
 properties (`ALPHA_ENABLED` is `1` or `0`). A change made with an editor is proposed there too,
 once the orchestrator has started with it. Every local account can read this key; no secret is in
-it. `--uninstall-service` deletes it.
+it. It stays when the services are removed, so that a later installation proposes the same values.
 
 ### system
 
@@ -156,7 +158,8 @@ Choose one of the two ways:
    the master key, writes it as `encrypted_password`, and removes `password` from the file. The
    web server refuses to start while a clear `password` is in the file.
 2. **`password_file`.** `config.json` holds no password and is never rewritten.
-   - **Linux:** the file must belong to root with mode `0400` or `0600`; the orchestrator only
+   - **Linux:** the file must belong to root and give no right to the group and to the others
+     (mode `0400` or `0600`, for example); the orchestrator only
      checks this, because a secret mounted by a container platform cannot be changed.
    - **Windows:** at its start the orchestrator encrypts the content of the file with DPAPI
      (machine scope), writes it back as `alyvix-password-file:v1:dpapi:...`, and closes the file to
@@ -176,7 +179,7 @@ The name `sessions` of earlier versions is still read.
 | `rdp_availability_check_period` | `8` | How often each desktop is checked |
 | `rdp_disconnection_check_attempts` | `3` | How many checks say "disconnected" before the desktop is taken over again |
 | `rdp_disconnection_check_period` | `2` | Seconds between those checks |
-| `delay_start` | `3` | Wait before the desktops are opened |
+| `delay_start` | `3` | Seconds between the first connections of two desktops |
 
 ### orchestrator
 
@@ -239,8 +242,8 @@ Some settings are changed in the API, not in a file:
 | `successful_retention_period`, `failed_retention_period` | `PUT /v6/super-admin/settings` | Hours that the measures and runs are kept, for successful and failed ones. They hold for every tenant, for the old and the new test cases |
 | `log_retention_period` | same | Hours that the rows of the log are kept |
 | `private_key` | same | The key of encrypted Alyvix 4 test cases, for every tenant. It is kept in the secrets store and shown only as `********` |
+| Channels | `/v6/super-admin/nats-influxdb`, `/v6/super-admin/otel` | See [Performance data](Performance-data#where-the-channels-are-configured) |
+| Runners, tokens, package lists | `/alpha/v1/super-admin/...` | See [Running new test cases](Running-new-test-cases) |
 
 `PUT /v6/{tenant_name}/settings` takes the same fields and, today, changes the same settings of
 the whole server; only an administrator may call it.
-| Channels | `/v6/super-admin/nats-influxdb`, `/v6/super-admin/otel` | See [Performance data](Performance-data#where-the-channels-are-configured) |
-| Runners, tokens, package lists | `/alpha/v1/super-admin/...` | See [Running new test cases](Running-new-test-cases) |

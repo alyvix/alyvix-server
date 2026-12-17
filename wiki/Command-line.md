@@ -16,7 +16,9 @@ Control Manager, and the name of the service chooses the role. Without a mode on
 Every command marked **admin** needs an elevated prompt (Windows) or root (Linux), and stops with
 a clear message otherwise. Errors are printed as `error: <message>`, with exit code 1.
 
-The options with two words also take an underscore (`--license_request`), as earlier versions did.
+The options with two words that earlier versions had also take an underscore, as then:
+`--client_rdp`, `--rdp_sessions`, `--license_request`, `--import_license`, `--migrate_legacy`,
+`--dry_run`, `--scaling_factor` and `--keyboard_hook`.
 
 ## Roles
 
