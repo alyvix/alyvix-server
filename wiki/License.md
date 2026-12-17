@@ -54,12 +54,20 @@ alyvix-server --import-license license.txt
 
 On Windows PowerShell write the request with `| Set-Content -Encoding ascii license-request.txt`.
 
-`--import-license` prints `valid`, `status`, `expiration`, `sessions` and `plan`, and fails when the
-license is not valid on this machine. A running orchestrator reads the new license within 10
-minutes; restart it to use it at once.
+`--import-license` prints `valid`, `status`, `expiration`, `sessions` and `plan`. A running
+orchestrator reads the new license within 10 minutes; restart it to use it at once.
+
+A license that cannot work on this server is refused, and the license in use stays as it is:
+
+- a license made for another instance code: the command prints the two codes. Make a new request
+  on this server and send it to the vendor;
+- a license that is already expired: the command prints the date. Ask the vendor for a new one;
+- a file that is not a license of the vendor (changed, cut, or signed by somebody else).
 
 With the API (role `admin`): `GET /v6/super-admin/license` gives `{"license_request": "..."}`;
-`POST /v6/super-admin/license` with `{"license": "<content of the file>"}` installs it.
+`POST /v6/super-admin/license` with `{"license": "<content of the file>"}` installs it. A
+refused license gets the answer `InvalidLicense` (status 500, as in the older versions of the
+API); the reason is in the log of the orchestrator.
 
 ## Status
 

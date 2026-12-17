@@ -11,7 +11,7 @@ mod crypto;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use arc_swap::ArcSwap;
 use chrono::{DateTime, FixedOffset, Utc};
 
@@ -58,6 +58,22 @@ impl LicenseState {
             instance_code: details.instance_code,
             sessions_number: details.sessions_number,
             subscription_plan: details.subscription_plan,
+        }
+    }
+
+    /// Refuses a genuine license that would run nothing on this server.
+    fn usable(&self, server_code: &str) -> Result<()> {
+        match self.expiration_tag {
+            ExpirationTag::Active | ExpirationTag::Expiring => Ok(()),
+            ExpirationTag::Expired => bail!(
+                "the license expired on {}: ask Alyvix for a new one",
+                self.expiration_date.map(|date| date.to_rfc3339()).unwrap_or_default()
+            ),
+            ExpirationTag::Disabled => bail!(
+                "the license is for another server: it was made for the instance code {}, and this server has {server_code}. \
+                 Make a new request on this server with --license-request",
+                self.instance_code
+            ),
         }
     }
 
@@ -131,16 +147,17 @@ impl LicenseFiles {
 
     fn activate(&self, content: &str) -> Result<LicenseState> {
         let details = crypto::decode_license(content, &self.keys())?;
+        let server_code = self.server_instance_code()?;
+        let state = LicenseState::from_details(details, &server_code);
+        // A license that cannot work here never takes the place of the one in use.
+        state.usable(&server_code)?;
         if let Some(parent) = self.license_file.parent() {
             std::fs::create_dir_all(parent)
                 .with_context(|| format!("create {}", parent.display()))?;
         }
         std::fs::write(&self.license_file, content.trim().as_bytes())
             .with_context(|| format!("write {}", self.license_file.display()))?;
-        Ok(LicenseState::from_details(
-            details,
-            &self.server_instance_code()?,
-        ))
+        Ok(state)
     }
 
     fn build_request(&self) -> Result<String> {
@@ -204,7 +221,8 @@ impl LicenseService {
         self.state.store(Arc::new(state));
     }
 
-    /// Validate the license and, when it is genuine, store it and make it current.
+    /// Validate the license and, when it is genuine and works on this server, store it and
+    /// make it current. A refused license leaves the one in use as it is.
     pub async fn activate(&self, content: String) -> Result<()> {
         let state = blocking(&self.files, move |files| files.activate(&content)).await?;
         self.state.store(Arc::new(state));
@@ -213,5 +231,32 @@ impl LicenseService {
 
     pub async fn build_request(&self) -> Result<String> {
         blocking(&self.files, LicenseFiles::build_request).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use chrono::Duration;
+
+    use super::*;
+
+    fn state(instance_code: &str, expires_in_days: i64) -> LicenseState {
+        let details = LicenseDetails {
+            expiration_date: (Utc::now() + Duration::days(expires_in_days)).fixed_offset(),
+            instance_code: instance_code.to_owned(),
+            sessions_number: 2,
+            subscription_plan: "plan".to_owned(),
+        };
+        LicenseState::from_details(details, "this-server")
+    }
+
+    #[test]
+    fn only_a_license_that_works_here_is_usable() {
+        assert!(state("this-server", 365).usable("this-server").is_ok());
+        assert!(state("this-server", 5).usable("this-server").is_ok());
+        let expired = state("this-server", -1).usable("this-server").unwrap_err().to_string();
+        assert!(expired.contains("expired on"), "{expired}");
+        let other = state("another-server", 365).usable("this-server").unwrap_err().to_string();
+        assert!(other.contains("another-server") && other.contains("this-server") && other.contains("--license-request"), "{other}");
     }
 }

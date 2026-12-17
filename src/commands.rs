@@ -108,7 +108,6 @@ pub async fn import_license(file: PathBuf) -> Result<()> {
         state.sessions_number,
         state.subscription_plan
     );
-    anyhow::ensure!(state.is_valid, "the license is not valid on this machine");
     println!("The running orchestrator reads it within 10 minutes; restart it to use it at once.");
     Ok(())
 }
