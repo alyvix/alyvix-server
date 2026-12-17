@@ -222,6 +222,19 @@ fn ca_certificate(channel: &OtelChannel) -> Result<reqwest::Certificate> {
 }
 
 /// The OTLP path of a signal on the collector of the channel: traces and metrics go to the same one.
+/// The previous versions took an endpoint without TLS, so it is still taken: the log says
+/// what that means, each time the client of the channel is made.
+fn warn_when_in_clear(channel: &OtelChannel) {
+    if !channel.endpoint.to_ascii_lowercase().starts_with("https://") {
+        tracing::warn!(
+            class_name = "Otel",
+            "The OpenTelemetry channel {} sends its authorization header and its tenant secret in clear: \
+             its endpoint does not start with https://",
+            channel.id
+        );
+    }
+}
+
 fn endpoint(channel: &OtelChannel, signal: &str) -> String {
     format!("{}/v1/{signal}", channel.endpoint.trim_end_matches('/'))
 }
@@ -309,6 +322,7 @@ impl OtelExporter {
         {
             return Ok(client.clone());
         }
+        warn_when_in_clear(channel);
         let owned = channel.clone();
         let client = tokio::task::spawn_blocking(move || create_metrics_client(&owned)).await??;
         clients.insert(channel.id, (channel.clone(), client.clone()));
@@ -347,6 +361,7 @@ impl OtelExporter {
         if let Some((_, old)) = providers.remove(&channel.id) {
             shutdown(move || old.shutdown()).await;
         }
+        warn_when_in_clear(channel);
         let owned = channel.clone();
         let provider = tokio::task::spawn_blocking(move || create_provider(&owned)).await??;
         providers.insert(channel.id, (channel.clone(), provider.clone()));

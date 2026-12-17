@@ -77,7 +77,10 @@ function Invoke-InstallerAsStandardUser([string] $name, [string[]] $arguments) {
             -Credential $credential -WorkingDirectory $env:SystemRoot -PassThru
         # Without the handle the exit code of a process of another user cannot be read.
         $null = $process.Handle
-        $process.WaitForExit()
+        if (-not $process.WaitForExit(300000)) {
+            $process.Kill()
+            throw "msiexec $name did not end in 5 minutes"
+        }
         Copy-Item $log $work -ErrorAction SilentlyContinue
         Write-Host "msiexec $name ended with $($process.ExitCode)"
         $process.ExitCode

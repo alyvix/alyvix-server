@@ -33,7 +33,7 @@ memory, the database password and its own client certificate.
 | Orchestrator | Desktops | RDP to `127.0.0.2`. Windows: Network Level Authentication only, so the password goes only to a server that already knows it. Linux: TLS, and only when the program that listens on port 3389 belongs to the system |
 | Orchestrator, web server | PostgreSQL | TLS with `verify-full` |
 | Orchestrator | NATS | TLS required, client certificate of the channel |
-| Orchestrator | OpenTelemetry | HTTPS with the CA and the authorization header of the channel |
+| Orchestrator | OpenTelemetry | HTTPS with the CA and the authorization header of the channel. An endpoint written with `http://` is used as written, with a warning in the log: the header and the tenant secret then travel in clear |
 
 On Linux, set `security_layer=tls` in `/etc/xrdp/xrdp.ini` so that RDP is encrypted with TLS.
 

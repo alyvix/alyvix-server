@@ -128,7 +128,7 @@ name are not.
 | Web server | Agent | HTTPS on `127.0.0.1:<agent port>` | Pinning, as above | Client certificate of the internal CA, CN `alyvix-web-server` |
 | Orchestrator, web server | PostgreSQL | TLS, always, also on localhost | `server.database.ssl_root_cert` and the host name (`verify-full`) | Database user and password |
 | Orchestrator | NATS | TLS | The channel's CA certificate | The channel's client certificate and key |
-| Orchestrator | OpenTelemetry | HTTPS | The channel's CA certificate | The channel's `Authorization` header |
+| Orchestrator | OpenTelemetry | HTTPS, when the endpoint of the channel starts with `https://` | The channel's CA certificate | The channel's `Authorization` header |
 | Orchestrator | Desktop (RDP) | Windows: CredSSP (NLA) only. Linux: TLS | Windows: the server proves that it knows the password before it gets it. Linux: the listener of the port belongs to the system | The agent account's password |
 
 The RDP client (IronRDP) refuses "Standard RDP Security" (RC4) and fails when the server picks a
@@ -941,6 +941,10 @@ volume is protected and backed up like the master key it holds.
   of one tenant that was compromised) can move that agent to another tenant and be given the
   key and the folder of that tenant. A database role with fewer rights would not close this: it
   is what the API does.
+- **An OpenTelemetry endpoint written with `http://`** is used as it is written, as the previous
+  versions did, and the authorization header and the tenant secret of the channel then travel
+  in clear. The orchestrator writes a warning in its log each time it prepares such a channel.
+  Write `https://` unless the collector is on the same machine or on a network of its own.
 - **Links inside a folder whose permissions are reset (Windows).** The reset of a folder and of
   what it holds does not follow a junction (measured on Windows Server 2019). It does change a
   file that has a second name inside the folder (a hard link), but Windows lets an account make
