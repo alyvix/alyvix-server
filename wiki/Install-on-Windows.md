@@ -74,6 +74,7 @@ the `.msi` and `alyvix-server.exe`; the executable alone is what step 1.3 needs.
    so at the end the server is ready. If it says that the server did not start, the files and
    the settings are in place: read the log in `C:\ProgramData\Alyvix\logs` (usually the database
    is not reachable), correct the cause, then open the installer again and choose **Change**.
+   Only an account of the Administrators group can change or repair an installed server.
 5. Create the folder of the test cases if it does not exist (step 4.4), then go on with
    [step 7](#7-license).
 

@@ -75,7 +75,10 @@ Rules that hold for every connection:
   loopback connection it asks the system which process holds the other end (Windows:
   `GetExtendedTcpTable`; Linux: `/proc`). The web server must be the `alyvix-server` executable
   running as the web server account. An agent must be a process of an agent account. A connection
-  that is not loopback is refused.
+  that is not loopback is refused. On Windows the caller also sends the content of a file that
+  only its account can read (`proofs\<SID of the account>` in the data folder): Windows names
+  the process that created a socket also after that process has ended, so its answer alone is
+  not enough there.
 - **The internal certificate authority** is made by the orchestrator at its first start. Its
   certificate is `certs/internal/ca.crt` in the state folder (see [Configuration](Configuration)).
   It signs the certificate of the orchestrator, the client certificate of the web server, the

@@ -122,18 +122,30 @@ name are not.
 | From | To | Transport | How the server is verified | How the caller is verified |
 | --- | --- | --- | --- | --- |
 | Browser / API client | Web server | HTTPS (`server.port`, default 443) | Web server certificate (`certs/webserver`) | JWT (RS512, `exp` required) on every request; roles from `mapping.json` |
-| Web server | Orchestrator | HTTPS on `127.0.0.1:<orchestrator.port>` | Certificate of the internal CA (`ca.crt`) | The OS: socket owner = web server account or an elevated administrator, same executable, same SHA-256 |
-| Agent | Orchestrator | HTTPS on `127.0.0.1:<orchestrator.port>` | Certificate of the internal CA (`ca.crt`) | The OS: socket owner = the OS account of exactly one agent |
+| Web server | Orchestrator | HTTPS on `127.0.0.1:<orchestrator.port>` | Certificate of the internal CA (`ca.crt`) | The OS: socket owner = web server account or an elevated administrator, same executable, same SHA-256; on Windows also the proof of the account |
+| Agent | Orchestrator | HTTPS on `127.0.0.1:<orchestrator.port>` | Certificate of the internal CA (`ca.crt`) | The OS: socket owner = the OS account of exactly one agent; on Windows also the proof of the account |
 | Orchestrator | Agent | HTTPS on `127.0.0.1:<agent port>` | The SHA-256 of the agent certificate registered at the handshake (pinning) | Client certificate of the internal CA, CN `alyvix-orchestrator` |
 | Web server | Agent | HTTPS on `127.0.0.1:<agent port>` | Pinning, as above | Client certificate of the internal CA, CN `alyvix-web-server` |
 | Orchestrator, web server | PostgreSQL | TLS, always, also on localhost | `server.database.ssl_root_cert` and the host name (`verify-full`) | Database user and password |
 | Orchestrator | NATS | TLS | The channel's CA certificate | The channel's client certificate and key |
 | Orchestrator | OpenTelemetry | HTTPS | The channel's CA certificate | The channel's `Authorization` header |
-| Orchestrator | Desktop (RDP) | RDP over TLS or CredSSP (NLA) | TLS of the RDP server | The agent account's password |
+| Orchestrator | Desktop (RDP) | Windows: CredSSP (NLA) only. Linux: TLS | Windows: the server proves that it knows the password before it gets it. Linux: the listener of the port belongs to the system | The agent account's password |
 
-The RDP client (IronRDP) offers only TLS and CredSSP, refuses "Standard RDP Security" (RC4) and
-fails when the server picks a protocol it did not offer. On Linux, `xrdp.ini` must allow TLS
-(`security_layer=tls` or `negotiate` with a certificate).
+The RDP client (IronRDP) refuses "Standard RDP Security" (RC4) and fails when the server picks a
+protocol it did not offer. The certificate of the RDP server is not checked (it is one that the
+machine made for itself), so what protects the password of the agent account is this:
+
+- **Windows**: to the Remote Desktop of the machine the client offers only Network Level
+  Authentication (CredSSP). The password is sent only after the server has proved that it knows
+  it, so a program that only listens on the port (while Remote Desktop is stopped, for example)
+  never gets it. A Remote Desktop that an administrator has set to refuse NLA
+  (`SecurityLayer` 0) cannot be used.
+- **Linux**: xrdp has no such proof and gets the password over TLS (`xrdp.ini` must allow it:
+  `security_layer=tls`, or `negotiate` with a certificate). Port 3389 can be opened by every user
+  while xrdp does not run, so before each connection the orchestrator reads who listens on it:
+  it connects only when somebody does and every listener belongs to an account of the system
+  (user id below 1000). As long as that one listens, the kernel lets nobody else take the port.
+  Otherwise the session is not opened and the log says who holds the port.
 
 ### Start of the web server
 
@@ -182,6 +194,19 @@ A connection from any address other than `127.0.0.1` is refused, the other addre
 loopback network (`127.0.0.2`, ...) too: the owner of a socket is looked up by `127.0.0.1` and the
 two port numbers, so a caller at another loopback address with the port of somebody else's
 connection would be taken for that one.
+
+**Windows: a proof of the account on top.** Windows names as the owner of a connection the
+process that *created* the socket, also after that process has ended and the socket lives on in
+another one; and the number of a process that has ended can be given to a new process of another
+account. So on Windows the answer of the operating system alone is not enough. For every account
+that passes the checks below, the orchestrator keeps a file `proofs\<SID of the account>` in its
+data folder: 32 random bytes that only the system, the Administrators and that account can read,
+the same from one start of the orchestrator to the next. A request without the content of the
+file is answered `401` with the header `alyvix-proof-file: <SID>`; the caller reads the file and
+sends the request again with HTTP Basic credentials (user `alyvix`, the content as the password).
+A process of another account cannot read the file, whatever the table of the connections says. A
+wrong proof is a warning in the log, and the permissions of the file are set again. Linux needs
+none of this: its kernel names the user of the socket, not the number of a process.
 
 A body is read whole into memory, so only the measures of an agent (they carry screenshots) may be
 large (1 GiB); every other body of an agent or of the web server is at most 1 MiB.
@@ -233,8 +258,10 @@ said.
 | `POST /agent/v1/handshake` (`port`, `certificate_sha256`) | The port must be a listening socket owned by the **same** account; the hash must be 64 hex digits | Stores the port and the pinned certificate of the agent |
 | `POST /agent/v1/performances/{testcase_id}` | The test case must belong to the agent's tenant **and** be enabled on the agent | Stores the measures with the agent's domain, user, id and tenant; publishes them to **that tenant's** channels |
 | `POST /agent/v1/log` | — | Stores one log row with the agent's domain and user; levels other than `ERROR` and `DEBUG` become `ERROR` |
+| `GET /agent/v1/ready` | — | Nothing. The agent calls it before it hands the address of the orchestrator to the library that sends the measures, so that on Windows it holds the proof of its account by then |
 
-Every refusal answers `403` with a stable code and is logged as an `ERROR` row with
+Every refusal answers `403` with a stable code (a proof that is missing on Windows answers `401`,
+as said above) and is logged as an `ERROR` row with
 `class_name = AgentAuthorization` or `WebServerAuthorization`, the real account, PID and executable,
 and what was tried. Measures bodies may be up to 1 GiB (screenshots).
 
@@ -292,6 +319,12 @@ other's certificate.*
   agent registered. A process that takes the port after the agent died has another certificate
   and gets nothing.
 - **Test case key**: `run_api` carries only the key of the agent's tenant (or the generic key).
+- **Proof of the account (Windows)**: the agent reads the file that the orchestrator names in its
+  first answer and sends its content with every request ([section 5](#5-the-orchestrators-internal-endpoint)).
+  The library of the old test cases sends the measures itself, so the agent gives it the address
+  of the orchestrator with the proof in it; the address stays inside the process of the agent.
+  The agent file and the server must be of the same version: an older agent does not know the
+  answer `401` and stays unregistered.
 
 ## 7. Secrets
 
@@ -566,6 +599,7 @@ on demand. `<data>` is `%ProgramData%\Alyvix` on Windows; on Linux the configura
 | `certs/internal/ca.crt` | SYSTEM, Administrators full; Users and web server account read | `root 0644` |
 | `secrets/` | SYSTEM, Administrators only | `root 0700`, files `0600` |
 | `license/`, `certs/local/` | SYSTEM, Administrators only | `root 0700` / `0600` |
+| `proofs/` (Windows only, [section 5](#5-the-orchestrators-internal-endpoint)) | the folder: SYSTEM, Administrators only; each file also read by the account it is named after | none |
 | `logs/orchestrator/` | SYSTEM, Administrators only | `root 0700` |
 | `logs/webserver/` | SYSTEM, Administrators full; web server account modify | `alyvix-web 0750` |
 | The file of `server.database.password_file` (orchestrator only, not `--fix-permissions`) | SYSTEM, Administrators only; content encrypted with DPAPI | checked, not set: `root`, mode `0400` or `0600` |
@@ -578,7 +612,23 @@ or the role mapping.
 
 Code that every service and every agent runs must be writable only by administrators / root: the
 install folder (executable, `static`, `alyvix_client`) and `python_home` with its `site-packages`.
-On Linux the orchestrator logs an error at its start when either can be changed by another user.
+The orchestrator logs an error at its start when either can be changed by somebody else. Linux:
+the folder does not belong to root, or its group or the others can write it. Windows: its owner,
+or an entry of its permission list that lets write, delete or change the permissions, is an
+account other than the system, the Administrators and the Windows installer. Only the folder
+itself is read, not every file under it.
+
+**Windows, before the first start.** Every user can create a folder in `%ProgramData%`, so the
+data folder of Alyvix can be there before Alyvix is installed, with a configuration, a master key
+or a certificate authority that somebody else chose; and who created an item owns it, and an
+owner can always change its permissions back. So until the orchestrator has started once (it
+then writes the registry value `server_id`), `--configure`, `--setup`, `--fix-permissions` and the
+start of the orchestrator refuse a data folder that is a link or that belongs to an account
+other than the system, the Administrators and the Windows installer, and the same for what it
+holds that the services trust: `config.json`, `mapping.json`, `certs`, `secrets`, `license`,
+`proofs`. The message names the item, its owner and the command that gives the folder to the
+Administrators. The first start gives everything to the Administrators and closes the folder;
+from then on the check is not made.
 
 Other hardening:
 
@@ -653,6 +703,16 @@ installed with it.
   when an account other than the system and the Administrators can change any of it: it names
   the item and the accounts. Not checked: the folders above it. A parent folder in which other
   users have full control lets them rename the program folder.
+- **Only an administrator changes or repairs an installed server.** Windows Installer repairs a
+  product installed for the machine with full rights also when a standard user asks for it, and
+  the answers are properties that such a user can give on the command line. So before anything
+  is stopped or written, the installer looks at the account that started it: the change or the
+  repair goes on only when its token names the Administrators group (enabled, or held "for
+  refusals only" as before the consent of User Account Control). A standard user who typed the
+  password of an administrator in the consent window is refused too: start the installer from
+  an account of the Administrators or from an elevated prompt. A first installation and a
+  removal are not asked this: Windows itself lets only an administrator do them, and a removal
+  takes no answer.
 - The installer keeps its folder and its role under `HKLM\SOFTWARE\Alyvix\Server\Installer`
   (no secret); a removal deletes them.
 - **The package is not signed yet.** Check where it comes from before you run it.
@@ -864,8 +924,21 @@ volume is protected and backed up like the master key it holds.
 - **Audit of the accesses to the secrets store** (SACL and Security log events on Windows, an audit
   rule and the netlink audit socket on Linux, `AUDIT` rows and a webhook): planned, not implemented
   yet.
-- **Windows check of the install folder and `python_home`**: the warning about folders writable by
-  other users exists on Linux only.
+- **An attacker inside the web server who also controls an agent account.** The web server
+  writes the table of the agents, because the API lets an administrator move an agent to
+  another tenant, and the orchestrator sends an agent the test case key of the tenant that its
+  row names. So who controls the web server *and* the desktop account of an agent (a test case
+  of one tenant that was compromised) can move that agent to another tenant and be given the
+  key and the folder of that tenant. A database role with fewer rights would not close this: it
+  is what the API does.
+- **Links inside a folder whose permissions are reset (Windows).** The reset of a folder and of
+  what it holds does not follow a junction (measured on Windows Server 2019). It does change a
+  file that has a second name inside the folder (a hard link), but Windows lets an account make
+  such a name only for a file that it can already write, so the reset reaches nothing that the
+  account could not change itself.
+- **The code folders are only reported.** A program folder or a `python_home` that others can
+  change is an error in the log of the orchestrator, not a refused start; only
+  `--install-service` refuses. What the folders hold is not read at the start.
 - **Domain controller unreachable**: resolving a domain agent account needs the domain controller or
   a cached logon; while it fails the agent is refused.
 - **Memory**: secrets are not wiped from memory after use.
@@ -887,7 +960,7 @@ volume is protected and backed up like the master key it holds.
   on it is in doubt; a machine that passes to another tenant is revoked and created again.
 - **Verification on real machines**: the assumptions this design relies on were checked on Windows
   Server 2019 (LocalSystem reading other users' processes, socket owner lookup, a non-admin virtual
-  account on port 443, DPAPI machine scope, RDP over TLS/NLA). The Linux checks (`tools/verify/
+  account on port 443, DPAPI machine scope, RDP with NLA only). The Linux checks (`tools/verify/
   verify_linux.sh`: POSIX ACLs, `/proc` peer lookup, the web server unit, `hidepid`, `xrdp.ini`)
   must be run on the target Linux machines before production use.
 - **Containers**: the Compose deployment is checked end to end by the workflow `containers.yml`;

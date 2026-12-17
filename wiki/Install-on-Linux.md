@@ -171,7 +171,9 @@ echo 'PLAYWRIGHT_BROWSERS_PATH=/opt/alyvix4/ms-playwright' >> /etc/environment
 ## 4. xrdp and a desktop
 
 1. Start xrdp: `systemctl enable --now xrdp`. It listens on port 3389 of every address,
-   `127.0.0.2` included.
+   `127.0.0.2` included. Keep it running as root or as its own system account: the orchestrator
+   opens a session only when the program that listens on the port belongs to the system (a user
+   id below 1000), because that program is given the password of the agent account.
 2. Make Xfce the session of xrdp for every user. On Debian and Ubuntu:
 
    ```bash
