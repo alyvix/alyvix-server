@@ -227,14 +227,16 @@ with no capability, `NoNewPrivileges`, its own `/tmp`, a read-only system except
    }
    ```
 
-4. The token:
+4. On Ubuntu 23.10 and later: the AppArmor profile of the browsers, see
+   [The sandbox of the browser on Linux](#the-sandbox-of-the-browser-on-linux).
+5. The token:
 
    ```bash
    install -d -o alyvix-runner -g alyvix-runner -m 0700 /var/lib/alyvix-runner
    printf '%s' '<enrolment token>' | install -o alyvix-runner -g alyvix-runner -m 0600 /dev/stdin /var/lib/alyvix-runner/token
    ```
 
-5. Start it: `systemctl enable --now alyvix-runner`. Its messages: `journalctl -u alyvix-runner`.
+6. Start it: `systemctl enable --now alyvix-runner`. Its messages: `journalctl -u alyvix-runner`.
 
 On Linux, `--install-runner-service` does nothing but print the `systemctl` command.
 
@@ -280,6 +282,41 @@ curl --silent --show-error --cacert web.crt --header "Authorization: Bearer $TOK
 | `capabilities` | Includes `browser` |
 | `browser_sandbox` | `true`. `false`: the browser starts only without its sandbox. `null`: it does not start, or the runtime is missing |
 | `certificate_expires_at` | About 30 days ahead, renewed by itself |
+
+## The sandbox of the browser on Linux
+
+The browser of the test cases builds its sandbox with user namespaces. With the kernel setting
+`kernel.apparmor_restrict_unprivileged_userns = 1` (Ubuntu 23.10 and later) AppArmor gives them only
+to programs that a profile allows. Without a profile the runner reports `browser_sandbox: false`
+(step 5) and its log (`journalctl -u alyvix-runner`) names the setting:
+
+```text
+The browser of the test cases starts only without its sandbox on this runner, ... Here the kernel
+setting kernel.apparmor_restrict_unprivileged_userns = 1 gives the user namespaces of the sandbox
+only to a browser under an AppArmor profile that allows them. ...
+```
+
+`sysctl kernel.apparmor_restrict_unprivileged_userns` shows the setting; when it is missing or `0`
+there is nothing to do. Otherwise install the profile `alyvix-browsers`, with the folder `browsers`
+of `runner.json` in it (without a symbolic link in the path), as root:
+
+```bash
+# From the packages; installed by hand, it is packaging/linux/apparmor.d/alyvix-browsers.
+install -D -m 0644 /usr/share/alyvix/apparmor/alyvix-browsers /etc/apparmor.d/alyvix-browsers
+sed -i 's|^@{alyvix_browsers} = .*|@{alyvix_browsers} = /opt/alyvix-runtime/browsers|' /etc/apparmor.d/alyvix-browsers
+apparmor_parser --replace /etc/apparmor.d/alyvix-browsers
+```
+
+AppArmor loads it again at every start of the system. The runner checks its browser when it
+starts: restart a runner that already runs (`systemctl restart alyvix-runner`), and check that it
+reports `browser_sandbox: true`. When the folder `browsers` changes, change the profile too.
+
+The profile allows user namespaces and nothing else: the browsers stay unconfined. It needs
+AppArmor 4 (`/etc/apparmor.d/abi/4.0`), which every system with that kernel setting has. Setting
+the kernel setting to `0` instead gives user namespaces to every program of the machine.
+
+A runner in a container takes the profile of its container runtime: see
+[Install with containers](Install-with-containers#the-sandbox-of-the-browser-and-apparmor).
 
 ## The settings of a runner
 

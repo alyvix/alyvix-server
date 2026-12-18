@@ -108,6 +108,22 @@ contents:
     file_info:
       mode: 0644
 
+  # The AppArmor profile that lets the browsers of the runtime keep their sandbox. Not active
+  # here: the administrator copies it to /etc/apparmor.d with the folder of the browsers that
+  # runner.json names (wiki page "Add a runner").
+  - dst: /usr/share/alyvix
+    type: dir
+    file_info:
+      mode: 0755
+  - dst: /usr/share/alyvix/apparmor
+    type: dir
+    file_info:
+      mode: 0755
+  - src: ./packaging/linux/apparmor.d/alyvix-browsers
+    dst: /usr/share/alyvix/apparmor/alyvix-browsers
+    file_info:
+      mode: 0644
+
   # The units name it as their documentation.
   - dst: /usr/share/doc/alyvix
     type: dir

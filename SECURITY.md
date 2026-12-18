@@ -778,7 +778,11 @@ The package installs:
   `/var/lib/alyvix-runner` writable (`StateDirectory`, `0700`), `UMask=0077`. `RestrictNamespaces`
   and a system call filter are left out: the browser builds its sandbox with user namespaces;
 - `sysusers.d/alyvix.conf`: the system users `alyvix-web` and `alyvix-runner` (no login, no home);
-- `tmpfiles.d/alyvix.conf`: the folders and their owners.
+- `tmpfiles.d/alyvix.conf`: the folders and their owners;
+- `apparmor.d/alyvix-browsers` (in `/usr/share/alyvix/apparmor` with the packages, not active until
+  the administrator installs it): lets the browsers of the runtime create user namespaces when
+  `kernel.apparmor_restrict_unprivileged_userns` is 1, so their sandbox starts; nothing else, the
+  browsers stay unconfined.
 
 Recommended: mount `/proc` with `hidepid=invisible`, so agents cannot see each other's processes
 (the orchestrator is root and still sees everything), and keep the agents' homes at mode `0700`.

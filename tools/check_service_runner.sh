@@ -20,9 +20,9 @@
 #                                         run of the test case with the browser happens on it
 #
 # The page of the test case is the site of the Compose check (packaging/container/check/site),
-# which the job serves on http://127.0.0.1:8080. The license is the one of the Compose check: the
-# job puts its files in place and gives the orchestrator the host name it was made for. Needs
-# curl, jq and openssl.
+# which the step run serves on http://127.0.0.1:8080. The license is the one of the Compose check:
+# the job puts its files in place and gives the orchestrator the host name it was made for. Needs
+# curl, jq, openssl and python.
 #
 # ALYVIX_CHECK_TESTCASE: the test case file (default: portal_login.alyvix of the fixtures of the
 # runtime checkout next to this repository).
@@ -59,12 +59,28 @@ prepare() {
     printf 'runner_id=%s\ntestcase_id=%s\n' "$runner_id" "$testcase_id" > "$work/ids"
 }
 
+site_answers() { curl --silent --fail --max-time 5 --output /dev/null http://127.0.0.1:8080/login/; }
+stop_site() {
+    local status=$?
+    kill "$site" 2> /dev/null || true
+    if [ "$status" -ne 0 ]; then
+        echo "== the log of the site"
+        cat "$work/site.log" || true
+    fi
+}
+
 run() {
     # shellcheck source=/dev/null
     source "$work/ids"
+    # The page of the test case lives as long as this step: on Windows the job ends the programs
+    # that an earlier step started.
+    python -m http.server --bind 127.0.0.1 --directory "$repository/packaging/container/check/site" 8080 > "$work/site.log" 2>&1 &
+    site=$!
+    trap stop_site EXIT
     # The runner checks its browser before it connects, for two minutes at most.
     wait_until 300 "the service runner enrolled and connected" runner_connected
     check_runner_report
+    wait_until 30 "the page of the test case answers at http://127.0.0.1:8080/login/" site_answers
     run_with_browser
     check_browser_sandbox
 }

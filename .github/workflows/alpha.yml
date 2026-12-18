@@ -284,9 +284,6 @@ jobs:
           Start-Service AlyvixOrchestrator
           Start-Service AlyvixWebServer
 
-          # The page of the test case.
-          Start-Process python -WindowStyle Hidden -ArgumentList '-m', 'http.server', '--bind', '127.0.0.1', '--directory', "$PWD\alyvix-server\packaging\container\check\site", '8080'
-
           # The runtime with its browser, from this elevated prompt (wiki: Add a runner, step 3).
           $runtime = "$env:ProgramFiles\Alyvix\runtime"
           python -m venv $runtime
@@ -405,10 +402,6 @@ jobs:
           # First start (step 7).
           sudo systemctl enable --now alyvix-orchestrator alyvix-web-server
 
-          # The page of the test case.
-          setsid nohup python3 -m http.server --bind 127.0.0.1 --directory alyvix-server/packaging/container/check/site 8080 \
-            > "$RUNNER_TEMP/site.log" 2>&1 < /dev/null &
-
           # The runtime with its browser, as root, with the Python of the system (wiki: Add a
           # runner, step 3).
           sudo /usr/bin/python3 -m venv /opt/alyvix-runtime
@@ -429,6 +422,14 @@ jobs:
             "browsers": "/opt/alyvix-runtime/browsers"
           }
           JSON
+
+          # The AppArmor profile of the browsers (Add a runner, "The sandbox of the browser on
+          # Linux"): Ubuntu 24.04 gives user namespaces only to programs that a profile allows.
+          sysctl kernel.apparmor_restrict_unprivileged_userns
+          sudo install -D -m 0644 alyvix-server/packaging/linux/apparmor.d/alyvix-browsers /etc/apparmor.d/alyvix-browsers
+          sudo sed -i 's|^@{alyvix_browsers} = .*|@{alyvix_browsers} = /opt/alyvix-runtime/browsers|' /etc/apparmor.d/alyvix-browsers
+          sudo apparmor_parser --replace /etc/apparmor.d/alyvix-browsers
+          sudo grep --quiet '^alyvix-browsers ' /sys/kernel/security/apparmor/profiles
 
       - name: Create the tenant, the test case and the runner in the API
         run: bash alyvix-server/tools/check_service_runner.sh prepare "$CHECK_WORK"
@@ -454,8 +455,6 @@ jobs:
         run: |
           sudo install -d -o alyvix-runner -g alyvix-runner -m 0700 /var/lib/alyvix-runner
           sudo install -o alyvix-runner -g alyvix-runner -m 0600 "$CHECK_WORK/runner-token" /var/lib/alyvix-runner/token
-          # For the record: whether AppArmor keeps user namespaces from programs without a profile.
-          sysctl kernel.apparmor_restrict_unprivileged_userns || true
           sudo systemctl enable --now alyvix-runner
           systemctl is-active alyvix-runner
           pid="$(systemctl show --property=MainPID --value alyvix-runner)"
@@ -490,20 +489,24 @@ jobs:
           test "$(systemctl show --property=Result --value alyvix-runner)" = success
           test "$(systemctl show --property=NRestarts --value alyvix-runner)" = 0
 
-      - name: The logs of the services
-        if: failure()
-        shell: bash
+      - name: The logs of the services (Windows)
+        if: failure() && runner.os == 'Windows'
+        shell: pwsh
         run: |
-          if [ "$RUNNER_OS" = Windows ]; then
-            logs="$(cygpath --unix "$PROGRAMDATA")/Alyvix/logs"
-            for folder in runner orchestrator webserver; do
-              echo "== $folder"
-              tail -n 300 "$logs/$folder"/*.log 2> /dev/null || true
-            done
-            echo "== Application event log"
-            powershell -NoProfile -Command "Get-WinEvent -FilterHashtable @{LogName='Application'; ProviderName='AlyvixOrchestrator','AlyvixWebServer','AlyvixRunner'} -MaxEvents 50 -ErrorAction SilentlyContinue | Format-List TimeCreated, ProviderName, Message" || true
-          else
-            sudo journalctl --unit alyvix-orchestrator --unit alyvix-web-server --unit alyvix-runner --no-pager --lines 600 || true
-          fi
+          foreach ($folder in 'runner', 'orchestrator', 'webserver') {
+            "== $folder"
+            $logs = @(Get-ChildItem "$env:ProgramData\Alyvix\logs\$folder" -Filter *.log -ErrorAction SilentlyContinue)
+            if (-not $logs) { "no log in $env:ProgramData\Alyvix\logs\$folder" }
+            foreach ($log in $logs) { "-- $($log.Name)"; Get-Content $log.FullName -Tail 300 }
+          }
+          "== Application event log"
+          Get-WinEvent -FilterHashtable @{ LogName = 'Application'; ProviderName = 'AlyvixOrchestrator', 'AlyvixWebServer', 'AlyvixRunner' } -MaxEvents 50 -ErrorAction SilentlyContinue |
+            Format-List TimeCreated, ProviderName, Message
+          "== PostgreSQL"
+          Get-Content "$env:RUNNER_TEMP\pg.log" -Tail 100 -ErrorAction SilentlyContinue
+      - name: The logs of the services (Linux)
+        if: failure() && runner.os == 'Linux'
+        run: |
+          sudo journalctl --unit alyvix-orchestrator --unit alyvix-web-server --unit alyvix-runner --no-pager --lines 600 || true
           echo "== PostgreSQL"
           tail -n 100 "$RUNNER_TEMP/pg.log" || true

@@ -2414,7 +2414,11 @@ minutes) and ten seconds more._
   warning when a runner says `false`: its runs start the browser without the sandbox, so a page
   that takes the browser over reaches the account of the runner. For a container this means a
   missing system call filter (see
-  [docs/containers.md](containers.md#the-browser-sandbox-and-the-system-call-filter)).
+  [docs/containers.md](containers.md#the-browser-sandbox-and-the-system-call-filter)). On Linux
+  with `kernel.apparmor_restrict_unprivileged_userns` = 1 it means a browser without an AppArmor
+  profile that allows user namespaces: the warning of the runner then names that setting
+  (`runner.rs: no_sandbox_remedy`), and the profile is
+  [apparmor.d/alyvix-browsers](../packaging/linux/apparmor.d/alyvix-browsers).
 - **The callers that are turned away are counted.** A caller that fails the TLS handshake, has a
   certificate that no runner has, uses a wrong token or opens too many connections is a line of
   the log at the level `debug` only, so that many callers cannot fill the log. At the default
@@ -2587,6 +2591,12 @@ refuses its token.
 3. Write `/etc/alyvix/runner.json` (owner root, not writable by others) and `/etc/alyvix/ca.crt`,
    with `state_dir` `/var/lib/alyvix-runner` and `work_dir` `/var/lib/alyvix-runner/work`:
    the unit lets the runner write nowhere else.
+   When `kernel.apparmor_restrict_unprivileged_userns` is 1 (Ubuntu 23.10 and later), install the
+   AppArmor profile [apparmor.d/alyvix-browsers](../packaging/linux/apparmor.d/alyvix-browsers)
+   with the folder `browsers` of `runner.json` in it: without it the browser gets no user
+   namespace and starts only without its sandbox; the runner then reports `browser_sandbox`
+   `false` and its log names the setting (wiki page "Add a runner", "The sandbox of the browser
+   on Linux").
 4. Write the token: `install -d -o alyvix-runner -g alyvix-runner -m 0700 /var/lib/alyvix-runner`,
    then the token into `/var/lib/alyvix-runner/token`, owner `alyvix-runner`, mode `0600`.
 5. `systemctl enable --now alyvix-runner`; its log is `journalctl -u alyvix-runner`.
@@ -2613,8 +2623,10 @@ administrator in the API.
   installation; the owner and the entries of the three folders; the privileges and the SID type
   of the service; the service running under `NT SERVICE\AlyvixRunner` with automatic start; its
   log file; a stop with exit code 0 within 60 seconds; the removal.
-- Linux: `systemd-analyze verify` on the unit; the unit running as `alyvix-runner` with no
-  effective capability and `NoNewPrivs`; a stop with the result `success` and no restart.
+- Linux: `systemd-analyze verify` on the unit; the AppArmor profile `alyvix-browsers` installed and
+  loaded with the commands of the wiki (Ubuntu 24.04 restricts user namespaces); the unit running
+  as `alyvix-runner` with no effective capability and `NoNewPrivs`; a stop with the result
+  `success` and no restart.
 - Both: the runner is created in the API, enrols with the one-time token from its file, connects,
   and reports its runtime, Chromium and `browser_sandbox`; one run of a test case that opens a
   page of a site on the machine and fills a field with a secret is asked with "run now", happens

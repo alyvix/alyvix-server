@@ -73,6 +73,9 @@ const PLATFORM: Platform = if cfg!(windows) {
 const MAX_ARCHIVE_BYTES: u64 = framing::MAX_MESSAGE_BYTES;
 /// How long `alyvix browsers check` may take: the start of a browser and its end.
 const BROWSER_CHECK_TIME_LIMIT: Duration = Duration::from_secs(120);
+/// The kernel setting of Ubuntu 23.10 and later by which AppArmor gives user namespaces, which
+/// the sandbox of the browser needs, only to programs that a profile allows. Absent elsewhere.
+const USERNS_RESTRICTION: &str = "/proc/sys/kernel/apparmor_restrict_unprivileged_userns";
 /// How long `alyvix browsers installed` may take for one engine: the runtime gives the installer
 /// of the browsers 60 seconds to list their folders.
 const ENGINE_CHECK_TIME_LIMIT: Duration = Duration::from_secs(90);
@@ -578,7 +581,8 @@ async fn check_browser(place: &Place) -> Option<bool> {
     match ask_runtime(place, &["browsers", "check"], BROWSER_CHECK_TIME_LIMIT).await {
         Ok((Some(0), _)) => Some(true),
         Ok((Some(3), _)) => {
-            tracing::warn!("The browser of the test cases starts only without its sandbox on this runner, so a page that takes the browser over reaches the account of the runner. In a container, give the runner the system call filter of its image.");
+            let restricted = tokio::fs::read_to_string(USERNS_RESTRICTION).await.is_ok_and(|value| value.trim() == "1");
+            tracing::warn!("The browser of the test cases starts only without its sandbox on this runner, so a page that takes the browser over reaches the account of the runner. {}", no_sandbox_remedy(restricted));
             Some(false)
         }
         Ok((_, stderr)) => {
@@ -589,6 +593,16 @@ async fn check_browser(place: &Place) -> Option<bool> {
             tracing::warn!("The browser of the test cases could not be checked on this runner: {error:#}");
             None
         }
+    }
+}
+
+/// What to do when the browser starts only without its sandbox. `userns_restricted`: the kernel
+/// setting of [`USERNS_RESTRICTION`] is 1, the cause on Ubuntu 23.10 and later.
+fn no_sandbox_remedy(userns_restricted: bool) -> &'static str {
+    if userns_restricted {
+        "Here the kernel setting kernel.apparmor_restrict_unprivileged_userns = 1 gives the user namespaces of the sandbox only to a browser under an AppArmor profile that allows them. On a host, install the AppArmor profile of the browsers (wiki page \"Add a runner\", section \"The sandbox of the browser on Linux\"); in a container, give the runner the system call filter of its image and run it under the AppArmor profile of the container runtime."
+    } else {
+        "In a container, give the runner the system call filter of its image."
     }
 }
 
@@ -762,6 +776,15 @@ mod tests {
 
     const HEARTBEAT: Duration = Duration::from_millis(300);
     const SOON: Duration = Duration::from_secs(30);
+
+    #[test]
+    fn a_browser_without_sandbox_is_explained_by_the_apparmor_setting_only_when_it_is_on() {
+        let restricted = no_sandbox_remedy(true);
+        assert!(restricted.contains("kernel.apparmor_restrict_unprivileged_userns = 1"));
+        assert!(restricted.contains("The sandbox of the browser on Linux"));
+        assert!(!no_sandbox_remedy(false).contains("apparmor"));
+        assert!(no_sandbox_remedy(false).contains("system call filter"));
+    }
 
     /// An orchestrator as far as runners see it: the registry in a new database, the authority,
     /// and the endpoint on a free port of the loopback address.

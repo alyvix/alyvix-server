@@ -1,0 +1,29 @@
+# SPDX-FileCopyrightText: 2026 Alan Pipitone
+# SPDX-License-Identifier: AGPL-3.0-or-later
+
+# AppArmor profile for the browsers of the Alyvix runtime. With the kernel setting
+# kernel.apparmor_restrict_unprivileged_userns = 1 (Ubuntu 23.10 and later) AppArmor gives user
+# namespaces only to programs that a profile allows, and the sandbox of the browser builds on
+# them. This profile allows them and changes nothing else: the browsers stay unconfined.
+#
+# Installation (wiki page "Add a runner", section "The sandbox of the browser on Linux"):
+#   install -D -m 0644 alyvix-browsers /etc/apparmor.d/alyvix-browsers
+#   set @{alyvix_browsers} below to the folder "browsers" of /etc/alyvix/runner.json
+#   apparmor_parser --replace /etc/apparmor.d/alyvix-browsers
+
+abi <abi/4.0>,
+
+include <tunables/global>
+
+# The folder "browsers" of /etc/alyvix/runner.json, without a symbolic link in it. More than one
+# folder: separate them with spaces.
+@{alyvix_browsers} = /opt/alyvix-runtime/browsers
+
+# Every program of every browser in the folder (chromium-<version>/chrome-linux/chrome and the
+# like).
+profile alyvix-browsers @{alyvix_browsers}/*/** flags=(unconfined) {
+  userns,
+
+  # Additions of the administrator.
+  include if exists <local/alyvix-browsers>
+}

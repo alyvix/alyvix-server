@@ -103,6 +103,7 @@ expect_stat /usr/lib/sysusers.d/alyvix.conf "root:root 644"
 expect_stat /usr/lib/tmpfiles.d/alyvix.conf "root:root 644"
 expect_stat /etc/alyvix/certs/alyvix/public.pem "root:root 644"
 expect_stat /etc/alyvix/certs/alyvix/signature/public.pem "root:root 644"
+expect_stat /usr/share/alyvix/apparmor/alyvix-browsers "root:root 644"
 
 if [ "$format" = deb ]; then
     config_files=$(dpkg-query --show --showformat='${Conffiles}\n' alyvix-server)
@@ -182,6 +183,7 @@ expect_gone /usr/lib/alyvix
 expect_gone /usr/lib/systemd/system/alyvix-orchestrator.service
 expect_gone /usr/lib/systemd/system/alyvix-web-server.service
 expect_gone /usr/lib/systemd/system/alyvix-runner.service
+expect_gone /usr/share/alyvix/apparmor/alyvix-browsers
 same_file /etc/alyvix/config.json "$work/config.json" || fail "the removal took config.json away"
 ok "config.json is kept"
 [ -d /var/lib/alyvix/secrets ] || fail "the removal took /var/lib/alyvix/secrets away"
