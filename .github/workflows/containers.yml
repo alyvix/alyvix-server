@@ -9,6 +9,11 @@
 # from the public package index); then check/first-start.sh starts it again from nothing
 # with packaging/container/start.sh, as an administrator does. Nothing is published.
 #
+# The job "Helm chart in a cluster" takes the same two images into a throwaway cluster made with
+# kind and installs the chart with the commands of the wiki (packaging/container/check/kubernetes.sh):
+# PostgreSQL with TLS, the server, the license, one runner that enrols and runs a test case with
+# the browser. It needs the license below.
+#
 # The job "End to end with Studio" takes the same two images and the same wheel of the runtime,
 # starts the deployment with check/end-to-end.sh and drives the built Alyvix Studio against it:
 # a page is recorded, edited, run, saved to the server with a schedule, uploaded from the command
@@ -32,8 +37,8 @@
 #   ALYVIX_CHECK_LICENSE_BUNDLE  base64 of the .tar.gz of a license made for the host name
 #                                `alyvix-server` (docs/containers.md, "The license"). Without it
 #                                the scheduler starts no run: the check leaves out the scheduled
-#                                runs and says so with a warning, and the job "End to end with
-#                                Studio" fails.
+#                                runs and says so with a warning, and the jobs "End to end with
+#                                Studio" and "Helm chart in a cluster" fail.
 
 name: Containers
 
@@ -189,6 +194,51 @@ jobs:
       - name: First start with start.sh, from images.env as it is in the repository
         working-directory: alyvix-server
         run: bash packaging/container/check/first-start.sh
+
+  kubernetes:
+    name: Helm chart in a cluster
+    needs: compose
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: alyvix-server
+      - name: Get the test case of the check from the runtime
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: alyvix/alyvix
+          ref: alpha
+          path: alyvix-alpha
+          sparse-checkout: alyvix/spec/fixtures/archives
+      - name: Get the images of the job "Images and Compose check"
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: end-to-end-images
+          path: ${{ runner.temp }}/end-to-end-images
+      - name: Load the images
+        run: |
+          docker load --input "$RUNNER_TEMP/end-to-end-images/images.tar"
+          docker image ls 'alyvix-*'
+      - name: The versions of kind, kubectl and Helm
+        # All three come with the image of the runner machine: nothing is downloaded.
+        run: |
+          kind version
+          kubectl version --client
+          helm version
+      - name: Get the license of the check
+        env:
+          LICENSE_BUNDLE: ${{ secrets.ALYVIX_CHECK_LICENSE_BUNDLE }}
+        run: |
+          if [ -z "$LICENSE_BUNDLE" ]; then
+            echo "::error::The secret ALYVIX_CHECK_LICENSE_BUNDLE is not set: without a license no run starts. See the top of this workflow file."
+            exit 1
+          fi
+          (umask 0077 && base64 --decode <<< "$LICENSE_BUNDLE" > "$RUNNER_TEMP/license.tar.gz")
+          echo "ALYVIX_CHECK_LICENSE_BUNDLE=$RUNNER_TEMP/license.tar.gz" >> "$GITHUB_ENV"
+      - name: Install the chart in a cluster made with kind, as the wiki says, and run a test case on its runner
+        working-directory: alyvix-server
+        run: bash packaging/container/check/kubernetes.sh
 
   end-to-end:
     name: End to end with Studio

@@ -315,8 +315,11 @@ file into the container.
 The chart `packaging/helm/alyvix` applies the same rules as Compose, but the `/tmp` of a runner is
 an `emptyDir` volume on disk, not in memory.
 
-> **The chart has not been installed in a cluster yet.** It is checked with `helm lint` and
-> `helm template` only. Try it in a test cluster first.
+> The workflow `Containers` installs the chart with the commands below in a cluster of one node
+> made with kind (`packaging/container/check/kubernetes.sh`): PostgreSQL with TLS, the server, the
+> license, one runner that enrols and runs a test case with the browser. Other distributions of
+> Kubernetes, other storage classes and more than one node are not tried: try them in a test
+> cluster first.
 
 It makes one server Deployment with one replica (strategy `Recreate`), its two volumes, a Service
 `<release>-server` (`<release>-alyvix-server` when the name of the release does not contain
@@ -368,7 +371,8 @@ Steps, with the release name `alyvix` in the namespace `alyvix`:
    kubectl --namespace alyvix exec "$pod" -- /usr/lib/alyvix/server/alyvix-server --import-license /tmp/license.txt
    ```
 
-   The running orchestrator reads the new license within 10 minutes.
+   The running orchestrator reads the new license within 10 minutes; to use it at once, restart
+   the server: `kubectl --namespace alyvix rollout restart deployment/alyvix-server`.
 4. **The authority for the runners.**
 
    ```bash

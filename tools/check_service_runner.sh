@@ -52,53 +52,21 @@ files() {
 }
 
 prepare() {
-    [ -f "$testcase_file" ] || fail "the test case file is missing: $testcase_file"
     wait_until 180 "the web server answers on HTTPS" https_answers
     wait_until 60 "GET /alpha/v1/server answers 200 to an administrator" api_answers
-
-    local tenant_id testcase_id created runner_id
-    tenant_id=$(json 200 POST /v6/super-admin/tenants "{\"name\": \"$tenant\"}" | jq --exit-status '.id')
-    ok "tenant $tenant ($tenant_id)"
-    json 204 PUT "/alpha/v1/$tenant/secrets/password" "{\"value\": \"$(random)\"}" > /dev/null
-    json 204 PUT "/alpha/v1/$tenant/parameters" '{"parameters": {"base_url": "http://127.0.0.1:8080"}}' > /dev/null
-    ok "the secret and the parameter of the test case: the page of the site on this machine"
-    testcase_id=$(expect 201 POST "/alpha/v1/$tenant/testcases?name=portal_login" \
-        --header 'Content-Type: application/vnd.alyvix.testcase+zip' --data-binary "@$testcase_file" | jq --exit-status --raw-output '.id')
-    ok "test case uploaded ($testcase_id)"
-
-    created=$(json 201 POST /alpha/v1/super-admin/runners "{\"name\": \"$runner_name\", \"tenant_id\": $tenant_id, \"slots\": 1}")
-    runner_id=$(jq --exit-status '.runner.id' <<< "$created")
-    (umask 0077 && jq --exit-status --raw-output --join-output '.enrolment.token' <<< "$created" > "$work/runner-token")
+    create_tenant_with_testcase http://127.0.0.1:8080
+    register_runner "$work/runner-token"
     printf 'runner_id=%s\ntestcase_id=%s\n' "$runner_id" "$testcase_id" > "$work/ids"
-    ok "runner $runner_name ($runner_id) created; its enrolment token is in $work/runner-token"
 }
 
 run() {
-    local runner_id testcase_id sandbox run_id
     # shellcheck source=/dev/null
     source "$work/ids"
     # The runner checks its browser before it connects, for two minutes at most.
     wait_until 300 "the service runner enrolled and connected" runner_connected
-    jq --arg name "$runner_name" '.[] | select(.name == $name) | {executable_version, runtime_version, capabilities, browser_sandbox}' \
-        "$work/body" | tee "$work/runner.json"
-    jq --exit-status '.runtime_version != null and (.capabilities | index("browser:chromium") != null)' "$work/runner.json" > /dev/null ||
-        fail "the service runner reported no runtime or no Chromium"
-    ok "the service runner reported its runtime and the browser engine chromium"
-    sandbox=$(jq --raw-output '.browser_sandbox' "$work/runner.json")
-
-    wait_for_seat
-    run_id=$(run_now "$testcase_id" 600)
-    expect 200 GET "/alpha/v1/$tenant/runs/$run_id" | tee "$work/run.json" |
-        jq '{id, trigger, exit, runner_id, runner_identity, hostname, browser, browser_version, error_code, error_message}'
-    jq --exit-status --argjson runner "$runner_id" '.exit == "ok" and .runner_id == $runner and .browser == "chromium"' "$work/run.json" > /dev/null ||
-        fail "the run of the test case did not end well with Chromium on the service runner"
-    ok "the run of the test case opened the page with Chromium on the service runner and ended well"
-
-    case "$sandbox" in
-        true) ok "the service runner reported that the browser starts with its sandbox" ;;
-        false) fail "the service runner reported that the browser starts only WITHOUT its sandbox (browser_sandbox false)" ;;
-        *) fail "the service runner reported that the browser does not start (browser_sandbox $sandbox)" ;;
-    esac
+    check_runner_report
+    run_with_browser
+    check_browser_sandbox
 }
 
 case "$step" in

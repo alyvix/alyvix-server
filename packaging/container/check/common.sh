@@ -1,11 +1,11 @@
 # SPDX-FileCopyrightText: 2026 Alan Pipitone
 # SPDX-License-Identifier: AGPL-3.0-or-later
 
-# What check.sh, end-to-end.sh and tools/check_service_runner.sh share: the helpers, and the steps
-# of an administrator that prepare the Compose deployment of the checks. Sourced, never run. The
-# script that sources it sets first:
+# What check.sh, end-to-end.sh, kubernetes.sh and tools/check_service_runner.sh share: the helpers,
+# and the steps of an administrator that prepare the Compose deployment of the checks. Sourced,
+# never run. The script that sources it sets, before it calls them:
 #   here           the folder of compose.yaml
-#   compose_files  the Compose files that come after compose.yaml, as an array
+#   compose_files  the Compose files that come after compose.yaml, as an array (Compose only)
 #   work           an empty folder of this run
 #   tenant         the name of the tenant to create
 #   runner_name    the name of the runner to create
@@ -204,6 +204,64 @@ run_now() {
     jq . "$work/body" >&2
     jq --exit-status '.state == "finished"' "$work/body" > /dev/null || fail "the run was not executed and stored: $(jq --raw-output '.reason' "$work/body")"
     jq --raw-output '.run_id' "$work/body"
+}
+
+# The tenant $tenant ($tenant_id) for runs of the test case of $testcase_file (portal_login of
+# the fixtures of the runtime), without a channel: its secret `password` and its parameter
+# base_url=$1, the address of the site. The test case is uploaded ($testcase_id).
+create_tenant_with_testcase() {
+    [ -f "$testcase_file" ] || fail "the test case file is missing: $testcase_file"
+    tenant_id=$(json 200 POST /v6/super-admin/tenants "{\"name\": \"$tenant\"}" | jq --exit-status '.id')
+    ok "tenant $tenant ($tenant_id)"
+    json 204 PUT "/alpha/v1/$tenant/secrets/password" "{\"value\": \"$(random)\"}" > /dev/null
+    json 204 PUT "/alpha/v1/$tenant/parameters" "{\"parameters\": {\"base_url\": \"$1\"}}" > /dev/null
+    ok "the secret and the parameter of the test case: the site at $1"
+    testcase_id=$(expect 201 POST "/alpha/v1/$tenant/testcases?name=portal_login" \
+        --header 'Content-Type: application/vnd.alyvix.testcase+zip' --data-binary "@$testcase_file" | jq --exit-status --raw-output '.id')
+    ok "test case uploaded ($testcase_id)"
+}
+
+# The runner $runner_name of the tenant $tenant_id with one slot ($runner_id); its one-time
+# enrolment token goes into the file $1, for this user only.
+register_runner() {
+    local created
+    created=$(json 201 POST /alpha/v1/super-admin/runners "{\"name\": \"$runner_name\", \"tenant_id\": $tenant_id, \"slots\": 1}")
+    runner_id=$(jq --exit-status '.runner.id' <<< "$created")
+    (umask 0077 && jq --exit-status --raw-output --join-output '.enrolment.token' <<< "$created" > "$1")
+    ok "runner $runner_name ($runner_id) created; its enrolment token is in $1"
+}
+
+# What the runner $runner_name said when it connected, read from the list of the runners in
+# $work/body (runner_connected): its runtime and Chromium. Sets $browser_sandbox.
+check_runner_report() {
+    jq --arg name "$runner_name" '.[] | select(.name == $name) | {executable_version, runtime_version, capabilities, browser_sandbox}' \
+        "$work/body" | tee "$work/runner-report.json"
+    jq --exit-status '.runtime_version != null and (.capabilities | index("browser:chromium") != null)' "$work/runner-report.json" > /dev/null ||
+        fail "$runner_name reported no runtime or no Chromium"
+    ok "$runner_name reported its runtime and the browser engine chromium"
+    browser_sandbox=$(jq --raw-output '.browser_sandbox' "$work/runner-report.json")
+}
+
+# One run of the test case $testcase_id with "run now", once the license gives a seat: it must
+# happen on the runner $runner_id with Chromium and end well.
+run_with_browser() {
+    local run_id
+    wait_for_seat
+    run_id=$(run_now "$testcase_id" 600)
+    expect 200 GET "/alpha/v1/$tenant/runs/$run_id" | tee "$work/run.json" |
+        jq '{id, trigger, exit, runner_id, runner_identity, hostname, browser, browser_version, error_code, error_message}'
+    jq --exit-status --argjson runner "$runner_id" '.exit == "ok" and .runner_id == $runner and .browser == "chromium"' "$work/run.json" > /dev/null ||
+        fail "the run of the test case did not end well with Chromium on $runner_name"
+    ok "the run of the test case opened the page with Chromium on $runner_name and ended well"
+}
+
+# Fails unless $runner_name reported a browser that starts with its sandbox ($browser_sandbox).
+check_browser_sandbox() {
+    case "$browser_sandbox" in
+        true) ok "$runner_name reported that the browser starts with its sandbox" ;;
+        false) fail "$runner_name reported that the browser starts only WITHOUT its sandbox (browser_sandbox false)" ;;
+        *) fail "$runner_name reported that the browser does not start (browser_sandbox $browser_sandbox)" ;;
+    esac
 }
 
 seats() {

@@ -9,9 +9,10 @@ This chart runs Alyvix Server and its runners in Kubernetes, with the two images
 `packaging/container/Dockerfile`. How the images are built, and what each rule below protects, is
 in [docs/containers.md](../../../docs/containers.md).
 
-**This chart has not been installed in a cluster yet.** The workflow only checks it with
-`helm lint` and `helm template`. The Compose deployment of `packaging/container` is the one that
-is tried end to end.
+The steps of an installation, with their commands, are on the wiki page "Install with
+containers", section "Kubernetes with Helm". The workflow `Containers` runs those commands in a
+cluster of one node made with kind (see "Checking the chart"). Other distributions of Kubernetes,
+other storage classes and more than one node are not tried.
 
 ## What it makes
 
@@ -99,3 +100,14 @@ on every node that may run a runner (usually `/var/lib/kubelet/seccomp/`). This 
 helm lint --strict packaging/helm/alyvix --values packaging/helm/alyvix/ci/two-runners-values.yaml
 helm template alyvix packaging/helm/alyvix --values packaging/helm/alyvix/ci/two-runners-values.yaml
 ```
+
+In a throwaway cluster made with kind, with the two images built and the license of the check
+(`ALYVIX_CHECK_LICENSE_BUNDLE`, see [docs/containers.md](../../../docs/containers.md)):
+
+```bash
+bash packaging/container/check/kubernetes.sh
+```
+
+It installs PostgreSQL with TLS and the chart with the commands of the wiki, imports the license,
+adds one runner, and checks that the runner pod enrols, connects, reports the sandbox of its
+browser and runs a test case with the browser. The cluster is deleted at the end.

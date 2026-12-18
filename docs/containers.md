@@ -21,8 +21,9 @@ Two ways to start them:
   PostgreSQL 18 with TLS, the server and one runner. This is the deployment that the workflow
   `containers.yml` starts and checks end to end. The short way is
   [one file and two commands](#one-file-and-two-commands).
-- **Kubernetes**: the Helm chart [packaging/helm/alyvix](../packaging/helm/alyvix/README.md). It is
-  linted and rendered by the workflow, but it has not been installed in a cluster yet.
+- **Kubernetes**: the Helm chart [packaging/helm/alyvix](../packaging/helm/alyvix/README.md). The
+  workflow lints and renders it, and installs it in a cluster of one node made with kind, where a
+  runner enrols and runs a test case with the browser.
 
 The rules that stay the same everywhere:
 
@@ -486,7 +487,11 @@ which adds a static page and an OpenTelemetry collector that writes what it rece
 and then [check/first-start.sh](../packaging/container/check/first-start.sh), which starts the
 deployment again from nothing with `start.sh`, as an administrator does. Every password, key and
 token of the checks is made at run time. It also runs `helm lint` and `helm template` on the
-chart.
+chart, and the job "Helm chart in a cluster" runs
+[check/kubernetes.sh](../packaging/container/check/kubernetes.sh) with the same images: in a
+cluster of one node made with kind it installs PostgreSQL with TLS and the chart with the commands
+of the wiki page "Install with containers", imports the license, adds one runner and runs a test
+case with the browser on it.
 
 | Point | State |
 | --- | --- |
@@ -522,7 +527,8 @@ chart.
 | `--migrate-legacy` with `password_file` | **Not tried** |
 | A read-only mount of `config.json` | **Not tried**, avoided by design: the entry point writes the file into the configuration volume |
 | Docker secrets other than a file of the host (Swarm, external secrets) | **Not tried** |
-| The Helm chart in a cluster (password Secret `0400` with no `fsGroup`, the init container that copies `mapping.json` and the key, runners with the filter on the nodes) | **Not tried**: only `helm lint` and `helm template` |
+| The Helm chart in a cluster of one node made with kind, with the commands of the wiki: password Secret `0400` with no `fsGroup`, the init container that copies `mapping.json` and the key, `--license-request` and `--import-license` in the server pod, the runner with the filter on the node enrols, connects and runs a test case with the browser | Tried |
+| The Helm chart in other distributions of Kubernetes, with other storage classes or more than one node | **Not tried** |
 | The orchestrator as a Windows service with `password_file` | **Not tried** here (not a container topic) |
 | Publishing the images to a registry | Not done: the workflow publishes nothing |
 

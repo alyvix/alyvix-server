@@ -996,5 +996,6 @@ volume is protected and backed up like the master key it holds.
   verify_linux.sh`: POSIX ACLs, `/proc` peer lookup, the web server unit, `hidepid`, `xrdp.ini`)
   must be run on the target Linux machines before production use.
 - **Containers**: the Compose deployment is checked end to end by the workflow `containers.yml`;
-  the Helm chart is only linted and rendered, never installed in a cluster yet. What else is not
+  the Helm chart is installed by the same workflow in a cluster of one node made with kind, where
+  a runner enrols and runs a test case with the browser. What else is not
   tried is listed in [docs/containers.md](docs/containers.md#what-the-workflow-checks).
