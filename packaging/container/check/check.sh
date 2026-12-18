@@ -332,15 +332,7 @@ package_testcase_id=$(expect 201 POST "/alpha/v1/$tenant/testcases?name=compiled
 ok "test case with a code node that imports msgpack uploaded ($package_testcase_id)"
 
 if [ "$licensed" = yes ]; then
-    request_id=$(json 202 POST "/alpha/v1/$tenant/testcases/$package_testcase_id/run-now" '{}' | jq --exit-status --raw-output '.request_id')
-    request_ended() {
-        [ "$(request GET "/alpha/v1/$tenant/run-requests/$request_id")" = 200 ] &&
-            jq --exit-status '.state | IN("finished", "not_started", "not_stored")' "$work/body" > /dev/null
-    }
-    wait_until 600 "the run of the test case with the package ended" request_ended
-    jq . "$work/body"
-    jq --exit-status '.state == "finished"' "$work/body" > /dev/null || fail "the run of the test case with the package was not stored as executed"
-    package_run=$(jq --raw-output '.run_id' "$work/body")
+    package_run=$(run_now "$package_testcase_id" 600)
     expect 200 GET "/alpha/v1/$tenant/runs/$package_run" | tee "$work/package-run.json" |
         jq '{id, trigger, exit, runner_id, error_code, error_message}'
     jq --exit-status --argjson runner "$runner_id" '.exit == "ok" and .runner_id == $runner' "$work/package-run.json" > /dev/null ||

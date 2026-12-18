@@ -2601,21 +2601,27 @@ a process group without limits of processes or memory (see "Limits and open item
 `SECURITY.md`); `TasksMax=` and `MemoryMax=` in a drop-in of the unit set limits for the whole
 service.
 
-**Checked by the workflow `Alpha`** (job `runner-service`, on hosted machines with an orchestrator
-that nobody answers at, so that the runner keeps trying to enrol):
+**Checked by the workflow `Alpha`** (job `runner-service`, on hosted machines). The server is
+installed on the same machine as the wiki says (PostgreSQL with TLS, the orchestrator and the web
+server as services, `config.json` written by `--configure`), with the license of the container
+check; the runtime with Chromium is installed from an elevated prompt or as root;
+[tools/check_service_runner.sh](../tools/check_service_runner.sh) does the steps of the
+administrator in the API.
 
 - Windows: a `runner.json` that the users can change, and then a `runtime_home` that they can
   change, are refused by name and leave no service; the
   installation; the owner and the entries of the three folders; the privileges and the SID type
   of the service; the service running under `NT SERVICE\AlyvixRunner` with automatic start; its
   log file; a stop with exit code 0 within 60 seconds; the removal.
-- Linux: `systemd-analyze verify` on the unit; the unit running as `alyvix-runner` without
-  restarts, with no effective capability and `NoNewPrivs`; its log in the journal; a stop with
-  the result `success`.
+- Linux: `systemd-analyze verify` on the unit; the unit running as `alyvix-runner` with no
+  effective capability and `NoNewPrivs`; a stop with the result `success` and no restart.
+- Both: the runner is created in the API, enrols with the one-time token from its file, connects,
+  and reports its runtime, Chromium and `browser_sandbox`; one run of a test case that opens a
+  page of a site on the machine and fills a field with a secret is asked with "run now", happens
+  on that runner with Chromium and ends well; the job fails unless the runner reports a browser
+  that starts with its sandbox.
 
-**Not checked yet:** a run, and the browser with its sandbox, from either service (the
-`browser_sandbox` of the registry says it for each runner); the options of the unit with a
-browser; the enrolment of a service.
+**Not checked:** a stop during a run; the options of the unit with a browser other than Chromium.
 
 ### Python packages on a runner
 

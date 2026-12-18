@@ -2,7 +2,8 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 
 # The checks of every push to `main`, on Linux and on Windows: lint, tests, the tests that need a
-# database and the runtime, which start real runs, and the runner installed as a service.
+# database and the runtime, which start real runs, and the runner installed as a service, which
+# enrols to a server on the same machine and executes a run with the browser.
 #
 # The build needs two things next to the folder of this repository:
 #   alyvix-alpha                 the runtime, from the branch `alpha` of the public repository
@@ -12,6 +13,9 @@
 #     TIMEPERIOD_GIT_TOKEN  the token
 #     TIMEPERIOD_GIT_USER   the user name that goes with it; leave it out for a repository
 #                           access token of Bitbucket, whose user name is always `x-token-auth`
+#
+# The job "Runner service" needs the license of the workflow "Containers" too, the secret
+# ALYVIX_CHECK_LICENSE_BUNDLE (see the top of containers.yml).
 
 name: Alpha
 
@@ -122,16 +126,30 @@ jobs:
           ALYVIX_TEST_DATABASE_URL: postgres://postgres@127.0.0.1:54329/postgres
         run: cargo test --locked -- --ignored "alpha::"
 
-  # The runner as a service of a host: installed, started under its own account, checked, stopped
-  # and removed. Nobody answers at the address of its orchestrator, so no run is tried here.
+  # The runner as a service of a host, with the server on the same machine, both installed by hand
+  # as the wiki says: PostgreSQL with TLS, the orchestrator and the web server as services, the
+  # runtime with its browser in a folder that only the administrators or root can change, the
+  # runner service. The installation of the runner first refuses settings that users can change;
+  # then the runner is created in the API, enrolled with its one-time token, connects, and one run
+  # of a test case that opens a page with the browser happens on it
+  # (tools/check_service_runner.sh); then it is stopped and removed.
+  #
+  # A run needs a seat of a license: the job takes the license of the workflow "Containers", the
+  # secret ALYVIX_CHECK_LICENSE_BUNDLE (see the top of containers.yml), which was made for the host
+  # name alyvix-server. On Linux the machine takes that name. On Windows the name of the machine
+  # cannot change without a restart, so the orchestrator service gets the variables by which
+  # Windows gives a process the name of a cluster resource in place of the name of the machine.
   runner-service:
     name: Runner service (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 60
+    # The first run on Windows compiles OpenCV and Tesseract for the runtime.
+    timeout-minutes: 180
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-24.04, windows-2025]
+    env:
+      CHECK_WORK: ${{ github.workspace }}/service-check
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -155,38 +173,126 @@ jobs:
           git -c credential.helper= -c credential.helper='!f() { echo "username=${TIMEPERIOD_GIT_USER:-x-token-auth}"; echo "password=${TIMEPERIOD_GIT_TOKEN}"; }; f' \
             clone --quiet --depth 1 --branch develop \
             https://bitbucket.org/siwuerthphoenix/timeperiod.git siwuerthphoenix-timeperiod
+      - name: Get the license of the check
+        env:
+          LICENSE_BUNDLE: ${{ secrets.ALYVIX_CHECK_LICENSE_BUNDLE }}
+        run: |
+          if [ -z "$LICENSE_BUNDLE" ]; then
+            echo "::error::The secret ALYVIX_CHECK_LICENSE_BUNDLE is not set: without a license no run starts. See the top of containers.yml."
+            exit 1
+          fi
+          # Relative paths: GNU tar takes "D:" of a Windows path for the name of another machine.
+          cd "$RUNNER_TEMP"
+          (umask 0077 && base64 --decode <<< "$LICENSE_BUNDLE" > license.tar.gz)
+          mkdir license
+          tar --extract --gzip --file license.tar.gz --directory license
       - name: Install the system libraries the build needs
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
           sudo apt-get install --yes --no-install-recommends \
-            pkg-config libasound2-dev libopus-dev libwayland-dev libxkbcommon-dev libsqlite3-dev libacl1-dev
+            pkg-config libasound2-dev libopus-dev libwayland-dev libxkbcommon-dev libsqlite3-dev libacl1-dev python3-venv
       - name: Install the Rust toolchain
         run: rustup toolchain install stable --no-self-update --profile minimal && rustup default stable
       - name: Build
         working-directory: alyvix-server
         run: cargo build --locked
 
-      - name: Install, check and remove the service (Windows)
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Keep the libraries that Conan built
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.conan2/p
+          key: conan-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('alyvix-alpha/native/conan/**', 'alyvix-alpha/native/crates/alyvix-vision-sys/build.rs') }}
+      - name: Build the wheel of the runtime
+        # The build of the package installs Conan by itself.
+        run: python -m pip wheel ./alyvix-alpha --no-deps --wheel-dir "$RUNNER_TEMP/wheel"
+      - name: The key of the signed tokens, mapping.json and a token of an administrator
+        run: bash alyvix-server/tools/check_service_runner.sh files "$CHECK_WORK"
+
+      - name: Install the server, the runtime and the runner service (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
           $server = "$env:ProgramFiles\Alyvix\server"
-          New-Item -ItemType Directory -Force $server | Out-Null
+          New-Item -ItemType Directory -Force $server, "$env:ProgramFiles\Alyvix\alyvix_client" | Out-Null
           Copy-Item alyvix-server\target\debug\alyvix-server.exe $server
+          Copy-Item alyvix-server\alyvix_client\alyvix_client.py "$env:ProgramFiles\Alyvix\alyvix_client"
           $exe = "$server\alyvix-server.exe"
           $config = "$env:ProgramData\Alyvix"
-          $root = "$env:RUNNER_TEMP\runner"
-          # No runtime is installed: the folders are there for the check of who can change them.
+
+          # The host name of the license, for the orchestrator only (see the comment of the job).
+          $hostName = @('_CLUSTER_NETWORK_HOSTNAME_=alyvix-server', '_CLUSTER_NETWORK_NAME_=ALYVIX-SERVER')
+          foreach ($pair in $hostName) { $name, $value = $pair -split '=', 2; Set-Item "Env:$name" $value }
+          $seen = pwsh -NoProfile -Command '[System.Net.Dns]::GetHostName()'
+          foreach ($pair in $hostName) { Remove-Item "Env:$(($pair -split '=', 2)[0])" }
+          "The name that a process with these variables gets: $seen; the name of the machine: $([System.Net.Dns]::GetHostName())"
+          # The enrolment and the browser of the runner need no license: they are still checked.
+          if ($seen -ne 'alyvix-server') { "::warning::Windows does not give the host name alyvix-server to a process with the variables of a cluster resource: the license of the check cannot give a seat here" }
+
+          # PostgreSQL with TLS (wiki: Install on Windows, step 1), as the user of the job. It
+          # starts with a restricted token, so the key must be readable by the user itself.
+          $tls = "$config\db-tls"
+          & $exe --db-tls-init $tls
+          icacls "$tls\*" /grant "${env:USERNAME}:R" | Out-Null
+          $password = [Convert]::ToHexString([Security.Cryptography.RandomNumberGenerator]::GetBytes(24))
+          Set-Content -NoNewline -Encoding ascii "$env:RUNNER_TEMP\pg-password" $password
+          & "$env:PGBIN\initdb.exe" --pgdata="$env:RUNNER_TEMP\pg" --username=alyvix --pwfile="$env:RUNNER_TEMP\pg-password" --auth=scram-sha-256 --encoding=UTF8 | Out-Null
+          Remove-Item "$env:RUNNER_TEMP\pg-password"
+          Set-Content -Encoding ascii "$env:RUNNER_TEMP\pg\pg_hba.conf" @(
+            'hostssl   all  alyvix  127.0.0.1/32  scram-sha-256',
+            'hostnossl all  all     0.0.0.0/0     reject'
+          )
+          $tlsPath = $tls -replace '\\', '/'
+          & "$env:PGBIN\pg_ctl.exe" --pgdata="$env:RUNNER_TEMP\pg" --log="$env:RUNNER_TEMP\pg.log" --wait start `
+            --options="-p 54329 -c listen_addresses=127.0.0.1 -c ssl=on -c ssl_cert_file=$tlsPath/server.crt -c ssl_key_file=$tlsPath/server.key"
+
+          # The files of the server (step 4), config.json (step 5), the key of the signed tokens
+          # and mapping.json (step 8), and the license of the check: its files are in the layout of
+          # Linux, the server id goes into the registry on Windows.
+          New-Item -ItemType Directory -Force C:\AlyvixTestCases, "$config\certs\alyvix\signature", "$config\certs\jwt", "$config\certs\local", "$config\license" | Out-Null
+          Copy-Item alyvix-server\packaging\certs\alyvix\public.pem "$config\certs\alyvix\public.pem"
+          Copy-Item alyvix-server\packaging\certs\alyvix\signature\public.pem "$config\certs\alyvix\signature\public.pem"
+          Copy-Item "$env:CHECK_WORK\config\mapping.json" "$config\mapping.json"
+          Copy-Item "$env:CHECK_WORK\config\certs\jwt\public.pem" "$config\certs\jwt\public.pem"
+          $license = "$env:RUNNER_TEMP\license"
+          Copy-Item "$license\var\lib\alyvix\certs\local\private.key", "$license\var\lib\alyvix\certs\local\public.pem" "$config\certs\local"
+          Copy-Item "$license\var\lib\alyvix\license\license.txt" "$config\license\license.txt"
+          New-Item -Force HKLM:\Software\Alyvix | Out-Null
+          Set-ItemProperty HKLM:\Software\Alyvix -Name server_id -Value (Get-Content -Raw "$license\etc\alyvix\server_id").Trim()
+          & $exe --configure 'system.test_case_path=C:\AlyvixTestCases' `
+            server.database.host=127.0.0.1 server.database.port=54329 server.database.username=alyvix "server.database.password=$password" `
+            "server.database.ssl_root_cert=$tls\root.crt" server.port=8443 server.log_level=debug alpha.enabled=true alpha.runner.listen=127.0.0.1:7444
+
+          # The services (step 6).
+          & $exe --install-service
+          New-ItemProperty HKLM:\SYSTEM\CurrentControlSet\Services\AlyvixOrchestrator -Name Environment -PropertyType MultiString -Value $hostName -Force | Out-Null
+          Start-Service AlyvixOrchestrator
+          Start-Service AlyvixWebServer
+
+          # The page of the test case.
+          Start-Process python -WindowStyle Hidden -ArgumentList '-m', 'http.server', '--bind', '127.0.0.1', '--directory', "$PWD\alyvix-server\packaging\container\check\site", '8080'
+
+          # The runtime with its browser, from this elevated prompt (wiki: Add a runner, step 3).
           $runtime = "$env:ProgramFiles\Alyvix\runtime"
-          New-Item -ItemType Directory -Force $config, $root, "$runtime\Scripts", "$runtime\browsers" | Out-Null
-          # The runner reads the certificate of the authority only to dial.
-          Set-Content -Encoding utf8NoBOM "$config\ca.crt" 'not a certificate'
+          python -m venv $runtime
+          & "$runtime\Scripts\python.exe" -m pip install (Get-Item "$env:RUNNER_TEMP\wheel\alyvix_alpha-*.whl").FullName
+          $env:PLAYWRIGHT_BROWSERS_PATH = "$runtime\browsers"
+          & "$runtime\Scripts\alyvix.exe" browsers install
+          Remove-Item Env:PLAYWRIGHT_BROWSERS_PATH
+          # What the settings name is owned by the administrators, whoever made it.
+          icacls $runtime /setowner '*S-1-5-32-544' /T /C /Q | Out-Null
+
+          # The runner on the server machine uses the certificate of the authority where it is
+          # (wiki: Add a runner, step 4a).
+          $root = "$env:ProgramData\AlyvixRunner"
           $settings = "$config\runner.json"
           @{
-            orchestrator = '127.0.0.1:9'
-            authority_file = "$config\ca.crt"
+            orchestrator = '127.0.0.1:7444'
+            authority_file = "$config\certs\internal\ca.crt"
             token_file = "$root\state\token.txt"
             state_dir = "$root\state"
             runtime_home = "$runtime\Scripts"
@@ -204,9 +310,6 @@ jobs:
             if (Get-Service AlyvixRunner -ErrorAction SilentlyContinue) { throw 'the refused installation left a service' }
           }
 
-          # What the settings name is owned by the administrators, whoever made it.
-          icacls "$config\ca.crt" /setowner '*S-1-5-32-544' | Out-Null
-          icacls $runtime /setowner '*S-1-5-32-544' /T | Out-Null
           # The settings: owned by the administrators, changed only by them and the system.
           icacls $settings /grant '*S-1-5-32-545:(M)' | Out-Null
           Assert-Refused $settings
@@ -230,11 +333,100 @@ jobs:
           if ((([regex]::Matches($privileges, 'Se\w+Privilege')).Value -join ',') -ne 'SeChangeNotifyPrivilege') { throw $privileges }
           if ((sc.exe qsidtype AlyvixRunner | Out-String) -notmatch 'UNRESTRICTED') { throw 'the service has no SID of its own' }
 
-          # The token goes into the folder that the installation has just closed. Nobody answers
-          # the enrolment, so the runner tries again and again.
-          Set-Content -Encoding utf8NoBOM "$root\state\token.txt" 'no orchestrator reads this token'
+      - name: Install the server, the runtime and the runner service (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          # The host name of the license (see the comment of the job), which this machine resolves
+          # to itself.
+          echo '127.0.1.1 alyvix-server' | sudo tee --append /etc/hosts > /dev/null
+          sudo hostnamectl set-hostname alyvix-server
+          test "$(hostname)" = alyvix-server
+
+          # Files, users and units (wiki: Install on Linux, step 5).
+          sudo install -D -m 0755 alyvix-server/target/debug/alyvix-server /usr/lib/alyvix/server/alyvix-server
+          sudo install -D -m 0644 alyvix-server/alyvix_client/alyvix_client.py /usr/lib/alyvix/alyvix_client/alyvix_client.py
+          sudo ln -s /usr/lib/alyvix/server/alyvix-server /usr/bin/alyvix-server
+          sudo install -m 0644 alyvix-server/packaging/linux/sysusers.d/alyvix.conf /etc/sysusers.d/alyvix.conf
+          sudo install -m 0644 alyvix-server/packaging/linux/tmpfiles.d/alyvix.conf /etc/tmpfiles.d/alyvix.conf
+          sudo install -m 0644 alyvix-server/packaging/linux/alyvix-orchestrator.service alyvix-server/packaging/linux/alyvix-web-server.service \
+            alyvix-server/packaging/linux/alyvix-runner.service /etc/systemd/system/
+          sudo systemd-sysusers
+          sudo systemd-tmpfiles --create /etc/tmpfiles.d/alyvix.conf
+          sudo systemctl daemon-reload
+          sudo systemd-analyze verify /etc/systemd/system/alyvix-runner.service
+          sudo install -D -m 0644 alyvix-server/packaging/certs/alyvix/public.pem /etc/alyvix/certs/alyvix/public.pem
+          sudo install -D -m 0644 alyvix-server/packaging/certs/alyvix/signature/public.pem /etc/alyvix/certs/alyvix/signature/public.pem
+
+          # The key of the signed tokens and mapping.json (step 9), and the files of the license.
+          sudo install -m 0644 "$CHECK_WORK/config/mapping.json" /etc/alyvix/mapping.json
+          sudo install -D -m 0644 "$CHECK_WORK/config/certs/jwt/public.pem" /etc/alyvix/certs/jwt/public.pem
+          license="$RUNNER_TEMP/license"
+          sudo install -m 0644 "$license/etc/alyvix/server_id" /etc/alyvix/server_id
+          sudo install -D -m 0600 "$license/var/lib/alyvix/certs/local/private.key" /var/lib/alyvix/certs/local/private.key
+          sudo install -m 0644 "$license/var/lib/alyvix/certs/local/public.pem" /var/lib/alyvix/certs/local/public.pem
+          sudo install -D -m 0644 "$license/var/lib/alyvix/license/license.txt" /var/lib/alyvix/license/license.txt
+
+          # PostgreSQL with TLS (step 2), as the user of the job, and config.json (step 6).
+          pgbin=$(find /usr/lib/postgresql -mindepth 2 -maxdepth 2 -name bin -type d | sort -V | tail -n 1)
+          password=$(openssl rand -hex 24)
+          (umask 0077 && printf '%s\n' "$password" > "$RUNNER_TEMP/pg-password")
+          "$pgbin/initdb" --pgdata="$RUNNER_TEMP/pg" --username=alyvix --pwfile="$RUNNER_TEMP/pg-password" --auth-local=trust \
+            --auth-host=scram-sha-256 --encoding=UTF8 > /dev/null
+          rm "$RUNNER_TEMP/pg-password"
+          alyvix-server --db-tls-init "$RUNNER_TEMP/pgtls"
+          chmod 0600 "$RUNNER_TEMP/pgtls/server.key"
+          printf '%s\n' 'local     all  all                   trust' 'hostssl   all  alyvix  127.0.0.1/32  scram-sha-256' \
+            'hostnossl all  all     0.0.0.0/0     reject' > "$RUNNER_TEMP/pg/pg_hba.conf"
+          "$pgbin/pg_ctl" --pgdata="$RUNNER_TEMP/pg" --log="$RUNNER_TEMP/pg.log" --wait start --options="-p 54329 \
+            -c listen_addresses=127.0.0.1 -c unix_socket_directories=$RUNNER_TEMP -c ssl=on \
+            -c ssl_cert_file=$RUNNER_TEMP/pgtls/server.crt -c ssl_key_file=$RUNNER_TEMP/pgtls/server.key"
+          sudo install -m 0644 "$RUNNER_TEMP/pgtls/root.crt" /etc/alyvix/db-root.crt
+          # The pairs on the standard input, so that the password is not on a command line.
+          printf '%s\n' server.database.username=alyvix "server.database.password=$password" server.database.host=127.0.0.1 \
+            server.database.port=54329 server.database.ssl_root_cert=/etc/alyvix/db-root.crt system.python_home= \
+            server.port=8443 server.log_level=debug alpha.enabled=true alpha.runner.listen=127.0.0.1:7444 |
+            sudo alyvix-server --configure -
+
+          # First start (step 7).
+          sudo systemctl enable --now alyvix-orchestrator alyvix-web-server
+
+          # The page of the test case.
+          setsid nohup python3 -m http.server --bind 127.0.0.1 --directory alyvix-server/packaging/container/check/site 8080 \
+            > "$RUNNER_TEMP/site.log" 2>&1 < /dev/null &
+
+          # The runtime with its browser, as root, with the Python of the system (wiki: Add a
+          # runner, step 3).
+          sudo /usr/bin/python3 -m venv /opt/alyvix-runtime
+          sudo /opt/alyvix-runtime/bin/python -m pip install "$RUNNER_TEMP"/wheel/alyvix_alpha-*.whl
+          sudo PLAYWRIGHT_BROWSERS_PATH=/opt/alyvix-runtime/browsers /opt/alyvix-runtime/bin/alyvix browsers install --with-deps
+          sudo chmod -R a+rX,go-w /opt/alyvix-runtime
+
+          # The settings of the runner (step 4b). On the server machine the certificate of the
+          # authority is used where it is.
+          sudo tee /etc/alyvix/runner.json > /dev/null <<'JSON'
+          {
+            "orchestrator": "127.0.0.1:7444",
+            "authority_file": "/var/lib/alyvix/certs/internal/ca.crt",
+            "token_file": "/var/lib/alyvix-runner/token",
+            "state_dir": "/var/lib/alyvix-runner",
+            "work_dir": "/var/lib/alyvix-runner/work",
+            "runtime_home": "/opt/alyvix-runtime/bin",
+            "browsers": "/opt/alyvix-runtime/browsers"
+          }
+          JSON
+
+      - name: Create the tenant, the test case and the runner in the API
+        run: bash alyvix-server/tools/check_service_runner.sh prepare "$CHECK_WORK"
+
+      - name: Give the token to the service and start it (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $root = "$env:ProgramData\AlyvixRunner"
+          # Into the folder that the installation has closed to everybody but the runner, the
+          # Administrators and SYSTEM.
+          Set-Content -NoNewline -Encoding ascii "$root\state\token.txt" (Get-Content -Raw "$env:CHECK_WORK\runner-token")
           Start-Service AlyvixRunner
-          Start-Sleep -Seconds 10
           $service = Get-CimInstance Win32_Service -Filter "Name='AlyvixRunner'"
           if ($service.State -ne 'Running' -or $service.StartMode -ne 'Auto' -or $service.StartName -ne 'NT SERVICE\AlyvixRunner') {
             throw "the service is $($service.State), $($service.StartMode), $($service.StartName)"
@@ -242,57 +434,61 @@ jobs:
           $process = Get-CimInstance Win32_Process -Filter "ProcessId=$($service.ProcessId)"
           $owner = Invoke-CimMethod -InputObject $process -MethodName GetOwner
           if ("$($owner.Domain)\$($owner.User)" -ne 'NT SERVICE\AlyvixRunner') { throw "the process runs as $($owner.Domain)\$($owner.User)" }
-          $log = Get-ChildItem "$config\logs\runner" -Filter '*_AlyvixService.log'
-          if (-not (Select-String -Path $log.FullName -Pattern 'The runner cannot enrol yet' -Quiet)) { throw 'the service wrote no log' }
+      - name: Give the token to the service and start it (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo install -d -o alyvix-runner -g alyvix-runner -m 0700 /var/lib/alyvix-runner
+          sudo install -o alyvix-runner -g alyvix-runner -m 0600 "$CHECK_WORK/runner-token" /var/lib/alyvix-runner/token
+          # For the record: whether AppArmor keeps user namespaces from programs without a profile.
+          sysctl kernel.apparmor_restrict_unprivileged_userns || true
+          sudo systemctl enable --now alyvix-runner
+          systemctl is-active alyvix-runner
+          pid="$(systemctl show --property=MainPID --value alyvix-runner)"
+          test "$(stat --format=%U "/proc/$pid")" = alyvix-runner
+          grep -E '^CapEff:\s+0+$' "/proc/$pid/status"
+          grep -E '^NoNewPrivs:\s+1$' "/proc/$pid/status"
 
+      - name: Enrolment, connection and a run with the browser on the service runner
+        run: bash alyvix-server/tools/check_service_runner.sh run "$CHECK_WORK"
+
+      - name: Stop and remove the service (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $config = "$env:ProgramData\Alyvix"
+          $log = Get-ChildItem "$config\logs\runner" -Filter '*_AlyvixService.log'
+          if (-not $log -or (Get-Item $log.FullName).Length -eq 0) { throw 'the service wrote no log' }
           $stop = Measure-Command { Stop-Service AlyvixRunner }
           $service = Get-CimInstance Win32_Service -Filter "Name='AlyvixRunner'"
           if ($service.State -ne 'Stopped' -or $service.ExitCode -ne 0 -or $stop.TotalSeconds -gt 60) {
             throw "the service stopped in $($stop.TotalSeconds) s with $($service.State), exit code $($service.ExitCode)"
           }
-
-          & $exe --uninstall-runner-service
+          & "$env:ProgramFiles\Alyvix\server\alyvix-server.exe" --uninstall-runner-service
           # The Service Control Manager removes the service when the last handle to it is closed.
           for ($wait = 0; (Get-Service AlyvixRunner -ErrorAction SilentlyContinue) -and $wait -lt 30; $wait++) { Start-Sleep -Seconds 1 }
           if (Get-Service AlyvixRunner -ErrorAction SilentlyContinue) { throw 'the service is still there' }
-
-      - name: Install, check and remove the service (Linux)
+      - name: Stop the service (Linux)
         if: runner.os == 'Linux'
         run: |
-          sudo install -D --mode=0755 alyvix-server/target/debug/alyvix-server /usr/lib/alyvix/server/alyvix-server
-          sudo install -D --mode=0644 alyvix-server/packaging/linux/sysusers.d/alyvix.conf /etc/sysusers.d/alyvix.conf
-          sudo install -D --mode=0644 alyvix-server/packaging/linux/alyvix-runner.service /etc/systemd/system/alyvix-runner.service
-          sudo systemd-sysusers
-          sudo systemd-analyze verify /etc/systemd/system/alyvix-runner.service
-
-          sudo install -d --mode=0755 /etc/alyvix
-          echo 'not a certificate' | sudo tee /etc/alyvix/ca.crt > /dev/null
-          sudo tee /etc/alyvix/runner.json > /dev/null <<'JSON'
-          {
-            "orchestrator": "127.0.0.1:9",
-            "authority_file": "/etc/alyvix/ca.crt",
-            "token_file": "/var/lib/alyvix-runner/token",
-            "state_dir": "/var/lib/alyvix-runner",
-            "runtime_home": "/opt/alyvix-runtime/bin",
-            "browsers": "/opt/alyvix-runtime/browsers",
-            "work_dir": "/var/lib/alyvix-runner/work"
-          }
-          JSON
-          # As on Windows: nobody answers the enrolment, so the runner tries again and again.
-          sudo install -d --mode=0700 --owner=alyvix-runner --group=alyvix-runner /var/lib/alyvix-runner
-          echo 'no orchestrator reads this token' | sudo tee /var/lib/alyvix-runner/token > /dev/null
-          sudo chown alyvix-runner:alyvix-runner /var/lib/alyvix-runner/token
-          sudo chmod 0600 /var/lib/alyvix-runner/token
-
-          sudo systemctl daemon-reload
-          sudo systemctl start alyvix-runner
-          sleep 10
-          systemctl is-active alyvix-runner
-          test "$(systemctl show --property=NRestarts --value alyvix-runner)" = 0
-          pid="$(systemctl show --property=MainPID --value alyvix-runner)"
-          test "$(stat --format=%U "/proc/$pid")" = alyvix-runner
-          grep -E '^CapEff:\s+0+$' "/proc/$pid/status"
-          grep -E '^NoNewPrivs:\s+1$' "/proc/$pid/status"
-          sudo journalctl --unit=alyvix-runner --no-pager | grep 'The runner cannot enrol yet'
           sudo systemctl stop alyvix-runner
           test "$(systemctl show --property=Result --value alyvix-runner)" = success
+          test "$(systemctl show --property=NRestarts --value alyvix-runner)" = 0
+
+      - name: The logs of the services
+        if: failure()
+        shell: bash
+        run: |
+          if [ "$RUNNER_OS" = Windows ]; then
+            logs="$(cygpath --unix "$PROGRAMDATA")/Alyvix/logs"
+            for folder in runner orchestrator webserver; do
+              echo "== $folder"
+              tail -n 300 "$logs/$folder"/*.log 2> /dev/null || true
+            done
+            echo "== Application event log"
+            powershell -NoProfile -Command "Get-WinEvent -FilterHashtable @{LogName='Application'; ProviderName='AlyvixOrchestrator','AlyvixWebServer','AlyvixRunner'} -MaxEvents 50 -ErrorAction SilentlyContinue | Format-List TimeCreated, ProviderName, Message" || true
+          else
+            sudo journalctl --unit alyvix-orchestrator --unit alyvix-web-server --unit alyvix-runner --no-pager --lines 600 || true
+          fi
+          echo "== PostgreSQL"
+          tail -n 100 "$RUNNER_TEMP/pg.log" || true

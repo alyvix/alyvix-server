@@ -1,9 +1,9 @@
 # SPDX-FileCopyrightText: 2026 Alan Pipitone
 # SPDX-License-Identifier: AGPL-3.0-or-later
 
-# What check.sh and end-to-end.sh share: the helpers, and the steps of an administrator that
-# prepare the Compose deployment of the checks. Sourced, never run. The script that sources it
-# sets first:
+# What check.sh, end-to-end.sh and tools/check_service_runner.sh share: the helpers, and the steps
+# of an administrator that prepare the Compose deployment of the checks. Sourced, never run. The
+# script that sources it sets first:
 #   here           the folder of compose.yaml
 #   compose_files  the Compose files that come after compose.yaml, as an array
 #   work           an empty folder of this run
@@ -87,12 +87,23 @@ make_files() {
     chmod 0777 "$CHECK_OTEL_DIR"
     export ALYVIX_LOG_LEVEL=debug
 
-    # The key file of the signed tokens and the role mapping, as an administrator gives them.
-    openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out "$work/jwt.key" 2> /dev/null
     seed="$work/seed"
-    mkdir -p "$seed/etc/alyvix/certs/jwt"
-    openssl pkey -in "$work/jwt.key" -pubout -out "$seed/etc/alyvix/certs/jwt/public.pem"
-    cat > "$seed/etc/alyvix/mapping.json" <<'JSON'
+    make_signing_files "$seed/etc/alyvix"
+    if [ -n "$license_bundle" ]; then
+        tar --extract --gzip --file "$license_bundle" --directory "$seed"
+    fi
+    ok "made a database password, a key for the signed tokens and a token of an administrator"
+}
+
+# The key of the signed tokens and the role mapping, as an administrator gives them, in the
+# layout of the configuration folder $1 of a server: certs/jwt/public.pem and mapping.json. Sets
+# $token, a token of an administrator of $tenant for three hours.
+make_signing_files() {
+    local config=$1
+    openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out "$work/jwt.key" 2> /dev/null
+    mkdir -p "$config/certs/jwt"
+    openssl pkey -in "$work/jwt.key" -pubout -out "$config/certs/jwt/public.pem"
+    cat > "$config/mapping.json" <<'JSON'
 {
   "role": {
     "admin": [["$.roles[?(@ == 'admin')]"]],
@@ -102,16 +113,12 @@ make_files() {
   "tenants": "$.tenants"
 }
 JSON
-    if [ -n "$license_bundle" ]; then
-        tar --extract --gzip --file "$license_bundle" --directory "$seed"
-    fi
 
     local header claims signature
     header=$(printf '{"alg":"RS512","typ":"JWT"}' | base64url)
     claims=$(printf '{"user":"check","roles":["admin"],"tenants":["%s"],"exp":%d}' "$tenant" $(($(date +%s) + 3 * 3600)) | base64url)
     signature=$(printf '%s.%s' "$header" "$claims" | openssl dgst -sha512 -sign "$work/jwt.key" -binary | base64url)
     token="$header.$claims.$signature"
-    ok "made a database password, a key for the signed tokens and a token of an administrator"
 }
 
 # PostgreSQL, then the files of $seed in the volumes of the server.
@@ -181,6 +188,22 @@ runner_connected() {
 start_runner() {
     compose up --detach site otel-collector runner
     wait_until 180 "the runner enrolled and connected" runner_connected
+}
+
+run_request_ended() {
+    [ "$(request GET "/alpha/v1/$tenant/run-requests/$1")" = 200 ] &&
+        jq --exit-status '.state | IN("finished", "not_started", "not_stored")' "$work/body" > /dev/null
+}
+# "Run now" for the test case $1 of $tenant, at any place, waiting at most $2 seconds for its end.
+# Prints the id of the stored run; fails when the run did not start or was not stored. What the
+# scheduler said of the request goes to the standard error.
+run_now() {
+    local request_id
+    request_id=$(json 202 POST "/alpha/v1/$tenant/testcases/$1/run-now" '{}' | jq --exit-status --raw-output '.request_id') || exit 1
+    wait_until "$2" "the run asked with \"run now\" ended" run_request_ended "$request_id" >&2
+    jq . "$work/body" >&2
+    jq --exit-status '.state == "finished"' "$work/body" > /dev/null || fail "the run was not executed and stored: $(jq --raw-output '.reason' "$work/body")"
+    jq --raw-output '.run_id' "$work/body"
 }
 
 seats() {
