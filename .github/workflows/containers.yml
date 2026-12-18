@@ -5,7 +5,8 @@
 # its .deb and the two images are built from it by packaging/container/build-images.sh, with
 # images.env as it is in the repository; the Compose deployment is started and checked end to end
 # by packaging/container/check/check.sh (enrolment of a runner, a scheduled run on it, its
-# measures in an OpenTelemetry collector); then check/first-start.sh starts it again from nothing
+# measures in an OpenTelemetry collector, a run of a code node with a package with compiled code
+# from the public package index); then check/first-start.sh starts it again from nothing
 # with packaging/container/start.sh, as an administrator does. Nothing is published.
 #
 # The job "End to end with Studio" takes the same two images and the same wheel of the runtime,

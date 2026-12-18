@@ -13,11 +13,15 @@
 #     its sandbox under the system call filter of the image.
 #  4. A schedule is created; its run happens on the runner, and its measures reach the
 #     collector.
-#  5. The server is stopped, its secrets get a new master key in a one-time container on the
+#  5. A package with compiled code, which the runner image does not have, goes on the allow list
+#     as uv writes it from the public package index (the steps of docs/packages.md); a test case
+#     whose code node imports it runs once on the runner, which installs it by its hashes.
+#  6. The server is stopped, its secrets get a new master key in a one-time container on the
 #     same volumes, and a new server container on those volumes runs the schedule again.
 #
 # Every password, key and token is made here, for this run only. Needs Docker with Compose,
-# curl, jq, openssl and sudo (the secret files must belong to root and to the runner user).
+# curl, jq, openssl, python3 with venv, sudo (the secret files must belong to root and to the
+# runner user), and the public package index.
 #
 # Images: ALYVIX_SERVER_IMAGE and ALYVIX_RUNNER_IMAGE (default alyvix-server:latest and
 # alyvix-runner:latest), built as docs/containers.md says.
@@ -25,7 +29,7 @@
 # runtime checkout next to this repository).
 # ALYVIX_CHECK_LICENSE_BUNDLE: a .tar.gz with the files of a license made for the host name
 # `alyvix-server` (see docs/containers.md, "The license"). Without it the scheduler starts no
-# run: the scheduled runs of steps 4 and 5 are left out, with a warning.
+# run: the runs of steps 4, 5 and 6 are left out, with a warning.
 set -euo pipefail
 
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
@@ -235,7 +239,7 @@ licensed=yes
 if [ -z "$license_bundle" ]; then
     licensed=no
     # The form of a warning of GitHub Actions; elsewhere it is a plain line.
-    echo "::warning::No license was given (ALYVIX_CHECK_LICENSE_BUNDLE): the scheduled runs and their measures in the collector were NOT tried."
+    echo "::warning::No license was given (ALYVIX_CHECK_LICENSE_BUNDLE): the scheduled runs, their measures in the collector and the run with a package from the package index were NOT tried."
 else
     wait_for_seat
 fi
@@ -288,7 +292,71 @@ if [ "$licensed" = yes ]; then
     wait_until 120 "its trace and the gauge of its measure open_login reached the collector" arrived "$first_run"
 fi
 
-# --- 5. A new master key, and a new server container on the same volumes ---------------------
+# --- 5. A package with compiled code from the package index ---------------------------------
+
+log "a package with compiled code from the package index"
+# The run proves an installation only when the runtime of the image cannot import the package.
+in_image=$(docker run --rm --entrypoint /opt/alyvix/runtime/bin/python "$runner_image" -I -c \
+    'import importlib.util; print(importlib.util.find_spec("msgpack") is not None)')
+[ "$in_image" = False ] || fail "the runtime of the runner image has msgpack already (find_spec: $in_image)"
+ok "the runtime of the runner image does not have msgpack"
+
+# The steps of docs/packages.md, "What you need" and "Make the list", with uv.
+mkdir "$work/allow-list"
+(
+    cd "$work/allow-list"
+    echo 'msgpack==1.1.2' > requirements.in
+    python3 -m venv allow-list-tools
+    allow-list-tools/bin/python -m pip install pip-tools uv
+    allow-list-tools/bin/uv pip compile --python-version 3.12 requirements.in -o requirements.txt
+    allow-list-tools/bin/uv pip compile --generate-hashes --python-version 3.12 requirements.txt -o allow-list.txt
+)
+cat "$work/allow-list/allow-list.txt"
+expect 200 PUT "$packages_path" --header 'Content-Type: text/plain' --header 'Accept: text/plain' \
+    --data-binary "@$work/allow-list/allow-list.txt" > /dev/null
+# One file for each system and version of Python: many hashes, as for every package with
+# compiled code.
+expect 200 GET "$packages_path" |
+    jq --exit-status '.packages == [.packages[] | select(.name == "msgpack" and .version == "1.1.2" and (.hashes | length) > 1)] and (.packages | length) == 1' > /dev/null ||
+    fail "the allow list that uv wrote is not msgpack 1.1.2 with the hashes of its files"
+ok "the allow list that uv wrote is taken as it is: msgpack 1.1.2 with $(grep --count -- '--hash=sha256:' "$work/allow-list/allow-list.txt") hashes"
+
+# The test case, with the requirements.txt that uv wrote, made by the runtime of the image.
+docker run --rm -i --entrypoint /opt/alyvix/runtime/bin/python "$runner_image" -I - "$(cat "$work/allow-list/requirements.txt")" \
+    < "$here/check/package-testcase.py" > "$work/compiled_package.alyvix"
+package_testcase_id=$(expect 201 POST "/alpha/v1/$tenant/testcases?name=compiled_package" \
+    --header 'Content-Type: application/vnd.alyvix.testcase+zip' --data-binary "@$work/compiled_package.alyvix" |
+    jq --exit-status --raw-output '.id')
+ok "test case with a code node that imports msgpack uploaded ($package_testcase_id)"
+
+if [ "$licensed" = yes ]; then
+    request_id=$(json 202 POST "/alpha/v1/$tenant/testcases/$package_testcase_id/run-now" '{}' | jq --exit-status --raw-output '.request_id')
+    request_ended() {
+        [ "$(request GET "/alpha/v1/$tenant/run-requests/$request_id")" = 200 ] &&
+            jq --exit-status '.state | IN("finished", "not_started", "not_stored")' "$work/body" > /dev/null
+    }
+    wait_until 600 "the run of the test case with the package ended" request_ended
+    jq . "$work/body"
+    jq --exit-status '.state == "finished"' "$work/body" > /dev/null || fail "the run of the test case with the package was not stored as executed"
+    package_run=$(jq --raw-output '.run_id' "$work/body")
+    expect 200 GET "/alpha/v1/$tenant/runs/$package_run" | tee "$work/package-run.json" |
+        jq '{id, trigger, exit, runner_id, error_code, error_message}'
+    jq --exit-status --argjson runner "$runner_id" '.exit == "ok" and .runner_id == $runner' "$work/package-run.json" > /dev/null ||
+        fail "the run of the test case with the package did not end well on $runner_name"
+    ok "the run of the test case with the package ended well on $runner_name"
+    extension=$(expect 200 GET "/alpha/v1/$tenant/runs/$package_run/values" |
+        jq --exit-status --raw-output '.values[] | select(.kind == "output" and .name == "extension") | .value')
+    echo "the compiled module of the run: $extension"
+    [[ "$extension" == /var/lib/alyvix-runner/packages/*.so ]] ||
+        fail "the code node did not load the compiled module of msgpack from the packages of the runner"
+    ok "the code node loaded the compiled module of msgpack from the packages that the runner installed"
+    wheel=$(compose exec -T runner find /var/lib/alyvix-runner/packages -path '*/msgpack-1.1.2.dist-info/WHEEL' -exec cat {} +)
+    echo "$wheel"
+    grep --quiet '^Tag: cp312-cp312-manylinux' <<< "$wheel" || fail "the runner did not install a built file of msgpack for CPython 3.12 on Linux"
+    ok "the runner installed the built file of msgpack for CPython 3.12 on Linux, not one of pure Python"
+fi
+
+# --- 6. A new master key, and a new server container on the same volumes ---------------------
 
 log "new master key and a new server container"
 switch_schedule false
@@ -303,7 +371,7 @@ server_facts=$(facts)
 ok "the new container has the server id of the configuration volume and the same host name"
 wait_until 180 "the runner connected again with its certificate" runner_connected
 if [ "$licensed" = no ]; then
-    log "checks passed, without the scheduled runs: no license was given"
+    log "checks passed, without the runs: no license was given"
     exit 0
 fi
 wait_until 60 "the license still gives the scheduler a seat" seats

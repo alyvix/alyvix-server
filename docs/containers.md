@@ -512,6 +512,8 @@ chart.
 | The browser starts with its sandbox under `runner-seccomp.json` | Tried (the result under the default filter of Docker is printed as a note) |
 | A schedule runs the test case on the runner container; the page is inside the Compose network | Tried, when the license secret is given |
 | The trace of the run and the gauge of its measure reach the collector | Tried, when the license secret is given |
+| A package with compiled code that the runtime of the runner image does not have (`msgpack`) goes on the allow list as `uv pip compile --generate-hashes` writes it from the public package index, with the commands of [docs/packages.md](packages.md); a test case whose code node imports it is uploaded | Tried |
+| That test case runs once on the runner container ("run now"): the runner installs the built file for CPython 3.12 on Linux from the public index by its hashes, and the code node loads the compiled module from the packages of the runner | Tried, when the license secret is given |
 | The license depends on the host name and on `server_id`: a new container on the same volumes keeps the same server id, host name and license | Tried (the license part when the secret is given) |
 | `--new-master-key` with `password_file`, in a one-time container on the volumes of the stopped server; the runs after it read their secrets | Tried |
 | The runner connects again with its certificate after the server is replaced | Tried |
