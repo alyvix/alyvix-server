@@ -94,6 +94,14 @@ starts it without one and logs that. To keep the sandbox, copy
 on every node that may run a runner (usually `/var/lib/kubelet/seccomp/`). This is the default
 `runner.seccompProfile`; a pod whose filter file is missing on its node does not start.
 
+The sandbox also needs user namespaces. On nodes with `kernel.apparmor_restrict_unprivileged_userns
+= 1` (Ubuntu 23.10 and later) a pod gets them only under an AppArmor profile, such as the default
+profile of the container runtime that Kubernetes applies when AppArmor is enabled on the node. A
+pod that runs unconfined (a runtime without AppArmor support, kind, or `appArmorProfile:
+Unconfined`) reports `browser_sandbox: false`, and the log of the runner names the setting. What to
+do on those nodes: wiki page "Install with containers", section "The sandbox of the browser and
+AppArmor".
+
 ## Checking the chart
 
 ```bash

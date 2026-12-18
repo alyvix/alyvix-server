@@ -317,9 +317,11 @@ an `emptyDir` volume on disk, not in memory.
 
 > The workflow `Containers` installs the chart with the commands below in a cluster of one node
 > made with kind (`packaging/container/check/kubernetes.sh`): PostgreSQL with TLS, the server, the
-> license, one runner that enrols and runs a test case with the browser. Other distributions of
-> Kubernetes, other storage classes and more than one node are not tried: try them in a test
-> cluster first.
+> license, one runner that enrols and runs a test case with the browser in its sandbox (with the
+> AppArmor setting of the machine lifted, see
+> [below](#the-sandbox-of-the-browser-and-apparmor)). Other distributions of Kubernetes, other
+> storage classes, AppArmor profiles on the nodes and more than one node are not tried: try them
+> in a test cluster first.
 
 It makes one server Deployment with one replica (strategy `Recreate`), its two volumes, a Service
 `<release>-server` (`<release>-alyvix-server` when the name of the release does not contain
@@ -407,3 +409,25 @@ Steps, with the release name `alyvix` in the namespace `alyvix`:
 
 A runner can never have more than one replica: each runner has one token and one key. To add
 capacity, register a new runner and add one more entry to `runners`.
+
+### The sandbox of the browser and AppArmor
+
+Besides its system call filter, the sandbox of the browser needs user namespaces. On a host or a
+node with the kernel setting `kernel.apparmor_restrict_unprivileged_userns = 1` (Ubuntu 23.10 and
+later) AppArmor gives them only to programs that run under a profile which allows them:
+
+- **Compose and `docker run`**: the runner runs under the default profile of Docker, and the
+  browser starts with its sandbox there (tried by the workflow).
+- **Kubernetes**: when AppArmor is enabled on the node, Kubernetes runs the containers under the
+  default profile of the container runtime (containerd and CRI-O make it like the one of Docker;
+  not tried). A pod that runs **unconfined** cannot make user namespaces: a container runtime
+  without AppArmor support, a cluster whose nodes are themselves containers (kind), or a pod with
+  `appArmorProfile: Unconfined`.
+
+A runner without user namespaces reports `browser_sandbox: false` (see
+[Add a runner](Add-a-runner#step-5-check-the-runner)) and its log names the kernel setting. On
+those nodes either run the runner pods under a profile of the container runtime, or set the kernel
+setting to `0` (`sysctl -w kernel.apparmor_restrict_unprivileged_userns=0`, and a file in
+`/etc/sysctl.d` to keep it), which gives user namespaces to every program of the node. The check
+of the workflow uses kind, where pods run unconfined: it sets `0` on its machine before it makes
+the cluster.

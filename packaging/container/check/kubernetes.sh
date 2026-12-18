@@ -7,7 +7,8 @@
 # written there (release alyvix in the namespace alyvix):
 #
 #  1. A cluster of one node with the filter of the runners in the seccomp folder of its kubelet
-#     (step 6), and the two images loaded into it.
+#     (step 6), and the two images loaded into it. Its pods run without AppArmor, so the
+#     AppArmor restriction of user namespaces is lifted on this machine first (see below).
 #  2. PostgreSQL 18 with TLS in the cluster, which the chart does not hold: its certificate is made
 #     by --db-tls-init in a container with the host name of the database Service, as Compose does.
 #  3. The Secrets of the database, the ConfigMap of the sign-in files, the chart without runners
@@ -81,6 +82,15 @@ ln -s "$repository/packaging" packaging
 # --- 1. The cluster ------------------------------------------------------------------------
 
 log "a cluster with kind"
+# The nodes of kind are containers, so their pods run without AppArmor. With the setting of Ubuntu
+# 23.10 and later, kernel.apparmor_restrict_unprivileged_userns = 1, a program without a profile
+# gets no user namespace and the browser of the runner starts only without its sandbox. Real
+# nodes give the pods the AppArmor profile of the container runtime; here the setting is lifted
+# on this machine instead (wiki: "The sandbox of the browser and AppArmor").
+if [ "$(sysctl --values kernel.apparmor_restrict_unprivileged_userns 2> /dev/null || echo 0)" != 0 ]; then
+    sudo sysctl --write kernel.apparmor_restrict_unprivileged_userns=0 > /dev/null
+    ok "kernel.apparmor_restrict_unprivileged_userns was 1 on this machine: set to 0, as pods in kind run without AppArmor"
+fi
 cat > kind.yaml <<YAML
 kind: Cluster
 apiVersion: kind.x-k8s.io/v1alpha4
@@ -304,19 +314,6 @@ log "the runner pod: enrolment, connection, a run with the browser"
 wait_until 300 "the runner enrolled and connected from its pod" runner_connected
 check_runner_report
 run_with_browser
-if [ "$browser_sandbox" != true ]; then
-    # For the record, not a check: whether the restriction of AppArmor on the user namespaces of
-    # this machine is what keeps the sandbox from starting in the pod.
-    echo "note    kernel.apparmor_restrict_unprivileged_userns: $(sysctl --values kernel.apparmor_restrict_unprivileged_userns 2> /dev/null || echo none)"
-    if ! sudo sysctl --write kernel.apparmor_restrict_unprivileged_userns=0 > /dev/null; then
-        echo "note    the restriction cannot be lifted on this machine"
-    elif kubectl --namespace alyvix exec "deployment/alyvix-runner-$runner_name" -- env HOME=/tmp \
-        /opt/alyvix/runtime/bin/alyvix browsers check; then
-        echo "note    without that restriction the browser starts with its sandbox in the runner pod"
-    else
-        echo "note    without that restriction the browser still does not start with its sandbox in the runner pod"
-    fi
-fi
 check_browser_sandbox
 
 log "all checks passed"

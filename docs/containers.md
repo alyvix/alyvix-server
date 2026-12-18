@@ -389,10 +389,13 @@ filter of Docker (`profiles/seccomp/default.json` of `github.com/moby/profiles`,
 default filter. The new namespaces give no power over the host: they are owned by user 10001, and
 `no-new-privileges` still holds.
 
-On an Ubuntu host from 23.10 on, AppArmor may also restrict unprivileged user namespaces
-(`kernel.apparmor_restrict_unprivileged_userns`). On the Ubuntu 24.04 machines of the workflow
-the sandbox starts with the filter of the runner and does not start with the default filter of
-Docker; another host may differ, and the check script shows it.
+On an Ubuntu host from 23.10 on, AppArmor also restricts unprivileged user namespaces
+(`kernel.apparmor_restrict_unprivileged_userns = 1`) to programs under a profile that allows them.
+A container of Docker runs under the default AppArmor profile of Docker: on the Ubuntu 24.04
+machines of the workflow the sandbox starts with the filter of the runner and does not start with
+the default filter of Docker. A container that runs without AppArmor, as the pods of kind do, gets
+no user namespace there, and the warning of the runner names the setting (wiki page "Install with
+containers", section "The sandbox of the browser and AppArmor").
 
 **What a runner says.** A runner checks once, when it starts, whether the browser starts with its
 sandbox (`alyvix browsers check`, the same start as a run). It writes a warning when the browser
@@ -491,7 +494,13 @@ chart, and the job "Helm chart in a cluster" runs
 [check/kubernetes.sh](../packaging/container/check/kubernetes.sh) with the same images: in a
 cluster of one node made with kind it installs PostgreSQL with TLS and the chart with the commands
 of the wiki page "Install with containers", imports the license, adds one runner and runs a test
-case with the browser on it.
+case with the browser on it. The nodes of kind are containers, so their pods run without AppArmor;
+on the Ubuntu 24.04 machine of the job, where `kernel.apparmor_restrict_unprivileged_userns` is 1,
+the browser of such a pod gets no user namespace and starts only without its sandbox. The script
+therefore sets that kernel setting to 0 on the machine before it makes the cluster, and then
+requires the sandbox. What real nodes need is on the wiki page "Install with containers",
+section "The sandbox of the browser and AppArmor"; AppArmor profiles on Kubernetes nodes are not
+tried.
 
 | Point | State |
 | --- | --- |
@@ -529,6 +538,7 @@ case with the browser on it.
 | Docker secrets other than a file of the host (Swarm, external secrets) | **Not tried** |
 | The Helm chart in a cluster of one node made with kind, with the commands of the wiki: password Secret `0400` with no `fsGroup`, the init container that copies `mapping.json` and the key, `--license-request` and `--import-license` in the server pod, the runner with the filter on the node enrols, connects and runs a test case with the browser | Tried |
 | The Helm chart in other distributions of Kubernetes, with other storage classes or more than one node | **Not tried** |
+| The sandbox of the browser in a runner pod under the AppArmor profile of the container runtime of a node with `kernel.apparmor_restrict_unprivileged_userns = 1` | **Not tried**: the pods of kind run without AppArmor, so the check sets the kernel setting to 0 |
 | The orchestrator as a Windows service with `password_file` | **Not tried** here (not a container topic) |
 | Publishing the images to a registry | Not done: the workflow publishes nothing |
 
