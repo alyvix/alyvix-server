@@ -2581,7 +2581,7 @@ refuses its token.
 1. Install the executable as `/usr/lib/alyvix/server/alyvix-server`,
    [alyvix-runner.service](../packaging/linux/alyvix-runner.service) in
    `/etc/systemd/system`, and [sysusers.d/alyvix.conf](../packaging/linux/sysusers.d/alyvix.conf)
-   in `/etc/sysusers.d`, then `systemd-sysusers` (it creates the user `alyvix-runner`).
+   in `/etc/sysusers.d` (make the folder when it is missing, as on Ubuntu 24.04), then `systemd-sysusers` (it creates the user `alyvix-runner`).
 2. Install the runtime with its browsers in a folder that only root can change, for example
    `/opt/alyvix-runtime`.
 3. Write `/etc/alyvix/runner.json` (owner root, not writable by others) and `/etc/alyvix/ca.crt`,

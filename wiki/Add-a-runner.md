@@ -203,7 +203,7 @@ with no capability, `NoNewPrivileges`, its own `/tmp`, a read-only system except
 
    ```bash
    install -D -m 0755 alyvix-server /usr/lib/alyvix/server/alyvix-server
-   install -m 0644 packaging/linux/sysusers.d/alyvix.conf /etc/sysusers.d/alyvix.conf
+   install -D -m 0644 packaging/linux/sysusers.d/alyvix.conf /etc/sysusers.d/alyvix.conf
    install -m 0644 packaging/linux/alyvix-runner.service /etc/systemd/system/
    systemd-sysusers
    systemctl daemon-reload

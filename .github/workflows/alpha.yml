@@ -225,13 +225,15 @@ jobs:
           $config = "$env:ProgramData\Alyvix"
 
           # The host name of the license, for the orchestrator only (see the comment of the job).
-          $hostName = @('_CLUSTER_NETWORK_HOSTNAME_=alyvix-server', '_CLUSTER_NETWORK_NAME_=ALYVIX-SERVER')
+          # gethostname gives this value as it is, in the same case; the license is made for the
+          # name in lower case. (_CLUSTER_NETWORK_HOSTNAME_ does not change what gethostname gives.)
+          $hostName = @('_CLUSTER_NETWORK_NAME_=alyvix-server')
           foreach ($pair in $hostName) { $name, $value = $pair -split '=', 2; Set-Item "Env:$name" $value }
           $seen = pwsh -NoProfile -Command '[System.Net.Dns]::GetHostName()'
           foreach ($pair in $hostName) { Remove-Item "Env:$(($pair -split '=', 2)[0])" }
           "The name that a process with these variables gets: $seen; the name of the machine: $([System.Net.Dns]::GetHostName())"
           # The enrolment and the browser of the runner need no license: they are still checked.
-          if ($seen -ne 'alyvix-server') { "::warning::Windows does not give the host name alyvix-server to a process with the variables of a cluster resource: the license of the check cannot give a seat here" }
+          if ($seen -cne 'alyvix-server') { "::warning::Windows does not give the host name alyvix-server to a process with the variables of a cluster resource: the license of the check cannot give a seat here" }
 
           # PostgreSQL with TLS (wiki: Install on Windows, step 1), as the user of the job. It
           # starts with a restricted token, so the key must be readable by the user itself.
@@ -263,6 +265,15 @@ jobs:
           Copy-Item "$license\var\lib\alyvix\license\license.txt" "$config\license\license.txt"
           New-Item -Force HKLM:\Software\Alyvix | Out-Null
           Set-ItemProperty HKLM:\Software\Alyvix -Name server_id -Value (Get-Content -Raw "$license\etc\alyvix\server_id").Trim()
+          # What the server itself computes with these variables: it installs the license only when
+          # the license was made for its host name and server id, and else names both instance codes.
+          foreach ($pair in $hostName) { $name, $value = $pair -split '=', 2; Set-Item "Env:$name" $value }
+          $PSNativeCommandUseErrorActionPreference = $false
+          & $exe --import-license "$license\var\lib\alyvix\license\license.txt"
+          $imported = $LASTEXITCODE
+          $PSNativeCommandUseErrorActionPreference = $true
+          foreach ($pair in $hostName) { Remove-Item "Env:$(($pair -split '=', 2)[0])" }
+          if ($imported -ne 0) { "::warning::The server refuses the license of the check with the host name of these variables (above): no run can get a seat here" }
           & $exe --configure 'system.test_case_path=C:\AlyvixTestCases' `
             server.database.host=127.0.0.1 server.database.port=54329 server.database.username=alyvix "server.database.password=$password" `
             "server.database.ssl_root_cert=$tls\root.crt" server.port=8443 server.log_level=debug alpha.enabled=true alpha.runner.listen=127.0.0.1:7444
@@ -346,8 +357,8 @@ jobs:
           sudo install -D -m 0755 alyvix-server/target/debug/alyvix-server /usr/lib/alyvix/server/alyvix-server
           sudo install -D -m 0644 alyvix-server/alyvix_client/alyvix_client.py /usr/lib/alyvix/alyvix_client/alyvix_client.py
           sudo ln -s /usr/lib/alyvix/server/alyvix-server /usr/bin/alyvix-server
-          sudo install -m 0644 alyvix-server/packaging/linux/sysusers.d/alyvix.conf /etc/sysusers.d/alyvix.conf
-          sudo install -m 0644 alyvix-server/packaging/linux/tmpfiles.d/alyvix.conf /etc/tmpfiles.d/alyvix.conf
+          sudo install -D -m 0644 alyvix-server/packaging/linux/sysusers.d/alyvix.conf /etc/sysusers.d/alyvix.conf
+          sudo install -D -m 0644 alyvix-server/packaging/linux/tmpfiles.d/alyvix.conf /etc/tmpfiles.d/alyvix.conf
           sudo install -m 0644 alyvix-server/packaging/linux/alyvix-orchestrator.service alyvix-server/packaging/linux/alyvix-web-server.service \
             alyvix-server/packaging/linux/alyvix-runner.service /etc/systemd/system/
           sudo systemd-sysusers
@@ -365,6 +376,10 @@ jobs:
           sudo install -D -m 0600 "$license/var/lib/alyvix/certs/local/private.key" /var/lib/alyvix/certs/local/private.key
           sudo install -m 0644 "$license/var/lib/alyvix/certs/local/public.pem" /var/lib/alyvix/certs/local/public.pem
           sudo install -D -m 0644 "$license/var/lib/alyvix/license/license.txt" /var/lib/alyvix/license/license.txt
+          # What the server itself computes: it installs the license only when the license was made
+          # for its host name and server id, and else names both instance codes.
+          sudo alyvix-server --import-license "$license/var/lib/alyvix/license/license.txt" ||
+            echo "::warning::The server refuses the license of the check on this machine (above): no run can get a seat here"
 
           # PostgreSQL with TLS (step 2), as the user of the job, and config.json (step 6).
           pgbin=$(find /usr/lib/postgresql -mindepth 2 -maxdepth 2 -name bin -type d | sort -V | tail -n 1)

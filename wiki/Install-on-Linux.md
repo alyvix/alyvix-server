@@ -196,11 +196,12 @@ echo 'PLAYWRIGHT_BROWSERS_PATH=/opt/alyvix4/ms-playwright' >> /etc/environment
    ln -s /usr/lib/alyvix/server/alyvix-server /usr/bin/alyvix-server
    ```
 
-2. The users, the folders and the units, from `packaging/linux` of the repository:
+2. The users, the folders and the units, from `packaging/linux` of the repository (`-D` makes
+   `/etc/sysusers.d` and `/etc/tmpfiles.d`, which some systems, Ubuntu 24.04 among them, do not have):
 
    ```bash
-   install -m 0644 packaging/linux/sysusers.d/alyvix.conf /etc/sysusers.d/alyvix.conf
-   install -m 0644 packaging/linux/tmpfiles.d/alyvix.conf /etc/tmpfiles.d/alyvix.conf
+   install -D -m 0644 packaging/linux/sysusers.d/alyvix.conf /etc/sysusers.d/alyvix.conf
+   install -D -m 0644 packaging/linux/tmpfiles.d/alyvix.conf /etc/tmpfiles.d/alyvix.conf
    install -m 0644 packaging/linux/alyvix-orchestrator.service packaging/linux/alyvix-web-server.service /etc/systemd/system/
    systemd-sysusers
    systemd-tmpfiles --create /etc/tmpfiles.d/alyvix.conf
