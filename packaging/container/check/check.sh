@@ -297,7 +297,8 @@ fi
 log "a package with compiled code from the package index"
 # The run proves an installation only when the runtime of the image cannot import the package.
 in_image=$(docker run --rm --entrypoint /opt/alyvix/runtime/bin/python "$runner_image" -I -c \
-    'import importlib.util; print(importlib.util.find_spec("msgpack") is not None)')
+    'import importlib.util; print(importlib.util.find_spec("msgpack") is not None)') ||
+    fail "the runtime of the runner image could not be asked for msgpack"
 [ "$in_image" = False ] || fail "the runtime of the runner image has msgpack already (find_spec: $in_image)"
 ok "the runtime of the runner image does not have msgpack"
 
@@ -323,7 +324,8 @@ ok "the allow list that uv wrote is taken as it is: msgpack 1.1.2 with $(grep --
 
 # The test case, with the requirements.txt that uv wrote, made by the runtime of the image.
 docker run --rm -i --entrypoint /opt/alyvix/runtime/bin/python "$runner_image" -I - "$(cat "$work/allow-list/requirements.txt")" \
-    < "$here/check/package-testcase.py" > "$work/compiled_package.alyvix"
+    < "$here/check/package-testcase.py" > "$work/compiled_package.alyvix" ||
+    fail "the runtime of the runner image did not write the test case"
 package_testcase_id=$(expect 201 POST "/alpha/v1/$tenant/testcases?name=compiled_package" \
     --header 'Content-Type: application/vnd.alyvix.testcase+zip' --data-binary "@$work/compiled_package.alyvix" |
     jq --exit-status --raw-output '.id')
@@ -345,7 +347,7 @@ if [ "$licensed" = yes ]; then
         fail "the run of the test case with the package did not end well on $runner_name"
     ok "the run of the test case with the package ended well on $runner_name"
     extension=$(expect 200 GET "/alpha/v1/$tenant/runs/$package_run/values" |
-        jq --exit-status --raw-output '.values[] | select(.kind == "output" and .name == "extension") | .value')
+        jq --raw-output '.values[] | select(.kind == "output" and .name == "extension") | .value')
     echo "the compiled module of the run: $extension"
     [[ "$extension" == /var/lib/alyvix-runner/packages/*.so ]] ||
         fail "the code node did not load the compiled module of msgpack from the packages of the runner"
