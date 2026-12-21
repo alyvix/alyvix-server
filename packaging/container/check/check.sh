@@ -335,6 +335,7 @@ grep --extended-regexp '^(Uid|CapPrm|CapEff|CapBnd|CapAmb|NoNewPrivs|Seccomp):' 
 echo "listening $(awk '$4 == "0A" && $2 !~ /^0B00007F:/ {print $2}' /proc/net/tcp /proc/net/tcp6 | tr '\n' ' ')"
 echo "state $(stat --format '%U %a' /var/lib/alyvix-runner)"
 echo "identity $(stat --format '%U %a' /var/lib/alyvix-runner/identity.json)"
+echo "tmp $(awk '$2 == "/tmp" {print $4}' /proc/mounts)"
 case ",$(awk '$2 == "/" {print $4}' /proc/mounts)," in
     *,ro,*) echo "root_file_system read-only" ;;
     *) echo "root_file_system writable" ;;
@@ -356,6 +357,11 @@ ok "the root file system of the runner is read-only"
 [ "$(runner_fact state)" = "alyvix-runner 700" ] && [ "$(runner_fact identity)" = "alyvix-runner 600" ] ||
     fail "the state of the runner is $(runner_fact state), its key file $(runner_fact identity)"
 ok "the key and the certificate of the runner are in its volume, for its user only"
+limits=$(docker inspect --format '{{.HostConfig.PidsLimit}} {{.HostConfig.Memory}} {{.HostConfig.MemorySwap}}' "$(compose ps --quiet runner)")
+[ "$limits" = "2048 4294967296 4294967296" ] ||
+    fail "the runner container has the limits $limits (processes, memory, memory with swap), not 2048 4294967296 4294967296"
+[[ ",$(runner_fact tmp)," == *,size=2097152k,* ]] || fail "the /tmp of the runner is not limited to 2 GiB: $(runner_fact tmp)"
+ok "the runner container has its limits: 2048 processes and threads, 4 GiB of memory and no swap, 2 GiB of /tmp"
 
 # runner_connects HOST PORT: the exit code of connect_probe (common.sh) in the runner container.
 runner_connects() { compose exec -T runner /opt/alyvix/runtime/bin/python -I -c "$connect_probe" "$1" "$2"; }

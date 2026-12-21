@@ -79,6 +79,12 @@ start.
 - **Runners.** User 10001, no capability, no privilege escalation, a read-only root file system,
   no listening port, and no database address in their settings. `fsGroup: 10001` makes the state
   volume writable for the runner, with `fsGroupChangePolicy: OnRootMismatch`.
+- **Runner limits.** `runner.resources` (default: request 0.5 CPU and 1 GiB, limit 4 CPUs and
+  4 GiB) and a size for `/tmp` (`runner.tmpSize`, 2 GiB) and for `/dev/shm` (`runner.shmSize`),
+  so that the code of one run cannot take the node. Count about 1 GiB of memory for each slot.
+  The number of processes of a pod is the `podPidsLimit` of the kubelet: set it on the nodes of
+  the runners. The defaults and what a user sees at a limit are in `docs/containers.md`, "Limits
+  of a runner".
 - **No service account token** is mounted in any pod.
 
 ## The network

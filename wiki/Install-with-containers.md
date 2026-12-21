@@ -41,7 +41,8 @@ You need Docker with Compose on a Linux host, `curl`, and a copy of the folder
    [APIs and sign-in](APIs-and-sign-in#make-your-own-administrator-token). Without them every
    request gets 401.
 3. **Read `images.env`** and change what you need: the names of the images, the browsers of the
-   runner (`chromium`, `firefox`, `webkit`), more Python packages, the folder of the host files
+   runner (`chromium`, `firefox`, `webkit`), more Python packages, the memory of the runner
+   (`RUNNER_MEMORY`, default `4g`: about 1 GiB for each slot), the folder of the host files
    (default `/srv/alyvix`). Every value has a comment. The defaults work as they are.
 4. **Build the images.**
 
@@ -183,7 +184,8 @@ Compose refuses to start any service while one of the three is not set. Create t
 the runner empty at first, and fill them later.
 
 Optional variables: `ALYVIX_SERVER_IMAGE`, `ALYVIX_RUNNER_IMAGE` (default `alyvix-server:latest`
-and `alyvix-runner:latest`) and `ALYVIX_LOG_LEVEL` (default `error`).
+and `alyvix-runner:latest`), `ALYVIX_LOG_LEVEL` (default `error`) and `ALYVIX_RUNNER_MEMORY`
+(the memory of the runner, default `4g`).
 
 ### First start, step by step
 
@@ -285,6 +287,11 @@ the measures to your monitoring, add a channel:
   in memory, and the system call filter `runner-seccomp.json`. The filter is the default filter of
   Docker plus one rule that lets the browser build its sandbox. Without it the browser starts
   without its sandbox, and the runner says `browser_sandbox: false`.
+- **Limits of the runner:** 4 GiB of memory (`RUNNER_MEMORY`) and no swap, 2048 processes and
+  threads, a `/tmp` of 2 GiB, for all its slots together. A run that goes over the memory fails
+  and the other runs go on. Count about 1 GiB for each slot; `docs/containers.md`, section
+  "Limits of a runner", says how the defaults were chosen, how to raise them and what a user
+  sees at a limit.
 - **Network:** the database is on a network of its own, which only the server joins. The runner
   still reaches everything the host reaches, the metadata service of a cloud machine
   (`169.254.169.254`) included: on a cloud machine, block that address for the containers in
@@ -345,7 +352,9 @@ file into the container.
 ## Kubernetes with Helm
 
 The chart `packaging/helm/alyvix` applies the same rules as Compose, but the `/tmp` of a runner is
-an `emptyDir` volume on disk, not in memory.
+an `emptyDir` volume on disk, not in memory (`runner.tmpSize`, 2 GiB). The limits of a runner pod
+are `runner.resources` (by default 4 GiB of memory and 4 CPUs); its number of processes is the
+`podPidsLimit` of the kubelet, a setting of your nodes.
 
 > The workflow `Containers` installs the chart with the commands below in a cluster of one node
 > made with kind (`packaging/container/check/kubernetes.sh`): PostgreSQL with TLS, the server, the

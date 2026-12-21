@@ -64,13 +64,26 @@ runner:
   seccompProfile:
     type: Localhost
     localhostProfile: alyvix/runner-seccomp.json
-  # The shared memory of the browser.
+  # The shared memory of the browser. It is memory of the pod: it counts in the memory limit.
   shmSize: 1Gi
+  # /tmp: the folders of the runs and the downloads of the installer of the Python packages. A
+  # pod that writes more is evicted.
+  tmpSize: 2Gi
   # The key and the certificate of the runner, and the Python packages of the test cases.
   persistence:
     size: 2Gi
     storageClass: ""
-  resources: {}
+  # The whole runner, its runs included, so that a test case cannot take the node: about 1Gi of
+  # memory for each slot with a browser, so the default holds three slots. Raise the memory
+  # limit by 1Gi for each slot more. A run over the memory limit fails and the others go on. The
+  # number of processes of a pod is a setting of the kubelet (podPidsLimit).
+  resources:
+    requests:
+      cpu: 500m
+      memory: 1Gi
+    limits:
+      cpu: "4"
+      memory: 4Gi
 
 # NetworkPolicies around the pods of the release (templates/network-policy.yaml). They take
 # effect only with a network plugin that enforces NetworkPolicies. The code of a test case in a

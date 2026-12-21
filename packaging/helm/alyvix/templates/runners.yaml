@@ -117,7 +117,8 @@ spec:
                       path: alyvix_authority
                       mode: 0444
         - name: tmp
-          emptyDir: {}
+          emptyDir:
+            sizeLimit: {{ $runner.tmpSize }}
         - name: shm
           emptyDir:
             medium: Memory

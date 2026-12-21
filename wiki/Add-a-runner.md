@@ -196,7 +196,10 @@ certificate).
 
 The unit `alyvix-runner.service` runs `alyvix-server --runner` as the system user `alyvix-runner`,
 with no capability, `NoNewPrivileges`, its own `/tmp`, a read-only system except
-`/var/lib/alyvix-runner` (mode `0700`), and `UMask=0077`. It restarts 5 seconds after a failure.
+`/var/lib/alyvix-runner` (mode `0700`), `UMask=0077`, and limits for all its runs together:
+2048 processes and threads, 4 GiB of memory, no swap (see
+[The settings of a runner](#the-settings-of-a-runner)). It restarts 5 seconds
+after a failure.
 
 1. Install the executable, the user and the unit (on a server of shape 1 installed by hand only the
    unit is new; the `.deb` and `.rpm` packages already have all three, so skip this step there):
@@ -338,9 +341,19 @@ can be overridden by a variable `ALYVIX_RUNNER_<KEY>` (for example
 | `max_report_mb` | 64 | A larger report is not sent |
 
 On Windows a run is a job object with these limits, and every process of the run ends with it.
-On Linux a run is a process group, and the runner sets no limit of processes or memory: set them
-for the whole service with a drop-in (`systemctl edit alyvix-runner`, then `TasksMax=` and
-`MemoryMax=`), or with the limits of the container.
+On Linux a run is a process group, and the runner sets no limit for one run. The limits are for
+the whole runner, all its slots together: the unit sets `TasksMax=2048`, `MemoryMax=4G` and no
+swap, and the container its own limits (see [Install with containers](Install-with-containers)).
+Count about 1 GiB of memory for each slot. To raise them for the unit:
+
+```bash
+sudo systemctl edit alyvix-runner    # then, under [Service]: MemoryMax=8G and TasksMax=4096
+sudo systemctl restart alyvix-runner
+```
+
+When the memory is full, the kernel ends the largest process, nearly always the browser of one
+run: that run fails, and the others go on. When the processes are at the limit, the run that
+starts one more fails.
 
 ## Change, renew, remove
 

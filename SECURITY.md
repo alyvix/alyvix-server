@@ -779,7 +779,9 @@ The package installs:
   `/var/log/alyvix/webserver`, `Requires=` and `After=alyvix-orchestrator.service`;
 - `alyvix-runner.service`, for a runner on its own host: `User=alyvix-runner`, an empty
   `CapabilityBoundingSet`, `NoNewPrivileges`, `PrivateTmp`, `ProtectSystem=strict` with only
-  `/var/lib/alyvix-runner` writable (`StateDirectory`, `0700`), `UMask=0077`. `RestrictNamespaces`
+  `/var/lib/alyvix-runner` writable (`StateDirectory`, `0700`), `UMask=0077`, and limits for the
+  whole runner: `TasksMax=2048`, `MemoryMax=4G`, `MemorySwapMax=0`, `OOMPolicy=continue` (a
+  process that the kernel ends for memory fails its run, not the runner). `RestrictNamespaces`
   and a system call filter are left out: the browser builds its sandbox with user namespaces;
 - `sysusers.d/alyvix.conf`: the system users `alyvix-web` and `alyvix-runner` (no login, no home);
 - `tmpfiles.d/alyvix.conf`: the folders and their owners;
@@ -990,8 +992,10 @@ volume is protected and backed up like the master key it holds.
   starts it and an environment of its own. On Windows it is inside a job object with limits,
   which nothing it starts can leave. On Linux it is a process group: a process that leaves the
   group on purpose is not killed with the run, and the processes and the memory of one run are
-  not limited, so a runner on Linux belongs in a container or in a service with limits of its
-  own. An account for each tenant is not built yet. Runs on the machine of the server are off for this reason
+  not limited one by one. The files that ship limit the whole runner instead (the unit
+  `alyvix-runner.service`: `TasksMax`, `MemoryMax`, no swap; `compose.yaml`: `pids_limit`,
+  `mem_limit`, the size of `/tmp`; the Helm chart: `runner.resources`, the size of `/tmp`), so
+  one run can take what the other runs of the same runner need, but not the machine. An account for each tenant is not built yet. Runs on the machine of the server are off for this reason
   (`local_slots` is 0). **On a runner the code of a test case can read what the account of the
   runner can read, and this includes the key and the certificate of the runner**
   (`identity.json` in its state folder). A program that holds them can connect to the

@@ -75,6 +75,7 @@ AUTHORITY_FILE=$authority_file
 RUNNER_TOKEN_FILE=$token_file
 ALYVIX_SERVER_IMAGE=$SERVER_IMAGE
 ALYVIX_RUNNER_IMAGE=$RUNNER_IMAGE
+ALYVIX_RUNNER_MEMORY=$RUNNER_MEMORY
 ENV
 
 # --- Database and server -----------------------------------------------------------------------

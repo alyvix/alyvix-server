@@ -25,6 +25,15 @@ PrivateTmp=yes
 UMask=0077
 # The browser of the test cases builds its sandbox with user namespaces. RestrictNamespaces takes
 # them away, as a SystemCallFilter without clone and unshare would, so neither is set here.
+# Limits of the whole runner, its runs included, so that a test case cannot take the machine:
+# about 1 GiB of memory and 300 processes and threads for each slot with a browser; these hold
+# three slots. Raise them with a drop-in (systemctl edit alyvix-runner) for more slots. No swap:
+# a run over the limit ends instead of slowing the machine down. The kernel then ends the largest
+# process, usually the browser of a run: that run fails, the runner and the other runs go on.
+TasksMax=2048
+MemoryMax=4G
+MemorySwapMax=0
+OOMPolicy=continue
 Restart=on-failure
 RestartSec=5
 

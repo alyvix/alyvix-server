@@ -53,6 +53,7 @@ value:
 | `SERVER_IMAGE`, `RUNNER_IMAGE` | The names and tags of the two images | build, start |
 | `BROWSERS` | The browsers of the runner image: `chromium` (needed), `firefox`, `webkit` | build |
 | `EXTRA_PYTHON_PACKAGES` | More Python packages in the runtime of the runner image, as pip writes them | build |
+| `RUNNER_MEMORY` | The memory of the runner container, `4g` by default (see [Limits of a runner](#limits-of-a-runner)) | start |
 | `HOST_FILES_DIR` | The folder of the host for the database password, the authority certificate and the token of the runner (default `/srv/alyvix`) | start |
 | `MAPPING_FILE`, `JWT_PUBLIC_KEY_FILE` | The role mapping and the public key of the signed tokens | start |
 
@@ -297,7 +298,9 @@ missing, so create the two files of the runner empty before the first start, and
 later (a bind mount keeps the file, not its name).
 
 Optional variables: `ALYVIX_SERVER_IMAGE` and `ALYVIX_RUNNER_IMAGE` (the images, default
-`alyvix-server:latest` and `alyvix-runner:latest`), `ALYVIX_LOG_LEVEL` (default `error`).
+`alyvix-server:latest` and `alyvix-runner:latest`), `ALYVIX_LOG_LEVEL` (default `error`),
+`ALYVIX_RUNNER_MEMORY` (the memory of the runner, default `4g`; `start.sh` writes it from
+`RUNNER_MEMORY` of `images.env`).
 
 ## First start, step by step
 
@@ -410,6 +413,45 @@ no capability at all: the change of user drops them, and `setpriv --no-new-privs
 **Runner.** User 10001, `cap_drop: [ALL]` and nothing added, `no-new-privileges`, a read-only root
 file system, `/tmp` as a `tmpfs` for the folders of the runs. It has no listening port and holds
 no database address: it dials the runner endpoint of the server, and the pages of the test cases.
+
+## Limits of a runner
+
+The code of a test case runs in a runner and is not trusted. One run must not take the memory,
+the processes or the disk of the machine. The limits hold for the whole runner (all its slots
+together), because the runner gives each run a process group, not a container of its own.
+
+| Limit | Compose (`compose.yaml`) | Helm chart (`values.yaml`) | Linux service (`alyvix-runner.service`) |
+| --- | --- | --- | --- |
+| Memory | `mem_limit`, 4 GiB (`RUNNER_MEMORY` of `images.env`) | `runner.resources.limits.memory`, 4 GiB; request 1 GiB | `MemoryMax=4G` |
+| Swap | none (`memswap_limit` equal to the memory) | none (Kubernetes gives no swap by default) | `MemorySwapMax=0` |
+| Processes and threads | `pids_limit: 2048` | the `podPidsLimit` of the kubelet (a setting of the cluster) | `TasksMax=2048` |
+| CPU | none | `runner.resources.limits.cpu`, 4; request 0.5 | none |
+| `/tmp` (the folders of the runs) | 2 GiB `tmpfs`, counted in the memory | `runner.tmpSize`, 2 GiB | the private `/tmp` of the service, on the disk of the machine |
+
+**How the defaults were chosen.** One slot runs Chromium and the runtime: about 1 GiB at most for
+an ordinary web page, and about 300 processes and threads. 4 GiB holds three slots with the
+shared memory of the browsers and some files in `/tmp`; 2048 tasks hold about six slots and still
+stop a process that forks without end. Without swap, a run that takes too much memory ends at once
+instead of making every other run slow.
+
+**How to raise them.** A runner with more slots, or with heavy pages, needs more: count about
+1 GiB for each slot.
+
+- Compose: `RUNNER_MEMORY=8g` in `images.env`, then `sudo ./start.sh`. For more processes or a
+  larger `/tmp`, change `pids_limit` or the `size` of `/tmp` in `compose.yaml`.
+- Helm: `runner.resources.limits.memory`, `runner.tmpSize` and `runner.shmSize` in your values.
+- Linux service: `sudo systemctl edit alyvix-runner`, then for example `[Service]`,
+  `MemoryMax=8G` and `TasksMax=4096`, and `sudo systemctl restart alyvix-runner`.
+
+**What a user sees.** When the memory is full, the kernel ends the largest process of the runner,
+which is nearly always the browser of one run: that run fails, the other runs go on (the unit
+sets `OOMPolicy=continue` so that systemd does not stop the whole runner for it). If the kernel
+ends the runner itself, the container or the unit starts it again, and the runs it had are stored as failed with the code `runner_lost`. When the processes are at
+the limit, a new process or thread cannot start and the run that asks for it fails. When `/tmp`
+is full, the run that writes fails with "No space left on device" in its log; in Kubernetes the
+kubelet evicts a runner pod whose `/tmp` grows over `runner.tmpSize`, so all its runs end with
+`runner_lost` and the Deployment starts a new pod. A run that fails
+for one of these reasons again and again is the sign to raise the limit.
 
 ## The network of the runners
 
@@ -641,6 +683,7 @@ tried.
 | The runner enrols with its one-time token and connects; it reports its runtime, the capability `browser`, the browser engine `browser:chromium`, and a browser that starts with its sandbox (`browser_sandbox`) | Tried |
 | The runner runs as 10001 with no capability, `no-new-privileges`, a system call filter, a read-only root, no listening port; its key is in its volume, mode `0600` | Tried |
 | The runner container reaches `server:7444` and not the database, neither by the name `postgres` nor at the address of its container | Tried |
+| The runner container has its limits: 2048 processes, 4 GiB of memory, no swap, a `/tmp` of 2 GiB | Tried (the settings; a run that reaches a limit is not tried) |
 | The wheel built on Ubuntu 24.04 loads its native module in the image | Tried |
 | The browser starts with its sandbox under `runner-seccomp.json` | Tried (the result under the default filter of Docker is printed as a note) |
 | A schedule runs the test case on the runner container; the page is inside the Compose network | Tried, when the license secret is given |

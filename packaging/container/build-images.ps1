@@ -15,7 +15,7 @@ Set-StrictMode -Version Latest
 $here = $PSScriptRoot
 $envFile = Join-Path $here 'images.env'
 $keys = 'SERVER_PACKAGE', 'RUNTIME_WHEEL', 'SERVER_IMAGE', 'RUNNER_IMAGE', 'BROWSERS', 'EXTRA_PYTHON_PACKAGES',
-    'HOST_FILES_DIR', 'MAPPING_FILE', 'JWT_PUBLIC_KEY_FILE'
+    'HOST_FILES_DIR', 'MAPPING_FILE', 'JWT_PUBLIC_KEY_FILE', 'RUNNER_MEMORY'
 
 function Stop-Build([string] $message) {
     [Console]::Error.WriteLine("Error: $message")

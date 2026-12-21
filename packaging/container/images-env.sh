@@ -12,7 +12,7 @@ fail() {
 
 # Every key of images.env, each set as a shell variable of the same name.
 IMAGES_ENV_KEYS=(SERVER_PACKAGE RUNTIME_WHEEL SERVER_IMAGE RUNNER_IMAGE BROWSERS EXTRA_PYTHON_PACKAGES
-    HOST_FILES_DIR MAPPING_FILE JWT_PUBLIC_KEY_FILE)
+    HOST_FILES_DIR MAPPING_FILE JWT_PUBLIC_KEY_FILE RUNNER_MEMORY)
 
 # Letters, digits and . _ / + -; "*" and "?" too where a value may match many files.
 PATH_PATTERN='^[A-Za-z0-9._/+-]+$'
@@ -82,6 +82,8 @@ read_images_env() {
         [[ "${!key}" =~ $PATH_PATTERN ]] ||
             fail "$key in $file must name a file, with letters, digits, . _ / + - only."
     done
+    [[ "$RUNNER_MEMORY" =~ ^[1-9][0-9]*[mg]$ ]] ||
+        fail "RUNNER_MEMORY in $file must be a number followed by m or g, for example 4g."
 }
 
 # absolute PATH: PATH as it is when it starts with "/", else taken from the folder of images.env.

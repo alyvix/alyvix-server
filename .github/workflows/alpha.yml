@@ -500,6 +500,10 @@ jobs:
           test "$(stat --format=%U "/proc/$pid")" = alyvix-runner
           grep -E '^CapEff:\s+0+$' "/proc/$pid/status"
           grep -E '^NoNewPrivs:\s+1$' "/proc/$pid/status"
+          # The limits of the whole runner: 2048 processes and threads, 4 GiB, no swap.
+          limits=$(for property in TasksMax MemoryMax MemorySwapMax; do systemctl show --property=$property --value alyvix-runner; done | xargs)
+          echo "TasksMax, MemoryMax and MemorySwapMax of the runner: $limits"
+          test "$limits" = "2048 4294967296 0"
 
       - name: Enrolment, connection, a run with the browser on the service runner, and a test case that no place can run
         env:

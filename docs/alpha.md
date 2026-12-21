@@ -2628,9 +2628,11 @@ system that is read-only (`ProtectSystem=strict`) except `/var/lib/alyvix-runner
 (`StateDirectory`, mode `0700`), and `UMask=0077`. It is restarted 5 seconds after a failure.
 `RestrictNamespaces` and a system call
 filter are not set: the sandbox of the browser is built with user namespaces. A run on Linux is
-a process group without limits of processes or memory (see "Limits and open items" of
-`SECURITY.md`); `TasksMax=` and `MemoryMax=` in a drop-in of the unit set limits for the whole
-service.
+a process group without limits of its own (see "Limits and open items" of `SECURITY.md`); the
+unit limits the whole service, all its runs together: `TasksMax=2048`, `MemoryMax=4G`,
+`MemorySwapMax=0`, and `OOMPolicy=continue`, so that a process that the kernel ends for memory
+fails its run and not the runner. Count about 1 GiB for each slot; raise the limits in a drop-in
+(`systemctl edit alyvix-runner`).
 
 **Checked by the workflow `Alpha`** (job `runner-service`, on hosted machines). The server is
 installed on the same machine as the wiki says (PostgreSQL with TLS, the orchestrator and the web
@@ -2646,7 +2648,8 @@ administrator in the API.
   log file; a stop with exit code 0 within 60 seconds; the removal.
 - Linux: `systemd-analyze verify` on the unit; the AppArmor profile `alyvix-browsers` installed and
   loaded with the commands of the wiki (Ubuntu 24.04 restricts user namespaces); the unit running
-  as `alyvix-runner` with no effective capability and `NoNewPrivs`; a stop with the result
+  as `alyvix-runner` with no effective capability and `NoNewPrivs`; its limits (`TasksMax`,
+  `MemoryMax`, `MemorySwapMax`) as the unit sets them; a stop with the result
   `success` and no restart.
 - Both: the runner is created in the API, enrols with the one-time token from its file, connects,
   and reports its runtime, Chromium and `browser_sandbox`; one run of a test case that opens a
@@ -2654,7 +2657,8 @@ administrator in the API.
   on that runner with Chromium and ends well; the job fails unless the runner reports a browser
   that starts with its sandbox.
 
-**Not checked:** a stop during a run; the options of the unit with a browser other than Chromium.
+**Not checked:** a stop during a run; the options of the unit with a browser other than Chromium;
+a run that reaches a limit of the unit.
 
 ### Python packages on a runner
 

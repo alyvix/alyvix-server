@@ -119,7 +119,8 @@ processes of the others, and keep the homes of the agent accounts at mode `0700`
 - A test case that is compromised can read and change the other test cases of its own tenant, and
   stop or capture its own desktop. It cannot reach other tenants, the store or the database.
 - An attacker inside the web server can do, while there, what the API lets an administrator do.
-- On Linux a run is a process group without limits of processes or memory (see
+- On Linux a run is a process group without limits of its own: the limits of processes and
+  memory are for the whole runner, all its runs together (see
   [Add a runner](Add-a-runner#the-settings-of-a-runner)).
 - The server runs no new test case on its own machine: runs need an account for each tenant, which
   does not exist yet.
