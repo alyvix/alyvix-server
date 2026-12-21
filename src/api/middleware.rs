@@ -220,7 +220,7 @@ pub async fn deprecated_versions(request: Request, next: Next) -> Response {
 fn is_public(method: &Method, path: &str) -> bool {
     method == Method::OPTIONS
         || path.starts_with("/v6/apidocs")
-        || path.ends_with("/openapi.json")
+        || path == "/v6/openapi.json"
         || path.starts_with("/static/")
         // A client must learn how to sign in before it has a token.
         || (method == Method::GET && path.strip_prefix(ALPHA_PREFIX) == Some("/sign-in"))
@@ -305,6 +305,9 @@ mod tests {
     #[test]
     fn only_the_way_to_sign_in_of_the_new_api_takes_no_token() {
         assert!(is_public(&Method::GET, "/alpha/v1/sign-in"));
+        assert!(is_public(&Method::GET, "/v6/openapi.json"));
+        // A name at the end of a path opens nothing.
+        assert!(!is_public(&Method::PUT, "/alpha/v1/ours/files/openapi.json"));
         for (method, path) in [(Method::POST, "/alpha/v1/sign-in"), (Method::GET, "/alpha/v1/sign-in/x"), (Method::GET, "/alpha/v1/ours/sign-in"), (Method::GET, "/v6/sign-in"), (Method::GET, "/alpha/v1/server")] {
             assert!(!is_public(&method, path), "{method} {path}");
         }
