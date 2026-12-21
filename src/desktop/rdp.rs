@@ -21,8 +21,7 @@ use tokio::sync::oneshot;
 /// Worker did: some RDP stacks refuse a loopback client on `127.0.0.1`.
 pub const LOCAL_HOST: &str = "127.0.0.2";
 const OUTPUT_CAPACITY: usize = 64;
-/// The port of xrdp.
-#[cfg(unix)]
+/// The port of xrdp and of the Remote Desktop Services.
 const RDP_PORT: u16 = 3389;
 /// The accounts of people start here; the accounts of the system are below.
 #[cfg(unix)]
@@ -139,6 +138,38 @@ impl RdpTarget {
         }
         Ok(())
     }
+
+    /// Network Level Authentication answers a program that listens on the port with a proof
+    /// made from the password (an NTLM response), which can be attacked off line. Next to the
+    /// Remote Desktop Services nobody else can listen on the port, but every user can while
+    /// they are stopped. So the local connection starts only when every listener is a service
+    /// of Windows (the system, the local service or the network service account).
+    #[cfg(windows)]
+    fn refuse_foreign_listener(&self) -> Result<()> {
+        const SERVICE_ACCOUNTS: [&str; 3] = ["S-1-5-18", "S-1-5-19", "S-1-5-20"];
+
+        if self.host != LOCAL_HOST {
+            return Ok(());
+        }
+        let address: std::net::Ipv4Addr = LOCAL_HOST.parse().context("invalid local RDP address")?;
+        let listeners = crate::platform::peer::listeners(address, RDP_PORT).with_context(|| {
+            format!("the program that listens on port {RDP_PORT} cannot be checked (only an administrator can see it)")
+        })?;
+        if listeners.is_empty() {
+            anyhow::bail!(
+                "nothing listens on port {RDP_PORT} of this machine: start the Remote Desktop Services (Start-Service TermService)"
+            );
+        }
+        if let Some(other) = listeners.iter().find(|peer| !SERVICE_ACCOUNTS.contains(&peer.account.0.as_str())) {
+            anyhow::bail!(
+                "the program that listens on port {RDP_PORT} ({}) runs as {}, not as a service of Windows, so the password \
+                 of the account is not sent to it: stop that program and start the Remote Desktop Services",
+                other.image.display(),
+                crate::platform::identity::account_name(&other.account)
+            );
+        }
+        Ok(())
+    }
 }
 
 /// The active keyboard layout identifier (KLID) of this process.
@@ -169,7 +200,6 @@ impl RdpConnection {
     pub fn start(target: &RdpTarget) -> Result<Self> {
         let config = target.headless_config()?;
         let account = target.account();
-        #[cfg(unix)]
         let target = target.clone();
         let (output, mut events) = output_channel(OUTPUT_CAPACITY);
         let client = RdpClient::new(config, output).with_desktop_updates();
@@ -179,8 +209,7 @@ impl RdpConnection {
             .name(format!("rdp {account}"))
             .spawn(move || {
                 let _done = done_sender;
-                // Read here: this thread may wait for the files of the kernel.
-                #[cfg(unix)]
+                // Checked here, off the async runtime: reading the listeners of the port blocks.
                 if let Err(err) = target.refuse_foreign_listener() {
                     tracing::error!(class_name = "RdpConnection", "No connection for {account}: {err:#}");
                     return;

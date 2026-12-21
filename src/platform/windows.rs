@@ -104,6 +104,23 @@ pub fn write_installer_values(values: &[(&str, String)]) -> Result<()> {
     Ok(())
 }
 
+/// The mark that the orchestrator has closed the data folders once (see
+/// `orchestrator::permissions::refuse_foreign_items`). Only an administrator can write under
+/// `HKLM\SOFTWARE`, and who wipes a machine deletes this key with the data folder.
+const SERVER_KEY: &str = r"SOFTWARE\Alyvix\Server";
+const CLOSED_VALUE: &str = "DataFolderClosed";
+
+/// Whether the orchestrator has closed the data folders once and given what they hold to the
+/// Administrators.
+pub fn data_folder_closed() -> bool {
+    super::detect::registry_text(SERVER_KEY, CLOSED_VALUE).is_some_and(|value| value == "1")
+}
+
+/// Leaves the mark of [`data_folder_closed`].
+pub fn mark_data_folder_closed() -> Result<()> {
+    create_key(SERVER_KEY)?.set_text(SERVER_KEY, CLOSED_VALUE, "1")
+}
+
 /// A key of `HKLM` opened by this module, closed when dropped.
 struct OpenKey(HKEY);
 

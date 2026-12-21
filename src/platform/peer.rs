@@ -48,6 +48,12 @@ pub fn listener_uids(address: std::net::Ipv4Addr, port: u16) -> Vec<u32> {
     imp::listener_uids(&imp::rows(), address, port)
 }
 
+/// The processes of the sockets that listen on `port` of `address` or of every address.
+#[cfg(windows)]
+pub fn listeners(address: std::net::Ipv4Addr, port: u16) -> Result<Vec<Peer>> {
+    imp::listeners(u32::from_ne_bytes(address.octets()), port)
+}
+
 /// The file to hash to check the executable of `peer`.
 pub fn executable_to_hash(peer: &Peer) -> PathBuf {
     #[cfg(unix)]
@@ -206,6 +212,31 @@ mod imp {
             owner = Some(account);
         }
         Ok(owner)
+    }
+
+    /// `address` as `GetExtendedTcpTable` writes it.
+    pub fn listeners(address: u32, listen_port: u16) -> Result<Vec<Peer>> {
+        tcp_rows(TCP_TABLE_OWNER_PID_LISTENER)?
+            .into_iter()
+            .filter(|row| port(row.dwLocalPort) == listen_port && (row.dwLocalAddr == address || row.dwLocalAddr == 0))
+            .map(|row| describe(row.dwOwningPid))
+            .collect()
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use std::net::{Ipv4Addr, TcpListener};
+
+        #[test]
+        fn the_process_that_listens_on_an_address_is_found() {
+            let address = Ipv4Addr::new(127, 0, 0, 2);
+            let listener = TcpListener::bind((address, 0)).unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let found = super::super::listeners(address, port).unwrap();
+            assert_eq!(found.iter().map(|peer| peer.pid).collect::<Vec<_>>(), [std::process::id()]);
+            // Another address of the loopback does not reach it.
+            assert!(super::super::listeners(Ipv4Addr::new(127, 0, 0, 3), port).unwrap().is_empty());
+        }
     }
 }
 

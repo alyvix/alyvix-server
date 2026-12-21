@@ -6,31 +6,36 @@
 //!
 //! - Before the pages: propose the answers (`DetectSettings`), check a page (`ValidatePage`),
 //!   choose a folder or a file (`BrowseFolder`, `BrowseFile`).
-//! - With the rights of the administrator: stop and start the services, and run the installed
-//!   `alyvix-server.exe` with `--install-service`, `--configure -` and `--uninstall-service`.
-//!   The answers reach `--configure` on its standard input, so a password is never part of a
-//!   command line.
+//! - With the rights of the administrator: check the program folder (`CheckProgramFolder`),
+//!   stop and start the services, and run the installed `alyvix-server.exe` with
+//!   `--install-service`, `--configure -` and `--uninstall-service`. The answers reach
+//!   `--configure` on its standard input, so a password is never part of a command line.
 //!
-//! The installer writes no configuration itself: `--configure` is the only writer.
+//! The installer writes no configuration itself: `--configure` is the only writer, and an
+//! installation that is undone removes a `config.json` that it made (`RemoveConfiguration`).
 #![cfg(windows)]
 
 mod browse;
 // The same code proposes the answers of `alyvix-server --setup`.
 #[path = "../../../../src/platform/detect.rs"]
 mod detect;
+// The same rule as the server's check of its data folder.
+#[path = "../../../../src/platform/ownership.rs"]
+mod ownership;
 mod services;
 mod session;
 
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::os::windows::process::CommandExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{ERROR_INSTALL_FAILURE, ERROR_SUCCESS};
 use windows::Win32::System::ApplicationInstallationAndServicing::MSIHANDLE;
 
+use ownership::Foreign;
 use session::{ACTION_DATA, Session};
 
 /// Where the installer keeps the folder and the role it installed with.
@@ -109,7 +114,9 @@ fn action(handle: MSIHANDLE, run: fn(&Session) -> Result<(), String>) -> u32 {
 
 /// Proposes the answers that were not given on the command line.
 ///
-/// - The folder and the role: the ones of the installed version.
+/// - The folder and the role: the ones of the installed version. A change, a repair and a
+///   removal always take the folder of the installed version, also when the command line names
+///   another one: their elevated part runs the program of that folder as the system.
 /// - A machine whose server has a configuration: its current values, so that an installation
 ///   that changes nothing writes nothing.
 /// - A new machine (no `config.json`), with pages: the values that an earlier installation left,
@@ -132,11 +139,10 @@ pub extern "system" fn DetectSettings(handle: MSIHANDLE) -> u32 {
         }
         // Windows Installer does not remember a folder that was chosen: without this, a new
         // version, a change and a removal would look for the program in the default folder.
-        if session.property("INSTALLFOLDER").is_empty() {
-            let folder = installed("InstallFolder");
-            if !folder.is_empty() {
-                session.set_property("INSTALLFOLDER", &folder);
-            }
+        let folder = installed("InstallFolder");
+        let maintenance = !session.property("Installed").is_empty();
+        if !folder.is_empty() && (maintenance || session.property("INSTALLFOLDER").is_empty()) {
+            session.set_property("INSTALLFOLDER", &folder);
         }
         let configured = has_configuration();
         let known = configured && saved("SERVER_PORT").is_some();
@@ -174,10 +180,15 @@ pub extern "system" fn DetectSettings(handle: MSIHANDLE) -> u32 {
     })
 }
 
+/// Where the configuration of a server is.
+fn configuration_file() -> Option<PathBuf> {
+    std::env::var_os("ProgramData").map(|folder| Path::new(&folder).join(r"Alyvix\config.json"))
+}
+
 /// True when the machine has the configuration of a server. Every user can see that the file
 /// is there; only the administrators can read it.
 fn has_configuration() -> bool {
-    std::env::var_os("ProgramData").is_some_and(|folder| Path::new(&folder).join(r"Alyvix\config.json").is_file())
+    configuration_file().is_some_and(|file| file.is_file())
 }
 
 /// The value that the server left for a setting the last time it read or wrote its configuration.
@@ -301,6 +312,15 @@ pub extern "system" fn PrepareActions(handle: MSIHANDLE) -> u32 {
         for name in ["AlyvixInstallService", "AlyvixUninstallService"] {
             session.set_property(name, &executable);
         }
+        // Before anything is stopped or copied, and again once Windows Installer has closed the
+        // folder: what came in meanwhile stays out too.
+        let folder = session.property("INSTALLFOLDER");
+        for name in ["AlyvixCheckProgramFolder", "AlyvixCheckClosedFolder"] {
+            session.set_property(name, &folder);
+        }
+        // An installation that is undone removes the configuration only when it made it.
+        let made = if first { configuration_file().map(|file| file.display().to_string()) } else { None };
+        session.set_property("AlyvixRollbackConfigure", &made.unwrap_or_default());
         let server = [services::ORCHESTRATOR, services::WEB_SERVER];
         let were: Vec<(&str, (bool, bool))> =
             server.into_iter().chain([services::RUNNER]).map(|name| (name, services::installed_and_running(name))).collect();
@@ -344,6 +364,67 @@ fn answers(property: &dyn Fn(&str) -> String, current: &dyn Fn(&str) -> Option<S
 // ---------------------------------------------------------------------------------------------
 // The elevated part
 // ---------------------------------------------------------------------------------------------
+
+/// Refuses a program folder that holds a link, or an item of an account other than the system,
+/// the Windows installer and the Administrators. The services and the steps below run as the
+/// system from this folder, and Windows loads a DLL from the folder of a program before the
+/// program starts: a folder made beforehand by another user, or a file that such a user put in
+/// it, would run as the system. Given nothing, it does nothing.
+#[unsafe(no_mangle)]
+pub extern "system" fn CheckProgramFolder(handle: MSIHANDLE) -> u32 {
+    action(handle, |session| {
+        let folder = session.property(ACTION_DATA);
+        if folder.is_empty() {
+            return Ok(());
+        }
+        match ownership::find_foreign(vec![PathBuf::from(&folder)], &[]) {
+            Ok(None) => Ok(()),
+            Ok(Some(foreign)) => Err(refusal(&folder, &foreign)),
+            Err(error) => Err(format!(
+                "The program folder {folder} could not be checked: {error}. Nothing was changed. Run the installer again \
+                 from an account of the Administrators, or choose another folder."
+            )),
+        }
+    })
+}
+
+/// What the administrator reads when the program folder is refused.
+fn refusal(folder: &str, foreign: &Foreign) -> String {
+    let (what, item) = match foreign {
+        Foreign::Link(item) => ("is a link".to_owned(), item),
+        Foreign::Owner(item, owner) => (
+            format!("belongs to {}, not to the system or to the Administrators", ownership::account_name(owner)),
+            item,
+        ),
+    };
+    format!(
+        "{} {what}. The services of Alyvix Server run as the system from {folder}, so everything in it must belong to the \
+         Administrators: another account could have put a program or a DLL there. Nothing was changed. Delete {} if you \
+         do not know it, or install into another folder (a new folder under Program Files is safe), then run the \
+         installer again.",
+        item.display(),
+        item.display()
+    )
+}
+
+/// Removes the `config.json` that an installation which is undone wrote: it holds the password
+/// of the database in clear until the orchestrator first starts. Given nothing (the file was
+/// there before), it does nothing.
+#[unsafe(no_mangle)]
+pub extern "system" fn RemoveConfiguration(handle: MSIHANDLE) -> u32 {
+    action(handle, |session| {
+        let file = session.property(ACTION_DATA);
+        if file.is_empty() {
+            return Ok(());
+        }
+        match std::fs::remove_file(&file) {
+            Ok(()) => session.log(&format!("Removed {file}, which this installation wrote.")),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => session.log(&format!("{file} could not be removed: {error}. It holds the password of the database: delete it.")),
+        }
+        Ok(())
+    })
+}
 
 /// Stops the services before their program is replaced or removed.
 #[unsafe(no_mangle)]
@@ -513,7 +594,18 @@ fn run_server(session: &Session, executable: &str, arguments: &[&str], input: &s
 
 #[cfg(test)]
 mod tests {
-    use super::{answers, page_error};
+    use std::path::PathBuf;
+
+    use super::{Foreign, answers, page_error, refusal};
+
+    #[test]
+    fn a_refused_program_folder_names_the_item_and_what_to_do() {
+        let planted = PathBuf::from(r"C:\Alyvix\server\version.dll");
+        let message = refusal(r"C:\Alyvix\", &Foreign::Owner(planted.clone(), "S-1-5-32-545".to_owned()));
+        assert!(message.starts_with(r"C:\Alyvix\server\version.dll belongs to BUILTIN\Users"), "{message}");
+        assert!(message.contains("Nothing was changed. Delete C:\\Alyvix\\server\\version.dll"), "{message}");
+        assert!(refusal(r"C:\Alyvix\", &Foreign::Link(planted)).contains("version.dll is a link"));
+    }
 
     fn given<'a>(values: &'a [(&'a str, &'a str)]) -> impl Fn(&str) -> String + 'a {
         move |name| values.iter().find(|(property, _)| *property == name).map_or(String::new(), |(_, value)| (*value).to_owned())

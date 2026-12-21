@@ -60,9 +60,10 @@ pub fn hex(bytes: &[u8]) -> String {
 }
 
 #[cfg(windows)]
+pub use super::ownership::{ADMINISTRATORS_SID, OwnedSid, SYSTEM_SID, sid_to_string};
+#[cfg(windows)]
 pub use windows_impl::{
-    ADMINISTRATORS_SID, SYSTEM_SID, TRUSTED_INSTALLER_SID, USERS_SID, account_name, current_process_is_admin,
-    agent_account, is_full_administrator, runner_service_account, web_server_account,
+    USERS_SID, account_name, agent_account, current_process_is_admin, runner_service_account, web_server_account,
 };
 #[cfg(unix)]
 pub use unix_impl::{agent_account, current_process_is_admin, web_server_account};
@@ -76,67 +77,14 @@ pub struct NotForAgents;
 mod windows_impl {
     use anyhow::{Context, Result, bail};
     use sha1::{Digest, Sha1};
-    use windows::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, HLOCAL, LUID, LocalFree};
-    use windows::Win32::Security::Authorization::{
-        AUTHZ_CLIENT_CONTEXT_HANDLE, AUTHZ_RESOURCE_MANAGER_HANDLE, AUTHZ_RM_FLAG_NO_AUDIT, AuthzContextInfoGroupsSids,
-        AuthzFreeContext, AuthzFreeResourceManager, AuthzGetInformationFromContext, AuthzInitializeContextFromSid,
-        AuthzInitializeResourceManager, ConvertSidToStringSidW, ConvertStringSidToSidW,
-    };
-    use windows::Win32::Security::{
-        CheckTokenMembership, EqualSid, LookupAccountNameW, LookupAccountSidW, PSID, SID_NAME_USE, SidTypeUser,
-        TOKEN_GROUPS,
-    };
+    use windows::Win32::Foundation::ERROR_INSUFFICIENT_BUFFER;
+    use windows::Win32::Security::{CheckTokenMembership, LookupAccountNameW, PSID, SID_NAME_USE, SidTypeUser};
     use windows::core::{HSTRING, PCWSTR, PWSTR};
 
     use super::{AccountId, NotForAgents, RUNNER_SERVICE_NAME, WEB_SERVICE_NAME};
+    use crate::platform::ownership::{self, ADMINISTRATORS_SID, OwnedSid, sid_to_string};
 
-    pub const SYSTEM_SID: &str = "S-1-5-18";
-    pub const ADMINISTRATORS_SID: &str = "S-1-5-32-544";
     pub const USERS_SID: &str = "S-1-5-32-545";
-    /// `NT SERVICE\TrustedInstaller`, the installer of Windows: it owns what is under
-    /// `Program Files` and the files of Windows.
-    pub const TRUSTED_INSTALLER_SID: &str = "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464";
-
-    /// A SID allocated by `ConvertStringSidToSidW`, freed on drop.
-    pub struct OwnedSid(PSID);
-
-    impl OwnedSid {
-        pub fn parse(sid: &str) -> Result<Self> {
-            let mut psid = PSID::default();
-            // SAFETY: the input is a valid wide string; the output is freed by Drop.
-            unsafe { ConvertStringSidToSidW(&HSTRING::from(sid), &raw mut psid) }
-                .with_context(|| format!("invalid SID {sid}"))?;
-            Ok(Self(psid))
-        }
-
-        pub fn as_psid(&self) -> PSID {
-            self.0
-        }
-    }
-
-    impl Drop for OwnedSid {
-        fn drop(&mut self) {
-            // SAFETY: allocated by ConvertStringSidToSidW with LocalAlloc, freed once.
-            unsafe {
-                let _ = LocalFree(Some(HLOCAL(self.0.0)));
-            }
-        }
-    }
-
-    /// The SID of `psid` as a string.
-    ///
-    /// # Safety
-    /// `psid` must point to a valid SID.
-    pub unsafe fn sid_to_string(psid: PSID) -> Result<String> {
-        let mut text = PWSTR::null();
-        // SAFETY: guaranteed by the caller; the output is freed below.
-        unsafe {
-            ConvertSidToStringSidW(psid, &raw mut text).context("ConvertSidToStringSidW failed")?;
-            let value = text.to_string();
-            let _ = LocalFree(Some(HLOCAL(text.0.cast())));
-            Ok(value?)
-        }
-    }
 
     /// The account of an agent: a user of this machine or of its domain.
     ///
@@ -200,34 +148,9 @@ mod windows_impl {
         Ok((AccountId(unsafe { sid_to_string(PSID(sid.as_mut_ptr().cast()))? }), use_kind))
     }
 
-    /// `DOMAIN\name` of a SID, for messages. Falls back to the SID itself.
+    /// `DOMAIN\name` of an account, for messages. Falls back to the SID itself.
     pub fn account_name(account: &AccountId) -> String {
-        let Ok(sid) = OwnedSid::parse(&account.0) else {
-            return account.0.clone();
-        };
-        let mut name = vec![0u16; 256];
-        let mut domain = vec![0u16; 256];
-        let mut name_size = name.len() as u32;
-        let mut domain_size = domain.len() as u32;
-        let mut use_kind = SID_NAME_USE::default();
-        // SAFETY: both buffers are writable and their sizes are passed along.
-        let found = unsafe {
-            LookupAccountSidW(
-                PCWSTR::null(),
-                sid.as_psid(),
-                Some(PWSTR(name.as_mut_ptr())),
-                &raw mut name_size,
-                Some(PWSTR(domain.as_mut_ptr())),
-                &raw mut domain_size,
-                &raw mut use_kind,
-            )
-        };
-        if found.is_err() {
-            return account.0.clone();
-        }
-        let name = String::from_utf16_lossy(&name[..name_size as usize]);
-        let domain = String::from_utf16_lossy(&domain[..domain_size as usize]);
-        if domain.is_empty() { name } else { format!("{domain}\\{name}") }
+        ownership::account_name(&account.0)
     }
 
     /// The SID of `NT SERVICE\<name>`: S-1-5-80 followed by the SHA-1 of the upper-case service
@@ -265,80 +188,10 @@ mod windows_impl {
         unsafe { CheckTokenMembership(None, admins.as_psid(), &raw mut member) }.is_ok() && member.as_bool()
     }
 
-    /// `SE_GROUP_ENABLED`: the group counts when access is granted.
-    const GROUP_ENABLED: u32 = 0x4;
-
-    /// The settings of User Account Control.
-    const UAC_KEY: &str = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System";
-
-    /// True when `account` is the Administrators group, or a member of it whose programs all
-    /// run with the rights of an administrator.
-    ///
-    /// With User Account Control an administrator also runs programs without those rights (a
-    /// browser, a mail client), and what belongs to the account is open to them: there only
-    /// what belongs to the group is safe, and that is what an elevated program creates.
-    /// Without it (`EnableLUA` 0), and for the built-in Administrator (unless
-    /// `FilterAdministratorToken` is 1), what an administrator creates belongs to the account,
-    /// and no program of the account runs with less. A group inside a group counts. An account
-    /// that the system cannot look up (it was deleted, or its domain does not answer) is not
-    /// one.
-    pub fn is_full_administrator(account: &AccountId) -> bool {
-        if account.0 == ADMINISTRATORS_SID {
-            return true;
-        }
-        let setting = |name: &str| crate::platform::detect::registry_number(UAC_KEY, name);
-        let built_in = account.0.starts_with("S-1-5-21-") && account.0.ends_with("-500");
-        let filtered = setting("EnableLUA") != Some(0) && !(built_in && setting("FilterAdministratorToken") != Some(1));
-        !filtered && member_of_administrators(account).unwrap_or(false)
-    }
-
-    fn member_of_administrators(account: &AccountId) -> Result<bool> {
-        let sid = OwnedSid::parse(&account.0)?;
-        let administrators = OwnedSid::parse(ADMINISTRATORS_SID)?;
-        let mut manager = AUTHZ_RESOURCE_MANAGER_HANDLE::default();
-        // SAFETY: no callbacks and no name; the handle is freed below.
-        unsafe { AuthzInitializeResourceManager(AUTHZ_RM_FLAG_NO_AUDIT.0, None, None, None, PCWSTR::null(), &raw mut manager) }
-            .context("AuthzInitializeResourceManager failed")?;
-        let mut context = AUTHZ_CLIENT_CONTEXT_HANDLE::default();
-        let found = (|| {
-            // SAFETY: a valid SID and resource manager; the context is freed below.
-            unsafe { AuthzInitializeContextFromSid(0, sid.as_psid(), manager, None, LUID::default(), None, &raw mut context) }
-                .context("the groups of the account cannot be read")?;
-            let mut needed = 0u32;
-            // SAFETY: no buffer: the call only says how many bytes the groups take.
-            let _ = unsafe { AuthzGetInformationFromContext(context, AuthzContextInfoGroupsSids, 0, &raw mut needed, std::ptr::null_mut()) };
-            // Eight-byte items, so that the structure in the buffer is aligned.
-            let mut buffer = vec![0u64; (needed as usize).div_ceil(8)];
-            anyhow::ensure!(!buffer.is_empty(), "the account has no groups");
-            let length = (buffer.len() * 8) as u32;
-            // SAFETY: the buffer is `length` bytes long and lives until the end of this closure.
-            unsafe { AuthzGetInformationFromContext(context, AuthzContextInfoGroupsSids, length, &raw mut needed, buffer.as_mut_ptr().cast()) }
-                .context("the groups of the account cannot be read")?;
-            // SAFETY: the call filled the buffer with a TOKEN_GROUPS that holds `GroupCount`
-            // entries, and their SIDs point into the same buffer.
-            Ok(unsafe {
-                let groups = &*buffer.as_ptr().cast::<TOKEN_GROUPS>();
-                std::slice::from_raw_parts(groups.Groups.as_ptr(), groups.GroupCount as usize)
-                    .iter()
-                    .any(|group| group.Attributes & GROUP_ENABLED != 0 && EqualSid(group.Sid, administrators.as_psid()).is_ok())
-            })
-        })();
-        // SAFETY: both were made above and are freed once; a context that was not made is null.
-        unsafe {
-            if !context.0.is_null() {
-                let _ = AuthzFreeContext(context);
-            }
-            let _ = AuthzFreeResourceManager(manager);
-        }
-        found
-    }
-
     #[cfg(test)]
     mod tests {
-        use super::{
-            AccountId, NotForAgents, SYSTEM_SID, TRUSTED_INSTALLER_SID, USERS_SID, account_name, agent_account,
-            is_full_administrator, member_of_administrators, runner_service_account, virtual_account_sid,
-        };
+        use super::{AccountId, NotForAgents, USERS_SID, account_name, agent_account, runner_service_account, virtual_account_sid};
+        use crate::platform::ownership::{SYSTEM_SID, TRUSTED_INSTALLER_SID};
 
         #[test]
         fn only_a_user_is_the_account_of_an_agent() {
@@ -351,21 +204,6 @@ mod windows_impl {
             // The user who runs the tests.
             let me = std::env::var("USERNAME").unwrap();
             assert!(agent_account("", &me).unwrap().0.starts_with("S-1-5-21-"), "{me}");
-        }
-
-        #[test]
-        fn the_members_of_the_administrators_are_found_and_nobody_else() {
-            // The system account is a member.
-            assert!(member_of_administrators(&AccountId("S-1-5-18".to_owned())).unwrap());
-            // The Users group and the local service account are not.
-            for other in ["S-1-5-32-545", "S-1-5-19"] {
-                assert!(!member_of_administrators(&AccountId(other.to_owned())).unwrap(), "{other}");
-            }
-            assert!(is_full_administrator(&AccountId("S-1-5-32-544".to_owned())));
-            // Whatever User Account Control is set to: no member, and an account that does not exist.
-            for other in ["S-1-5-32-545", "S-1-5-19", "S-1-5-21-1-2-3-1234"] {
-                assert!(!is_full_administrator(&AccountId(other.to_owned())), "{other}");
-            }
         }
 
         #[test]
@@ -452,5 +290,3 @@ mod unix_impl {
 
 #[cfg(unix)]
 pub use unix_impl::account_name;
-#[cfg(windows)]
-pub use windows_impl::{OwnedSid, sid_to_string};

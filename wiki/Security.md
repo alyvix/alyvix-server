@@ -31,7 +31,7 @@ password, its own client certificate and its HTTPS key.
 | Web server, agents | Orchestrator `127.0.0.1:7443` | TLS with the internal authority; the caller is identified by the operating system, and on Windows it also shows a secret that only its account can read; loopback only |
 | Orchestrator, web server | Agent | TLS; the agent asks for a client certificate of the internal authority; the caller accepts only the certificate that the agent registered |
 | Runner | Runner endpoint | TLS 1.3; enrolment with a one-time token, then a client certificate of 30 days, renewed by itself |
-| Orchestrator | Desktops | RDP to `127.0.0.2`. Windows: Network Level Authentication only, so the password goes only to a server that already knows it. Linux: TLS, and only when the program that listens on port 3389 belongs to the system |
+| Orchestrator | Desktops | RDP to `127.0.0.2`. Windows: Network Level Authentication only, so the password goes only to a server that already knows it, and only when every program that listens on port 3389 runs as a service account of Windows. Linux: TLS, and only when the program that listens on port 3389 belongs to the system |
 | Orchestrator, web server | PostgreSQL | TLS with `verify-full` |
 | Orchestrator | NATS | TLS required, client certificate of the channel |
 | Orchestrator | OpenTelemetry | HTTPS with the CA and the authorization header of the channel. An endpoint written with `http://` is used as written, with a warning in the log: the header and the tenant secret then travel in clear |

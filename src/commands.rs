@@ -76,8 +76,15 @@ fn database_password(settings: &Settings, store: &SecretStore) -> Result<SecretS
     }
 }
 
+/// Before the first start of the orchestrator the key pair of the license is made here, so its
+/// folder is checked and closed first, as the orchestrator does it.
 fn license_service() -> Result<(Paths, LicenseService)> {
     let paths = Paths::resolve()?;
+    #[cfg(windows)]
+    permissions::refuse_foreign_items(&paths)?;
+    let keys = paths.cert_local_dir();
+    platform::files::create_dir_closed(&keys)?;
+    platform::acl::private(&keys).with_context(|| format!("protect {}", keys.display()))?;
     platform::ensure_server_id(&paths)?;
     let license = LicenseService::new(&paths);
     Ok((paths, license))
@@ -317,7 +324,7 @@ mod windows_services {
 
     use super::require_admin;
     use crate::alpha::runner::RunnerSettings;
-    use crate::desktop::logon_task::delete_task;
+    use crate::desktop::logon_task::{delete_agent_tasks, delete_task};
     use crate::platform::acl::others_who_can_change;
     use crate::platform::identity::{self, ORCHESTRATOR_SERVICE_NAME, RUNNER_SERVICE_NAME, WEB_SERVICE_NAME};
     use crate::platform::{Paths, acl};
@@ -578,6 +585,11 @@ mod windows_services {
             if stop_and_delete(&manager, name)? {
                 println!("Removed the service {name}.");
             }
+        }
+        // After the orchestrator, which would make them again: without it a task would go on
+        // starting the agent from the program folder at every logon of its account.
+        for task in delete_agent_tasks().context("remove the logon tasks of the agents")? {
+            println!("Removed the logon task {task}.");
         }
         Ok(())
     }

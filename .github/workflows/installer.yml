@@ -20,7 +20,7 @@ name: Windows installer
 
 on:
   push:
-    branches: [main]
+    branches: [main, "ci/installer**"]
   workflow_dispatch:
 
 permissions:
