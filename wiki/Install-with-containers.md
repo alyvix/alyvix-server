@@ -139,10 +139,12 @@ flowchart LR
     admin["Administrator<br/>(curl, browser)"]
     subgraph host["Docker host"]
         files["Files of the host:<br/>DB_PASSWORD_FILE, AUTHORITY_FILE, RUNNER_TOKEN_FILE"]
-        subgraph network["Compose network"]
-            init["pg-tls-init<br/>runs once"]
+        init["pg-tls-init<br/>runs once, no network"]
+        subgraph database["Network database (internal)"]
             postgres["postgres<br/>PostgreSQL 18, TLS only"]
-            subgraph server["server (alyvix-server image)"]
+        end
+        subgraph network["Network default"]
+            subgraph server["server (alyvix-server image), on both networks"]
                 orch["orchestrator<br/>root, six capabilities"]
                 web["web server<br/>alyvix-web"]
             end
@@ -163,8 +165,9 @@ flowchart LR
 ```
 
 _The services of `compose.yaml`. Only port 8443 of the web server is published, and only on the
-loopback address of the host. The runner endpoint (7444) and PostgreSQL stay inside the Compose
-network. Dotted lines are mounted files._
+loopback address of the host. The runner endpoint (7444) stays inside the default network.
+PostgreSQL is on the internal network `database`, which only the server joins besides it: the
+runner cannot reach the database. Dotted lines are mounted files._
 
 ### The files of the host
 
@@ -279,6 +282,11 @@ the measures to your monitoring, add a channel:
   in memory, and the system call filter `runner-seccomp.json`. The filter is the default filter of
   Docker plus one rule that lets the browser build its sandbox. Without it the browser starts
   without its sandbox, and the runner says `browser_sandbox: false`.
+- **Network:** the database is on a network of its own, which only the server joins. The runner
+  still reaches everything the host reaches, the metadata service of a cloud machine
+  (`169.254.169.254`) included: on a cloud machine, block that address for the containers in
+  the firewall of the host (chain `DOCKER-USER`), as `docs/containers.md` explains, section "The
+  network of the runners".
 - **Do not mount `config.json` read-only:** the orchestrator sets its owner and mode at every
   start.
 
@@ -328,6 +336,14 @@ It makes one server Deployment with one replica (strategy `Recreate`), its two v
 `alyvix`) with port 8443 (HTTPS) and port 7444 (runners), and one Deployment with one
 replica and one volume for **each runner** of the list `runners`. PostgreSQL is not part of the
 chart: bring your own, with TLS and a certificate that names `server.database.host`.
+
+It also makes two NetworkPolicies (`networkPolicy.enabled`, on by default; they need a network
+plugin that enforces NetworkPolicies). Only the runner pods of the release reach the runner
+endpoint of the server. A runner pod reaches DNS, the runner endpoint and every address except
+`networkPolicy.runnerBlockedRanges`: by default the link-local ranges, where the metadata
+service of a cloud node answers. **Add to that list the ranges of the pods and of the Services
+of your cluster and the address of your database**, unless a test case must reach them; the
+README of the chart (`packaging/helm/alyvix/README.md`, "The network") shows how.
 
 No value of the chart holds a secret. You create these first:
 

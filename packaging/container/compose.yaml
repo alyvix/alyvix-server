@@ -35,6 +35,8 @@ services:
       POSTGRES_PASSWORD_FILE: /run/secrets/alyvix_db_password
     secrets:
       - alyvix_db_password
+    # Only on the network of the database: the code of a test case in the runner cannot reach it.
+    networks: [database]
     command:
       - -c
       - ssl=on
@@ -71,6 +73,8 @@ services:
     depends_on:
       postgres:
         condition: service_healthy
+    # The database, and the default network of the runner, the channels and the clients.
+    networks: [default, database]
     environment:
       ALYVIX_SERVER__PORT: "8443"
       ALYVIX_SERVER__LOG_LEVEL: ${ALYVIX_LOG_LEVEL:-error}
@@ -115,6 +119,12 @@ services:
     volumes:
       # The key and the certificate of the runner, and the Python packages of the test cases.
       - runner-state:/var/lib/alyvix-runner
+
+networks:
+  # PostgreSQL and the server only. Internal: no route out of it, and Docker keeps the other
+  # networks out. Every other service is on the default network.
+  database:
+    internal: true
 
 volumes:
   pgtls:

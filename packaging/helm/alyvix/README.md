@@ -21,6 +21,7 @@ other storage classes and more than one node are not tried.
   `/etc/alyvix` (configuration) and `/var/lib/alyvix` (state).
 - One Service for the server, with port 8443 (HTTPS) and port 7444 (the runner endpoint).
 - For **each entry of `runners`**: one Deployment with **one replica** and its own volume.
+- Two NetworkPolicies, unless `networkPolicy.enabled` is `false` (see "The network" below).
 
 ### Why one workload for each runner
 
@@ -76,9 +77,39 @@ start.
   and with `allowPrivilegeEscalation: false`. The web server runs as `alyvix-web` with no
   capability. Never give the pod the process namespace of the node (`hostPID`).
 - **Runners.** User 10001, no capability, no privilege escalation, a read-only root file system,
-  no listening port and no database address. `fsGroup: 10001` makes the state volume writable for
-  the runner, with `fsGroupChangePolicy: OnRootMismatch`.
+  no listening port, and no database address in their settings. `fsGroup: 10001` makes the state
+  volume writable for the runner, with `fsGroupChangePolicy: OnRootMismatch`.
 - **No service account token** is mounted in any pod.
+
+## The network
+
+The code of a test case in a runner is not trusted. With `networkPolicy.enabled: true` (the
+default) the chart makes two NetworkPolicies:
+
+- **Server pod**: HTTPS (8443) from anywhere; the runner endpoint (7444) only from the runner
+  pods of the release. Its own traffic out (database, NATS, OpenTelemetry, identity provider) is
+  not limited.
+- **Runner pods**: nothing in; out, DNS (port 53, to any address), the runner endpoint of the
+  server, and every other address except `networkPolicy.runnerBlockedRanges`.
+
+The default blocked ranges are the link-local ones, `169.254.0.0/16` and `fd00:ec2::/32`, where
+the metadata service of a cloud node gives the credentials of the node. Private ranges are not
+blocked, because the applications under test are often there. **Add the ranges of the pods and
+of the Services of your cluster and the address of the database**, unless a test case must reach
+one of them:
+
+```yaml
+networkPolicy:
+  runnerBlockedRanges:
+    - 169.254.0.0/16
+    - fd00:ec2::/32
+    - 10.244.0.0/16      # the pods (example)
+    - 10.96.0.0/12       # the Services (example)
+    - 10.0.5.20/32       # the database (example)
+```
+
+The policies need a network plugin that enforces NetworkPolicies; without one they change
+nothing.
 
 ## License and host name
 
@@ -116,6 +147,7 @@ In a throwaway cluster made with kind, with the two images built and the license
 bash packaging/container/check/kubernetes.sh
 ```
 
-It installs PostgreSQL with TLS and the chart with the commands of the wiki, imports the license,
-adds one runner, and checks that the runner pod enrols, connects, reports the sandbox of its
+It installs PostgreSQL with TLS and the chart with the commands of the wiki, checks that a pod
+that is not a runner reaches HTTPS of the server and not its runner endpoint, imports the
+license, adds one runner, and checks that the runner pod enrols, connects, reports the sandbox of its
 browser and runs a test case with the browser. The cluster is deleted at the end.

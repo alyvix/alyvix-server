@@ -19,7 +19,8 @@
 #     its ConfigMap (step 4).
 #  5. Through a port-forward of the Service: a tenant, the secret and the parameter of the test
 #     case portal_login, the test case, the runner; its token in a Secret and the runner in the
-#     list of the chart (step 5).
+#     list of the chart (step 5). Before that, the NetworkPolicies of the chart: a pod that is not
+#     a runner reaches HTTPS of the server, and not its runner endpoint.
 #  6. The runner pod enrols and connects, and reports its runtime, Chromium and the sandbox of the
 #     browser; one run of the test case with the browser happens on it and is stored. The page is
 #     the site of the Compose check, served in the cluster.
@@ -291,6 +292,20 @@ spec:
             name: site-login
 YAML
 kubectl --namespace alyvix rollout status deployment/site --timeout 300s
+
+# The NetworkPolicies of the chart, from the site pod, which is not a runner. kind (v0.24 and
+# later) enforces NetworkPolicies with kube-network-policies, next to its network plugin kindnet.
+site_connects() { kubectl --namespace alyvix exec deployment/site -- python3 -I -c "$connect_probe" "$1" "$2"; }
+site_connects alyvix-server 8443 || fail "a pod that is not a runner cannot open a connection to alyvix-server:8443, so the probe below would prove nothing"
+server_address=$(kubectl --namespace alyvix get pod -l app.kubernetes.io/instance=alyvix,app.kubernetes.io/component=server \
+    --output jsonpath='{.items[0].status.podIP}')
+for target in alyvix-server "$server_address"; do
+    reached=0
+    site_connects "$target" 7444 || reached=$?
+    [ "$reached" = 3 ] ||
+        fail "a pod that is not a runner reached the runner endpoint at $target:7444, or the probe failed (exit code $reached): the NetworkPolicy of the server is missing, or the cluster does not enforce NetworkPolicies (kind before v0.24)"
+done
+ok "a pod that is not a runner reaches HTTPS of the server and not its runner endpoint (Service and pod $server_address)"
 
 create_tenant_with_testcase http://site:8080
 register_runner "$work/runner-token"

@@ -84,7 +84,11 @@ authenticated. Only the orchestrator reads the secrets store.*
 
 Trust boundaries, from the most to the least exposed:
 
-1. **The network** reaches only the web server's HTTPS port.
+1. **The network** reaches the web server's HTTPS port and, when runners are on
+   (`alpha.runner.listen`), the runner endpoint of the orchestrator, which takes an enrolment
+   with a one-time token and otherwise only the certificate of an enrolled runner. Compose does
+   not publish the runner endpoint on the host, and in the Helm chart only the runner pods of the
+   release reach it (see [Containers](#containers)).
 2. **The web server** is assumed to be the first target. It runs without administrator rights and
    holds no secret except, in memory, the database password and its own client certificate.
 3. **The agents** run arbitrary test cases inside desktops of ordinary accounts, one or more
@@ -805,7 +809,11 @@ The images, `compose.yaml` and the Helm chart are described in
   of it, can decrypt every secret. The configuration volume holds the server id, to which the
   license is bound together with the host name of the container.
 - **Runner containers.** User 10001, no capability, `no-new-privileges`, a read-only root file
-  system, no listening port and no database address. Each runner is one row of the registry with
+  system, no listening port and no database address. In Compose the database is on a network of
+  its own that only the server joins; in the Helm chart a NetworkPolicy lets a runner pod reach
+  DNS, the runner endpoint and every address but the blocked ranges (by default the link-local
+  ones, where the metadata service of a cloud node answers), and lets only the runner pods of
+  the release reach the runner endpoint. Each runner is one row of the registry with
   its own one-time token and its own volume, and serves one tenant; a runner is never scaled with
   copies. Its filter of system calls is the default one of Docker plus `chroot`, `clone`, `setns`
   and `unshare`, so that the browser keeps its sandbox without `CAP_SYS_ADMIN`.
@@ -991,7 +999,12 @@ volume is protected and backed up like the master key it holds.
   their secrets and their files; and the code of a run can change the folder of the Python
   packages for the runs after it. **For this reason a runner serves one tenant only**: the
   tenant is set when the runner is created, no request changes it, and no runner serves every
-  tenant, so what the code of a run can reach on a runner belongs to its own tenant. A runner is
+  tenant, so the runs, secrets and files that the code of a run can reach through its runner
+  belong to its own tenant. What else it reaches is of no tenant and is not closed by this: the
+  network of the runner (the address of the metadata service of a cloud machine too, unless it
+  is blocked: [docs/containers.md](docs/containers.md#the-network-of-the-runners)), the files of
+  the machine that every account may read, and the settings of the account of the runner, such
+  as the address and the credentials of its package index. A runner is
   revoked, which closes its connections and refuses its certificate, when a test case that ran
   on it is in doubt; a machine that passes to another tenant is revoked and created again.
 - **Verification on real machines**: the assumptions this design relies on were checked on Windows

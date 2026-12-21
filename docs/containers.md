@@ -31,7 +31,10 @@ The rules that stay the same everywhere:
   from the environment.
 - The server drops every capability and adds back only six (see [Capabilities](#capabilities)),
   with `no-new-privileges`.
-- A runner is an unprivileged user with no capability, no listening port and no database address.
+- A runner is an unprivileged user with no capability and no listening port. It holds no
+  database address. In Compose its network does not reach the database; in Kubernetes the
+  address of the database goes into the blocked ranges of the runners (see
+  [The network of the runners](#the-network-of-the-runners)).
 - A runner serves one tenant. Each runner is one row of the runner registry, with its own one-time
   token and its own volume.
 - The orchestrator never starts a program from a path that a configuration value chooses.
@@ -142,9 +145,11 @@ flowchart LR
     admin["Administrator (browser or API client)"]
     subgraph host["Host"]
         files["Files of the host:<br/>DB_PASSWORD_FILE<br/>AUTHORITY_FILE<br/>RUNNER_TOKEN_FILE"]
-        subgraph network["Compose network"]
+        subgraph database["Network database (internal)"]
             postgres["postgres<br/>PostgreSQL 18, TLS only"]
-            subgraph server["server (alyvix-server image)"]
+        end
+        subgraph network["Network default"]
+            subgraph server["server (alyvix-server image), on both networks"]
                 orchestrator["alyvix-server --orchestrator<br/>root, six capabilities"]
                 web["alyvix-server --webserver<br/>alyvix-web, no capability"]
             end
@@ -174,8 +179,9 @@ flowchart LR
 ```
 
 _The containers of `compose.yaml`. Only port 8443 of the web server is published, on the loopback
-address of the host; the runner endpoint (7444) and the database stay inside the Compose network.
-Dotted lines are mounts._
+address of the host; the runner endpoint (7444) stays inside the default network, and the
+database is on the internal network `database`, which only the server joins besides it. Dotted
+lines are mounts._
 
 The service `pg-tls-init` runs once before PostgreSQL: it makes the certificates of the database
 with `alyvix-server --db-tls-init`, under the host name `postgres`, and an access file that allows
@@ -367,8 +373,78 @@ With `no-new-privileges`, and the container has its own process namespace: never
 no capability at all: the change of user drops them, and `setpriv --no-new-privs` keeps it that way.
 
 **Runner.** User 10001, `cap_drop: [ALL]` and nothing added, `no-new-privileges`, a read-only root
-file system, `/tmp` as a `tmpfs` for the folders of the runs. It has no listening port and no
-database address: it only dials the runner endpoint of the server.
+file system, `/tmp` as a `tmpfs` for the folders of the runs. It has no listening port and holds
+no database address: it dials the runner endpoint of the server, and the pages of the test cases.
+
+## The network of the runners
+
+The code of a test case runs in a runner and is not trusted. A runner must reach the runner
+endpoint of the server and the applications under test, and nothing that would give it more.
+
+```mermaid
+flowchart LR
+    subgraph default["Network default"]
+        runner["runner"]
+        server["server<br/>(on both networks)"]
+    end
+    subgraph database["Network database, internal"]
+        postgres["postgres"]
+    end
+    apps["Applications under test,<br/>the internet"]
+    runner -->|"TLS to server:7444"| server
+    server -->|"TLS to postgres:5432"| postgres
+    runner -->|"through the host"| apps
+    runner -. "no route: not on the network" .-> postgres
+```
+
+_Compose. PostgreSQL is only on the internal network `database`, which the server joins besides
+the default network; the runner, and every other service, is only on the default network, so it
+neither resolves the name `postgres` nor reaches its address. The check of the workflow tries
+both._
+
+```mermaid
+flowchart LR
+    subgraph cluster["Cluster"]
+        runners["Runner pods of the release"]
+        server["Server pod"]
+        other["Other pods"]
+        dns["DNS"]
+    end
+    apps["Applications under test,<br/>the database if not blocked"]
+    blocked["runnerBlockedRanges<br/>default 169.254.0.0/16, fd00:ec2::/32"]
+    runners -->|"TCP 7444"| server
+    runners -->|"port 53"| dns
+    runners -->|"any other address"| apps
+    runners -. "refused by the NetworkPolicy" .-> blocked
+    other -->|"TCP 8443 only"| server
+    other -. "refused: 7444 and every port of a runner" .-> runners
+```
+
+_The Helm chart, with `networkPolicy.enabled` (the default). The server takes HTTPS from
+anywhere and the runner endpoint only from the runner pods of the release; its own traffic out
+(database, NATS, OpenTelemetry, identity provider) is not limited. A runner pod takes nothing
+in, and goes out to DNS, to the runner endpoint and to every address but the blocked ranges.
+The check of the workflow tries, from a pod that is not a runner, that HTTPS answers and the
+runner endpoint does not._
+
+**Kubernetes.** The policies work only with a network plugin that enforces NetworkPolicies
+(Calico, Cilium and most others do; kind does from v0.24). The default blocked ranges are the
+link-local ones, where the metadata service of a cloud node gives the credentials of the node
+(`169.254.169.254`, and `fd00:ec2::254` on AWS). Private ranges are not blocked, because the
+applications under test are often there. Add to `networkPolicy.runnerBlockedRanges` the ranges of
+the pods and of the Services of the cluster and the address of the database, unless a test case
+must reach one of them: a runner still reaches DNS and the runner endpoint, which have rules of
+their own.
+
+**Docker host.** Compose cannot block an address outside its networks: a runner container
+reaches everything the host reaches, the metadata service of a cloud machine included. On a
+cloud machine, close it for the containers on the host: drop what the containers send to it in
+the chain `DOCKER-USER` of the firewall, which Docker keeps for the rules of the administrator
+(`iptables -I DOCKER-USER -d 169.254.169.254 -j DROP`, and the same with `ip6tables` for
+`fd00:ec2::254`; make the rule permanent with the firewall tools of the host), or make the
+metadata service answer only on the host itself (on AWS: tokens required and a hop limit of 1,
+which a container behind the bridge of Docker does not reach). The server does not use the
+metadata service either.
 
 ## The browser sandbox and the system call filter
 
@@ -476,7 +552,9 @@ orchestrator asks. No value of the chart holds a secret, only names of existing 
 ConfigMaps. `mapping.json` and the key of the signed tokens come from the ConfigMap of
 `server.jwtConfigMap`; an init container copies them into the configuration volume at every start
 of the server pod, because the orchestrator sets the owner and the mode of both files and a mounted
-ConfigMap is read-only. The filter of the runners must be copied to the nodes.
+ConfigMap is read-only. The filter of the runners must be copied to the nodes. NetworkPolicies
+limit the network of the runner pods and of the runner endpoint (see
+[The network of the runners](#the-network-of-the-runners)).
 
 ## What the workflow checks
 
@@ -525,6 +603,7 @@ tried.
 | The allow list of the Python packages of the tenant is sent and read back as a requirements file with hashes, with the `curl` options of [docs/packages.md](packages.md), and comes back the same; it is read as JSON too, and a list with a wrong line is refused with the number of the line; the empty list is put back after | Tried |
 | The runner enrols with its one-time token and connects; it reports its runtime, the capability `browser`, the browser engine `browser:chromium`, and a browser that starts with its sandbox (`browser_sandbox`) | Tried |
 | The runner runs as 10001 with no capability, `no-new-privileges`, a system call filter, a read-only root, no listening port; its key is in its volume, mode `0600` | Tried |
+| The runner container reaches `server:7444` and not the database, neither by the name `postgres` nor at the address of its container | Tried |
 | The wheel built on Ubuntu 24.04 loads its native module in the image | Tried |
 | The browser starts with its sandbox under `runner-seccomp.json` | Tried (the result under the default filter of Docker is printed as a note) |
 | A schedule runs the test case on the runner container; the page is inside the Compose network | Tried, when the license secret is given |
@@ -545,6 +624,8 @@ tried.
 | A read-only mount of `config.json` | **Not tried**, avoided by design: the entry point writes the file into the configuration volume |
 | Docker secrets other than a file of the host (Swarm, external secrets) | **Not tried** |
 | The Helm chart in a cluster of one node made with kind, with the commands of the wiki: password Secret `0400` with no `fsGroup`, the init container that copies `mapping.json` and the key, `--license-request` and `--import-license` in the server pod, the runner with the filter on the node enrols, connects and runs a test case with the browser | Tried |
+| The NetworkPolicies of the chart in kind: a pod that is not a runner reaches HTTPS of the server, and not its runner endpoint (through the Service and at the address of the pod) | Tried |
+| The egress rules of the runner pods: the blocked ranges are refused | **Not tried**: a cluster of kind has no metadata service; the runner reaches its server and the page of the test case through these rules |
 | The Helm chart in other distributions of Kubernetes, with other storage classes or more than one node | **Not tried** |
 | The sandbox of the browser in a runner pod under the AppArmor profile of the container runtime of a node with `kernel.apparmor_restrict_unprivileged_userns = 1` | **Not tried**: the pods of kind run without AppArmor, so the check sets the kernel setting to 0 |
 | The orchestrator as a Windows service with `password_file` | **Not tried** here (not a container topic) |

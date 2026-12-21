@@ -12,8 +12,9 @@
 #     The allow list of the Python packages of the tenant is sent and read back in the text
 #     format. A NATS server that asks every client for a certificate starts, with a Telegraf that
 #     reads the subjects of the channel as InfluxDB line protocol.
-#  3. The runner enrols and connects; it runs as compose.yaml says, and the browser starts with
-#     its sandbox under the system call filter of the image.
+#  3. The runner enrols and connects; it runs as compose.yaml says, it reaches the runner endpoint
+#     of the server and not the database, and the browser starts with its sandbox under the
+#     system call filter of the image.
 #  4. A schedule is created; its run happens on the runner, and its measures reach the
 #     collector, and Telegraf through NATS: the lines say what the API says of the measures.
 #  5. A package with compiled code, which the runner image does not have, goes on the allow list
@@ -340,6 +341,19 @@ ok "the root file system of the runner is read-only"
 [ "$(runner_fact state)" = "alyvix-runner 700" ] && [ "$(runner_fact identity)" = "alyvix-runner 600" ] ||
     fail "the state of the runner is $(runner_fact state), its key file $(runner_fact identity)"
 ok "the key and the certificate of the runner are in its volume, for its user only"
+
+# runner_connects HOST PORT: the exit code of connect_probe (common.sh) in the runner container.
+runner_connects() { compose exec -T runner /opt/alyvix/runtime/bin/python -I -c "$connect_probe" "$1" "$2"; }
+runner_connects server 7444 || fail "the runner container cannot open a connection to server:7444, so the probe below would prove nothing"
+postgres_address=$(docker inspect --format '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "$(compose ps --quiet postgres)")
+[ -n "$postgres_address" ] || fail "the address of the database container could not be read"
+for target in postgres "$postgres_address"; do
+    reached=0
+    runner_connects "$target" 5432 || reached=$?
+    [ "$reached" = 3 ] ||
+        fail "the runner container reached the database at $target:5432, or the probe failed (exit code $reached): the database must be on a network of its own (compose.yaml, networks)"
+done
+ok "the runner container reaches server:7444 and not the database, neither by its name nor at $postgres_address:5432"
 
 compose exec -T runner /opt/alyvix/runtime/bin/python -I -c 'import alyvix._native' ||
     fail "the native module of the runtime does not load in the image"

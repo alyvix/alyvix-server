@@ -72,6 +72,23 @@ runner:
     storageClass: ""
   resources: {}
 
+# NetworkPolicies around the pods of the release (templates/network-policy.yaml). They take
+# effect only with a network plugin that enforces NetworkPolicies. The code of a test case in a
+# runner is not trusted: a runner pod reaches DNS, the runner endpoint of the server, and every
+# other address but the ranges below. The server takes HTTPS (8443) from anywhere and the runner
+# endpoint (7444) only from the runner pods of this release.
+networkPolicy:
+  enabled: true
+  # The addresses that a runner pod must not reach. The default is the link-local ranges, where
+  # the metadata service of a cloud node answers (169.254.169.254, fd00:ec2::254) with the
+  # credentials of the node. Private ranges are not blocked, because the applications under test
+  # are often there. Add the ranges of the pods and of the Services of the cluster and the address
+  # of the database, unless a test case must reach them; a runner still reaches DNS and the
+  # runner endpoint of the server.
+  runnerBlockedRanges:
+    - 169.254.0.0/16
+    - fd00:ec2::/32
+
 # One entry for each runner of the registry (POST /alpha/v1/super-admin/runners). Each one is a
 # workload with one copy and its own volume: a runner has one enrolment token and one key, so a
 # second copy of the same runner is not possible. The tenant and the slots are set in the
