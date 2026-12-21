@@ -148,6 +148,10 @@ pub struct SecretChanged {
 #[derive(Debug, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct OtelCredentials {
+    /// The endpoint of the channel, when it is new or it changes. The stored credentials are
+    /// sent to no other, and a new one is taken only with the credentials for it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub endpoint: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub authorization_header: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

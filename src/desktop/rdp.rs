@@ -23,9 +23,6 @@ pub const LOCAL_HOST: &str = "127.0.0.2";
 const OUTPUT_CAPACITY: usize = 64;
 /// The port of xrdp and of the Remote Desktop Services.
 const RDP_PORT: u16 = 3389;
-/// The accounts of people start here; the accounts of the system are below.
-#[cfg(unix)]
-const FIRST_USER_ID: u32 = 1000;
 /// How long a graceful disconnect may take before the connection is dropped.
 const CLOSE_GRACE: Duration = Duration::from_secs(15);
 
@@ -119,7 +116,9 @@ impl RdpTarget {
 
     /// xrdp gets the password before it proves anything, and every user can listen on its port
     /// while xrdp is stopped. So the local connection starts only when the listener belongs to
-    /// the system: as long as that one listens, nobody else can take the port.
+    /// root or to the account of xrdp: as long as that one listens, nobody else can take the
+    /// port. Another account of the system (the web server, a runner) must not get the password
+    /// either.
     #[cfg(unix)]
     fn refuse_foreign_listener(&self) -> Result<()> {
         if self.host != LOCAL_HOST {
@@ -130,9 +129,11 @@ impl RdpTarget {
         if listeners.is_empty() {
             anyhow::bail!("nothing listens on port {RDP_PORT} of this machine: start xrdp (systemctl start xrdp)");
         }
-        if let Some(uid) = listeners.iter().find(|uid| **uid >= FIRST_USER_ID) {
+        // xrdp opens its port as root, or as its own account when it is set to start as that one.
+        let xrdp = nix::unistd::User::from_name("xrdp").ok().flatten().map(|user| user.uid.as_raw());
+        if let Some(uid) = listeners.iter().find(|uid| **uid != 0 && Some(**uid) != xrdp) {
             anyhow::bail!(
-                "the program that listens on port {RDP_PORT} belongs to the user with id {uid}, not to the system, \
+                "the program that listens on port {RDP_PORT} belongs to the user with id {uid}, not to root or to xrdp, \
                  so the password of the account is not sent to it: stop that program and start xrdp"
             );
         }

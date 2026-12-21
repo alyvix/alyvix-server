@@ -153,8 +153,8 @@ machine made for itself), so what protects the password of the agent account is 
 - **Linux**: xrdp has no such proof and gets the password over TLS (`xrdp.ini` must allow it:
   `security_layer=tls`, or `negotiate` with a certificate). Port 3389 can be opened by every user
   while xrdp does not run, so before each connection the orchestrator reads who listens on it:
-  it connects only when somebody does and every listener belongs to an account of the system
-  (user id below 1000). As long as that one listens, the kernel lets nobody else take the port.
+  it connects only when somebody does and every listener belongs to root or to the account
+  `xrdp`. As long as that one listens, the kernel lets nobody else take the port.
   Otherwise the session is not opened and the log says who holds the port.
 
 ### Start of the web server
@@ -239,7 +239,8 @@ wrong proof is a warning in the log, and the permissions of the file are set aga
 none of this: its kernel names the user of the socket, not the number of a process.
 
 A body is read whole into memory, so only the measures of an agent (they carry screenshots) may be
-large (1 GiB); every other body of an agent or of the web server is at most 1 MiB.
+large (1 GiB); every other body of an agent or of the web server is at most 1 MiB. An agent sends
+its measures one body at a time: the next one waits, unread, until the first is stored.
 
 ### Web server routes (`/web/v1/...`)
 
@@ -261,7 +262,7 @@ Accepted only when all of these hold:
 | `PUT`/`DELETE /web/v1/agents/{id}/password` | Store / delete an RDP password | No |
 | `PUT`/`DELETE /web/v1/tenants/generic/private-key` | The generic test case key | No |
 | `PUT`/`DELETE /web/v1/tenants/{id}/private-key` | A tenant's own key (for the future v7 API) | No |
-| `PUT`/`DELETE /web/v1/otel/{id}/credentials` | `authorization_header`, `tenant_secret`, `ca_certificate` | No |
+| `PUT`/`DELETE /web/v1/otel/{id}/credentials` | `authorization_header`, `tenant_secret`, `ca_certificate`, and the `endpoint` that they are for | No |
 | `PUT`/`DELETE /web/v1/nats/{id}/certificates` | `ca`, `certificate`, `key` | No |
 | `GET /web/v1/secrets/presence?kind=...` | Which ids have a stored value (to show the mask or `null`) | No |
 | `POST /web/v1/agents-changed` | Agents or tenants changed: re-read the database, sync folders | No |
@@ -275,6 +276,15 @@ Accepted only when all of these hold:
 There is **no** route that returns an RDP password, a test case key, OpenTelemetry credentials,
 NATS certificates and keys, or a secret of the new test cases. Bodies are typed, unknown fields are refused, and a body is at most
 1 MiB.
+
+The credentials of an OpenTelemetry channel belong to one endpoint. The endpoint of a channel is
+a column of the database, which the web server writes, so the orchestrator keeps its own copy of
+it next to the credentials. It accepts a new endpoint or a new CA certificate only together with
+the authorization header and the tenant secret (when the channel has them), and it sends nothing
+to a channel whose row names another endpoint than that copy. So who is inside the web server
+cannot point a channel to a collector of its own and be sent the stored credentials. A channel
+that an earlier version stored is tied to the endpoint of its row at the first start of this
+version.
 
 ### Agent routes (`/agent/v1/...`)
 
@@ -354,9 +364,10 @@ other's certificate.*
   system who listens on the port, and sends nothing unless it is the account that the row of
   the agent names, and only that account.
 - **The account of an agent is a user.** A row that names a group, a service of the system
-  (the web server is one) or, on Linux, root, is not the row of an agent: it gets no tenant
-  folder, no key, no logon entry and no request on the internal endpoint, and the API refuses
-  to create it.
+  (the web server is one) or, on Linux, an account with a user id below 1000 (root, the
+  database, `xrdp`), is not the row of an agent, and neither is a row with a slash in its
+  domain or in its user name: it gets no tenant folder, no key, no logon entry, no desktop
+  and no request on the internal endpoint, and the API refuses to create it.
 - **What an agent answers** is read up to 1 MiB (64 MiB for a screenshot): an agent runs the
   test cases of a tenant and is treated as a process that can be taken over.
 - **Proof of the account (Windows)**: the agent reads the file that the orchestrator names in its
@@ -375,7 +386,7 @@ other's certificate.*
 | RDP password of an agent | API `password` of a session | `agents/<agent id>/password.enc` |
 | Generic test case key | API `private_key` of `/super-admin/settings` | `tenants/generic/private_key.enc` |
 | Test case key of one tenant | (future v7 API) | `tenants/<tenant id>/private_key.enc` |
-| OpenTelemetry credentials and CA | API `/super-admin/otel` | `otel/<channel id>/{authorization_header,tenant_secret,ca_certificate}.enc` |
+| OpenTelemetry credentials and CA | API `/super-admin/otel` | `otel/<channel id>/{authorization_header,tenant_secret,ca_certificate,endpoint}.enc` |
 | NATS CA, certificate and key | API `/super-admin/nats-influxdb` | `nats/<channel id>/{ca,certificate,key}.enc` |
 | Internal CA private key | created by the orchestrator | `pki/internal_ca.key.enc` |
 | Database password | `config.json` | `encrypted_password` in `config.json`, copy in `database/password.enc` |
@@ -1049,10 +1060,18 @@ volume is protected and backed up like the master key it holds.
   in clear. The orchestrator writes a warning in its log each time it prepares such a channel.
   Write `https://` unless the collector is on the same machine or on a network of its own.
 - **Links inside a folder whose permissions are reset (Windows).** The reset of a folder and of
-  what it holds does not follow a junction (measured on Windows Server 2019). It does change a
+  what it holds does not follow a junction, also when the folder itself was emptied and turned
+  into one: the junction gets the permissions, the folder that it names keeps its own (measured
+  on Windows Server 2019, and checked by a test at every build). It does change a
   file that has a second name inside the folder (a hard link), but Windows lets an account make
   such a name only for a file that it can already write, so the reset reaches nothing that the
   account could not change itself.
+- **The state of an xrdp desktop can be forged by a local account (Linux).** Whether a desktop
+  is connected is read from the socket table of the kernel, which prints the path of a socket
+  as it is, line breaks included. An account of the machine can so add a row that shows the
+  desktop of another account as connected while it is not, and the orchestrator then does not
+  connect to that desktop again. It cannot show a desktop that does not exist: the socket of
+  a desktop must belong to its account.
 - **The code folders are only reported.** A program folder or a `python_home` that others can
   change is an error in the log of the orchestrator, not a refused start; only
   `--install-service` refuses. What the folders hold is not read at the start.

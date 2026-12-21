@@ -69,6 +69,14 @@ impl MeasuresPublisher {
         let read = |key: SecretKey| async move {
             self.secrets.get(key).await?.with_context(|| format!("OTEL channel {id}: {} is not stored", key.path()))
         };
+        // The endpoint is a column that the web server writes: the credentials go only to the
+        // one they were given for.
+        let bound = self.secrets.get(SecretKey::OtelEndpoint(id)).await?;
+        anyhow::ensure!(
+            bound.is_some_and(|bound| bound.expose() == row.endpoint),
+            "OTEL channel {id}: its endpoint is not the one that its credentials were given for, so nothing is sent to it. \
+             Save the channel again with its authorization header and its tenant secret"
+        );
         Ok(OtelChannel {
             authorization_header: read(SecretKey::OtelAuthorization(id)).await?,
             tenant_secret: read(SecretKey::OtelTenantSecret(id)).await?,

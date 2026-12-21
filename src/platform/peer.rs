@@ -42,7 +42,7 @@ pub fn listener_account(port: u16) -> Result<Option<AccountId>> {
     imp::listener_account(port)
 }
 
-/// The uids of the sockets that listen on `port` of `address` or of every address.
+/// The uids of the sockets that get a connection to `port` of `address`.
 #[cfg(unix)]
 pub fn listener_uids(address: std::net::Ipv4Addr, port: u16) -> Vec<u32> {
     imp::listener_uids(&imp::rows(), address, port)
@@ -272,6 +272,9 @@ mod imp {
         host == "0100007F" || host == "0000000000000000FFFF00000100007F"
     }
 
+    /// 0.0.0.0 as written by the kernel in the IPv4 table.
+    const ANY_IPV4: &str = "00000000";
+
     fn is_any(host: &str) -> bool {
         host.bytes().all(|byte| byte == b'0')
     }
@@ -361,25 +364,33 @@ mod imp {
     }
 
     pub fn listener_account(listen_port: u16) -> Result<Option<AccountId>> {
-        let mut uids = rows()
-            .into_iter()
-            .filter(|row| {
-                row.state == LISTEN && row.local.1 == listen_port && (is_loopback(&row.local.0) || is_any(&row.local.0))
-            })
-            .map(|row| row.uid);
-        let first = uids.next();
-        Ok(first.filter(|first| uids.all(|uid| uid == *first)).map(AccountId))
+        let uids = listener_uids(&rows(), std::net::Ipv4Addr::LOCALHOST, listen_port);
+        let first = uids.first().copied();
+        Ok(first.filter(|first| uids.iter().all(|uid| uid == first)).map(AccountId))
     }
 
+    /// The uids of the sockets that get a connection to `port` of the IPv4 `address`.
+    ///
+    /// The kernel gives a connection to a socket of the address itself before one of every
+    /// address, and a socket of `::` that stands next to an IPv4 socket of another account
+    /// takes IPv6 only. So only the first kind that has a row counts: with all of them, every
+    /// user could make a port look shared by opening it on `::`.
     pub(super) fn listener_uids(rows: &[Row], address: std::net::Ipv4Addr, port: u16) -> Vec<u32> {
         // The kernel prints the four bytes of an address as one number of the machine.
         let plain = format!("{:08X}", u32::from_ne_bytes(address.octets()));
         let mapped = format!("0000000000000000FFFF0000{plain}");
-        rows.iter()
-            .filter(|row| row.state == LISTEN && row.local.1 == port)
-            .filter(|row| row.local.0 == plain || row.local.0 == mapped || is_any(&row.local.0))
-            .map(|row| row.uid)
-            .collect()
+        let kinds: [&dyn Fn(&str) -> bool; 3] =
+            [&|host| host == plain || host == mapped, &|host| host == ANY_IPV4, &|host| is_any(host)];
+        kinds
+            .iter()
+            .map(|kind| {
+                rows.iter()
+                    .filter(|row| row.state == LISTEN && row.local.1 == port && kind(&row.local.0))
+                    .map(|row| row.uid)
+                    .collect::<Vec<u32>>()
+            })
+            .find(|uids| !uids.is_empty())
+            .unwrap_or_default()
     }
 }
 
@@ -438,11 +449,18 @@ mod tests {
             2: 0100007F:0D3D 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1002        0 3 1 0\n\
             3: 0200007F:0D3E 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1003        0 4 1 0\n\
             4: 0200007F:C350 0200007F:0D3D 01 00000000:00000000 00:00000000 00000000  1004        0 5 1 0\n\
-            5: 0000000000000000FFFF00000200007F:0D3D 00000000000000000000000000000000:0000 0A 00000000:00000000 00:00000000 00000000  1005        0 6 1 0\n";
+            5: 0000000000000000FFFF00000200007F:0D3D 00000000000000000000000000000000:0000 0A 00000000:00000000 00:00000000 00000000  1005        0 6 1 0\n\
+            6: 00000000000000000000000000000000:0D3D 00000000000000000000000000000000:0000 0A 00000000:00000000 00:00000000 00000000  1006        0 7 1 0\n\
+            7: 00000000000000000000000000000000:0D40 00000000000000000000000000000000:0000 0A 00000000:00000000 00:00000000 00000000  1007        0 8 1 0\n";
         let rows = parse_table(table);
-        assert_eq!(rows.len(), 6);
-        // Another address, another port and a connection are not listeners of 127.0.0.2:3389.
-        assert_eq!(listener_uids(&rows, Ipv4Addr::new(127, 0, 0, 2), 3389), vec![0, 1001, 1005]);
+        assert_eq!(rows.len(), 8);
+        // Another address, another port and a connection are not listeners of 127.0.0.2:3389,
+        // and the sockets of every address do not count next to the ones of the address itself.
+        assert_eq!(listener_uids(&rows, Ipv4Addr::new(127, 0, 0, 2), 3389), vec![1001, 1005]);
+        // Without a socket of the address, the one of every IPv4 address gets the connection;
+        // the one of `::` only when it is alone.
+        assert_eq!(listener_uids(&rows, Ipv4Addr::new(127, 0, 0, 3), 3389), vec![0]);
+        assert_eq!(listener_uids(&rows, Ipv4Addr::new(127, 0, 0, 2), 3392), vec![1007]);
         assert_eq!(listener_uids(&rows, Ipv4Addr::new(127, 0, 0, 2), 3391), Vec::<u32>::new());
     }
 

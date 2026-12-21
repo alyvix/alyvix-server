@@ -65,6 +65,10 @@ Channels belong to a tenant. An administrator manages them in the API (see
 - **OpenTelemetry:** the server sends OTLP over HTTP with protobuf to `<endpoint>/v1/traces` and
   `<endpoint>/v1/metrics`, with the header `Authorization: <authorization_header>`, and checks the
   collector with `ca_certificate`. Each request has 10 seconds.
+- **Changing the `endpoint` or the `ca_certificate` of an OpenTelemetry channel** needs its
+  `authorization_header` and its `tenant_secret` in the same request, when the channel has
+  them: the stored ones are sent only to the endpoint that they were given for, and the API
+  answers `422` otherwise. The other fields change alone.
 - The publication of a new run, the reading of the database included, ends within 60 seconds.
 
 Example, an OpenTelemetry channel for the tenant `demo`:

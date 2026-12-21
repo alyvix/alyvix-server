@@ -83,6 +83,9 @@ pub enum SecretKey {
     OtelAuthorization(i32),
     OtelTenantSecret(i32),
     OtelCaCertificate(i32),
+    /// The endpoint that the credentials of the channel were given for. It is no secret: it is
+    /// kept here because the web server writes the column of the database and not the store.
+    OtelEndpoint(i32),
     NatsCa(i32),
     NatsCertificate(i32),
     NatsKey(i32),
@@ -122,6 +125,7 @@ impl SecretKey {
             Self::OtelAuthorization(id) => format!("otel/{id}/authorization_header"),
             Self::OtelTenantSecret(id) => format!("otel/{id}/tenant_secret"),
             Self::OtelCaCertificate(id) => format!("otel/{id}/ca_certificate"),
+            Self::OtelEndpoint(id) => format!("otel/{id}/endpoint"),
             Self::NatsCa(id) => format!("nats/{id}/ca"),
             Self::NatsCertificate(id) => format!("nats/{id}/certificate"),
             Self::NatsKey(id) => format!("nats/{id}/key"),
@@ -143,6 +147,7 @@ impl SecretKey {
             ["otel", channel, "authorization_header"] => Self::OtelAuthorization(id(channel)?),
             ["otel", channel, "tenant_secret"] => Self::OtelTenantSecret(id(channel)?),
             ["otel", channel, "ca_certificate"] => Self::OtelCaCertificate(id(channel)?),
+            ["otel", channel, "endpoint"] => Self::OtelEndpoint(id(channel)?),
             ["nats", channel, "ca"] => Self::NatsCa(id(channel)?),
             ["nats", channel, "certificate"] => Self::NatsCertificate(id(channel)?),
             ["nats", channel, "key"] => Self::NatsKey(id(channel)?),
@@ -509,6 +514,7 @@ mod tests {
             SecretKey::TestcaseKey(KeyOwner::Tenant(4)),
             SecretKey::TenantSecrets(4),
             SecretKey::OtelCaCertificate(5),
+            SecretKey::OtelEndpoint(5),
             SecretKey::InternalCaKey,
             SecretKey::AuditWebhookAuthorization,
         ] {

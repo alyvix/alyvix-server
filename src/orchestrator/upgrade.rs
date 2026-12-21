@@ -11,12 +11,13 @@
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
-use sea_orm::{ConnectionTrait, DatabaseConnection};
+use sea_orm::{ConnectionTrait, DatabaseConnection, EntityTrait};
 
 use crate::db::statement;
+use crate::entities::open_telemetry;
 use crate::integrations::{nats, otel};
 use crate::platform::Paths;
-use crate::secrets::{KeyOwner, SecretKey, Secrets};
+use crate::secrets::{KeyOwner, SecretKey, SecretString, Secrets};
 
 async fn column_exists(db: &DatabaseConnection, table: &str, column: &str) -> Result<bool> {
     let row = db
@@ -50,6 +51,20 @@ async fn store(secrets: &Secrets, key: SecretKey, value: &str) -> Result<()> {
         bail!("{} does not read back as written", key.path());
     }
     Ok(())
+}
+
+/// Upgrade: a channel whose credentials were stored by a version that did not note their
+/// endpoint is bound to the endpoint it has now. Returns how many were bound.
+pub async fn bind_otel_endpoints(db: &DatabaseConnection, secrets: &Secrets) -> Result<usize> {
+    let mut bound = 0;
+    for row in open_telemetry::Entity::find().all(db).await? {
+        let stored = secrets.contains(SecretKey::OtelAuthorization(row.id)).await? || secrets.contains(SecretKey::OtelTenantSecret(row.id)).await?;
+        if stored && !secrets.contains(SecretKey::OtelEndpoint(row.id)).await? {
+            secrets.put(SecretKey::OtelEndpoint(row.id), SecretString::new(row.endpoint)).await?;
+            bound += 1;
+        }
+    }
+    Ok(bound)
 }
 
 /// Upgrade: every secret of the old columns and files goes into the store.

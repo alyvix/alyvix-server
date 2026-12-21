@@ -26,6 +26,7 @@ use crate::desktop::logon_task::{self, Account, ClientLaunch};
 use crate::desktop::rdp::{LOCAL_HOST, RdpConnection, RdpTarget};
 use crate::desktop::{self, DesktopSnapshot, OsSession, SessionState};
 use crate::entities::agents;
+use crate::jobs::accounts::AccountCache;
 use crate::license::LicenseService;
 use crate::repositories;
 use crate::schemas::sessions::Control;
@@ -127,6 +128,7 @@ impl Keeper {
 pub struct DesktopKeeper {
     db: DatabaseConnection,
     secrets: Secrets,
+    accounts: Arc<AccountCache>,
     license: Arc<LicenseService>,
     config: Arc<AgentsConfig>,
     launch: ClientLaunch,
@@ -138,6 +140,7 @@ impl DesktopKeeper {
     pub fn new(
         db: DatabaseConnection,
         secrets: Secrets,
+        accounts: Arc<AccountCache>,
         license: Arc<LicenseService>,
         config: AgentsConfig,
         launch: ClientLaunch,
@@ -146,6 +149,7 @@ impl DesktopKeeper {
         Self {
             db,
             secrets,
+            accounts,
             license,
             config: Arc::new(config),
             launch,
@@ -180,7 +184,13 @@ impl DesktopKeeper {
     async fn reconcile(&mut self, update_tasks: bool) -> Result<bool> {
         // An invalid or expired license allows zero sessions.
         let licensed = self.license.state().licensed_sessions();
-        let rows = repositories::agents::first(&self.db, licensed).await?;
+        // A row whose account no agent may use gets no logon task and no desktop.
+        let mut rows = Vec::new();
+        for row in repositories::agents::first(&self.db, licensed).await? {
+            if !self.accounts.refused(&row.domain, &row.username).await {
+                rows.push(row);
+            }
+        }
         let wanted: HashMap<i32, Account> = rows
             .iter()
             .map(|row| (row.id, Account { domain: row.domain.clone(), username: row.username.clone() }))

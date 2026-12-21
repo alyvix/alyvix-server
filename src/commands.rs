@@ -247,8 +247,7 @@ pub fn export_secrets(file: &Path) -> Result<()> {
     println!("{} secrets will be exported. Choose a passphrase and keep it apart from the file.", export.values.len());
     let passphrase = ask_passphrase(true)?;
     let sealed = seal_export(&export, &passphrase)?;
-    platform::files::write_atomic(file, sealed.as_bytes())?;
-    platform::acl::private(file)?;
+    platform::files::write_secret(file, sealed.as_bytes())?;
     println!("Written {} (readable by administrators only).", file.display());
     Ok(())
 }

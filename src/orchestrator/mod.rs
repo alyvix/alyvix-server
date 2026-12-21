@@ -13,7 +13,7 @@ pub mod permissions;
 mod proof;
 mod upgrade;
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -75,6 +75,8 @@ pub struct Orchestrator {
     web_account: Option<AccountId>,
     /// Web server processes (PID, start time) whose executable was hashed and found identical.
     verified_web: std::sync::Mutex<HashSet<(u32, u64)>>,
+    /// One turn per agent to send its measures, by the id of the agent.
+    uploads: std::sync::Mutex<HashMap<i32, Arc<tokio::sync::Semaphore>>>,
     /// What a caller shows besides being the account that the system names.
     #[cfg(windows)]
     proofs: proof::Proofs,
@@ -278,6 +280,10 @@ pub async fn run(overrides: Overrides, on_ready: Option<Box<dyn FnOnce() + Send>
     bootstrap::migrate_before_secrets_move(&db).await?;
     upgrade::move_secrets(&db, &secrets, &paths).await?;
     bootstrap::run_migrations(&db).await?;
+    let bound = upgrade::bind_otel_endpoints(&db, &secrets).await?;
+    if bound > 0 {
+        tracing::info!("{bound} OpenTelemetry channel(s) bound to the endpoint that they have now");
+    }
     if settings.alpha.enabled {
         crate::alpha::db::migrate(&db).await.context("upgrade the schema of the new test cases")?;
     }
@@ -387,6 +393,7 @@ pub async fn run(overrides: Overrides, on_ready: Option<Box<dyn FnOnce() + Send>
         own_hash,
         web_account,
         verified_web: std::sync::Mutex::default(),
+        uploads: std::sync::Mutex::default(),
         #[cfg(windows)]
         proofs,
         accounts: Arc::new(AccountCache::default()),
@@ -414,6 +421,7 @@ pub async fn run(overrides: Overrides, on_ready: Option<Box<dyn FnOnce() + Send>
         let keeper = DesktopKeeper::new(
             db.clone(),
             secrets.clone(),
+            Arc::clone(&state.accounts),
             Arc::clone(&license),
             state.settings.agents.clone(),
             ClientLaunch {

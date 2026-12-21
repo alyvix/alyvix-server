@@ -17,7 +17,7 @@ use sea_orm::{
 };
 
 use crate::entities::{log, nats_influx, open_telemetry, settings, tenants};
-use crate::error::{AppError, AppResult, legacy_error_body};
+use crate::error::{AppError, AppResult, ValidationDetail, legacy_error_body};
 use crate::internal_api::{NatsCertificates, OtelCredentials, PresenceKind};
 use crate::repositories::{self, Changes, optional, row_filter};
 use crate::schemas::admin::{
@@ -28,7 +28,7 @@ use crate::schemas::common::masked;
 use crate::schemas::lax::Patch;
 use crate::services::catalog;
 use crate::version::{NATS_INFLUXDB_VERSIONS, SERVER_VERSION};
-use crate::webserver::orchestrator::OrchestratorClient;
+use crate::webserver::orchestrator::{OrchestratorClient, Refused};
 
 const LOG_DATE_FORMAT: &str = "%Y%m%d%H%M%S";
 
@@ -257,15 +257,17 @@ fn secret_value(patch: Patch<String>) -> Option<String> {
 pub async fn create_otel(db: &DatabaseConnection, orchestrator: &OrchestratorClient, payload: OtelCreate) -> AppResult<i32> {
     let transaction = db.begin().await?;
     let tenant_id = tenant_id_by_name(&transaction, &payload.tenant_name).await?;
+    let endpoint = payload.endpoint.unwrap_or_default();
     let row = open_telemetry::ActiveModel {
         tenant_id: ActiveValue::Set(tenant_id),
         service_name: optional(payload.service_name),
         deployment_environment: optional(payload.deployment_environment),
-        endpoint: optional(payload.endpoint),
+        endpoint: ActiveValue::Set(endpoint.clone()),
         ..Default::default()
     };
     let row_id = open_telemetry::Entity::insert(row).exec(&transaction).await?.last_insert_id;
     let credentials = OtelCredentials {
+        endpoint: Some(endpoint),
         authorization_header: payload.authorization_header.filter(|value| !value.is_empty()),
         tenant_secret: payload.tenant_secret.filter(|value| !value.is_empty()),
         ca_certificate: Some(payload.ca_certificate),
@@ -281,20 +283,37 @@ pub async fn update_otel(
     row_id: i32,
     payload: OtelUpdate,
 ) -> AppResult<i32> {
+    let endpoint = payload.endpoint.as_ref().into_option().cloned();
     let changes = Changes::<open_telemetry::Entity>::default()
         .patch(open_telemetry::Column::ServiceName, payload.service_name)
         .patch(open_telemetry::Column::DeploymentEnvironment, payload.deployment_environment)
         .patch(open_telemetry::Column::Endpoint, payload.endpoint);
-    if !changes.is_empty() && !changes.apply(db, row_filter(open_telemetry::Column::Id, row_id, None)).await? {
+    // Committed only when the orchestrator took the change: the credentials that it keeps go
+    // only to the endpoint they were given for.
+    let transaction = db.begin().await?;
+    if !changes.is_empty() && !changes.apply(&transaction, row_filter(open_telemetry::Column::Id, row_id, None)).await? {
         return Err(AppError::not_found());
     }
     let credentials = OtelCredentials {
+        endpoint,
         authorization_header: secret_value(payload.authorization_header),
         tenant_secret: secret_value(payload.tenant_secret),
         ca_certificate: payload.ca_certificate.filter(|certificate| !certificate.is_empty()),
     };
     // Sent even when empty: the orchestrator then drops the cached exporter of the channel.
-    orchestrator.put_otel_credentials(row_id, &credentials).await?;
+    if let Err(error) = orchestrator.put_otel_credentials(row_id, &credentials).await {
+        if error.downcast_ref::<Refused>().is_some_and(|refused| refused.status == StatusCode::CONFLICT.as_u16()) {
+            return Err(AppError::unprocessable(vec![ValidationDetail::new(
+                "value_error",
+                vec![serde_json::json!("body"), serde_json::json!("authorization_header")],
+                "To change the endpoint or the CA certificate of this channel, send its authorization header and its tenant secret too: \
+                 the stored ones are sent only to the endpoint they were given for",
+                serde_json::Value::Null,
+            )]));
+        }
+        return Err(error.into());
+    }
+    transaction.commit().await?;
     Ok(row_id)
 }
 

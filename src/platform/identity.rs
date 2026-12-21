@@ -70,8 +70,15 @@ pub use unix_impl::{agent_account, current_process_is_admin, web_server_account}
 
 /// The account exists, but no agent may use it.
 #[derive(Debug, thiserror::Error)]
-#[error("it is not the account of a user, or it is an account of the system: an agent cannot use it")]
+#[error("it is not the account of a user, it is an account of the system, or its name holds a slash: an agent cannot use it")]
 pub struct NotForAgents;
+
+/// The domain and the name of an account are two values. A name with a slash in it would be
+/// a second way to name the account of another row, and on Windows a logon task in a folder
+/// of its own.
+fn plain_names(domain: &str, username: &str) -> bool {
+    ![domain, username].iter().any(|name| name.contains(['\\', '/']))
+}
 
 #[cfg(windows)]
 mod windows_impl {
@@ -81,7 +88,7 @@ mod windows_impl {
     use windows::Win32::Security::{CheckTokenMembership, LookupAccountNameW, PSID, SID_NAME_USE, SidTypeUser};
     use windows::core::{HSTRING, PCWSTR, PWSTR};
 
-    use super::{AccountId, NotForAgents, RUNNER_SERVICE_NAME, WEB_SERVICE_NAME};
+    use super::{AccountId, NotForAgents, RUNNER_SERVICE_NAME, WEB_SERVICE_NAME, plain_names};
     use crate::platform::ownership::{self, ADMINISTRATORS_SID, OwnedSid, sid_to_string};
 
     pub const USERS_SID: &str = "S-1-5-32-545";
@@ -92,6 +99,9 @@ mod windows_impl {
     /// test cases. A group would let in every member, and a service of the system must get
     /// neither: the web server is one, and it can write the row of an agent.
     pub fn agent_account(domain: &str, username: &str) -> Result<AccountId> {
+        if !plain_names(domain, username) {
+            bail!(NotForAgents);
+        }
         let (account, kind) = lookup_account(domain, username)?;
         if kind != SidTypeUser {
             bail!(NotForAgents);
@@ -201,9 +211,10 @@ mod windows_impl {
                 let (domain, username) = name.split_once('\\').unwrap_or(("", &name));
                 assert!(agent_account(domain, username).unwrap_err().is::<NotForAgents>(), "{name}");
             }
-            // The user who runs the tests.
+            // The user who runs the tests, and the same user with the domain inside the name.
             let me = std::env::var("USERNAME").unwrap();
             assert!(agent_account("", &me).unwrap().0.starts_with("S-1-5-21-"), "{me}");
+            assert!(agent_account("", &format!(".\\{me}")).unwrap_err().is::<NotForAgents>(), "{me}");
         }
 
         #[test]
@@ -231,16 +242,24 @@ mod unix_impl {
     use anyhow::{Context, Result};
     use nix::unistd::{Uid, User};
 
-    use super::{AccountId, NotForAgents, WEB_SERVER_USER};
+    use super::{AccountId, NotForAgents, WEB_SERVER_USER, plain_names};
 
-    /// The account of an agent: a user, never root nor the account of the web server.
+    /// The accounts of people start here; the accounts of the system (root, the database, xrdp,
+    /// the services of Alyvix) are below.
+    const FIRST_USER_ID: u32 = 1000;
+
+    /// The account of an agent: a user, never an account of the system (root is one) nor the
+    /// account of the web server.
     ///
     /// The account of an agent is let into the folder of its tenant and is sent the key of its
     /// test cases, which then run as that account. The web server must get neither, and it can
     /// write the row of an agent.
     pub fn agent_account(domain: &str, username: &str) -> Result<AccountId> {
+        if !plain_names(domain, username) {
+            anyhow::bail!(NotForAgents);
+        }
         let account = resolve_account(domain, username)?;
-        if account.0 == 0 || web_server_account().is_ok_and(|web| web == account) {
+        if account.0 < FIRST_USER_ID || web_server_account().is_ok_and(|web| web == account) {
             anyhow::bail!(NotForAgents);
         }
         Ok(account)
@@ -282,8 +301,10 @@ mod unix_impl {
         use super::{NotForAgents, agent_account};
 
         #[test]
-        fn root_is_not_the_account_of_an_agent() {
-            assert!(agent_account("", "root").unwrap_err().is::<NotForAgents>());
+        fn an_account_of_the_system_is_not_the_account_of_an_agent() {
+            for name in ["root", "daemon", "a/root"] {
+                assert!(agent_account("", name).unwrap_err().is::<NotForAgents>(), "{name}");
+            }
         }
     }
 }

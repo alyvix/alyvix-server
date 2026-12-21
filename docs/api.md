@@ -39,7 +39,7 @@ transaction (a new row is committed only when the value was stored).
 | --- | --- | --- |
 | sessions (`password`) | create, update (admin only) | `/super-admin/sessions`: `"********"` when stored, `null` when not; the other lists have no password field |
 | `/super-admin/settings` (`private_key`, the generic test case key) | PUT | `"********"` or `null` |
-| `/super-admin/otel` (`authorization_header`, `tenant_secret`, `ca_certificate`) | POST, PUT | `authorization_header`: `"********"` or `null` |
+| `/super-admin/otel` (`authorization_header`, `tenant_secret`, `ca_certificate`) | POST, PUT. A PUT that changes `endpoint` or `ca_certificate` must carry `authorization_header` and `tenant_secret` again when the channel has them (`422` otherwise): the stored ones are sent only to the endpoint that they were given for | `authorization_header`: `"********"` or `null` |
 | `/super-admin/nats-influxdb` (`nats_ca`, `nats_cert`, `nats_key`) | POST, PUT | not returned (as before) |
 
 The mask is always the same eight asterisks, whatever the length of the value. In an update, an

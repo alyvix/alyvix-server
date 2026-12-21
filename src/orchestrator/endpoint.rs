@@ -50,6 +50,7 @@ type Shared = Arc<Orchestrator>;
 pub enum Refusal {
     Forbidden(String),
     BadRequest(&'static str),
+    Conflict(&'static str),
     NotFound,
     Internal(anyhow::Error),
 }
@@ -68,6 +69,7 @@ impl IntoResponse for Refusal {
                 (StatusCode::FORBIDDEN, "forbidden", "this process may not use this operation".to_owned())
             }
             Self::BadRequest(message) => (StatusCode::BAD_REQUEST, "bad-request", message.to_owned()),
+            Self::Conflict(message) => (StatusCode::CONFLICT, "conflict", message.to_owned()),
             Self::NotFound => (StatusCode::NOT_FOUND, "not-found", "not found".to_owned()),
             Self::Internal(err) => {
                 tracing::error!(class_name = "OrchestratorEndpoint", "Internal request failed: {err:#}");
@@ -128,13 +130,19 @@ pub fn router(state: Shared) -> Router {
     let web = web
         .layer(DefaultBodyLimit::max(WEB_BODY_LIMIT))
         .layer(axum::middleware::from_fn_with_state(Arc::clone(&state), authorize_web));
-    // Only the measures carry screenshots: a body is read whole into the memory of this process.
+    // Only the measures carry screenshots: a body is read whole into the memory of this process,
+    // so an agent sends one at a time.
     let agent = Router::new()
         .route(agent::HANDSHAKE, post(handshake))
         .route(agent::LOG, post(agent_log))
         .route(agent::READY, get(agent_ready))
         .layer(DefaultBodyLimit::max(WEB_BODY_LIMIT))
-        .merge(Router::new().route(agent::PERFORMANCES, post(performances)).layer(DefaultBodyLimit::max(AGENT_BODY_LIMIT)))
+        .merge(
+            Router::new()
+                .route(agent::PERFORMANCES, post(performances))
+                .layer(DefaultBodyLimit::max(AGENT_BODY_LIMIT))
+                .layer(axum::middleware::from_fn_with_state(Arc::clone(&state), one_upload_per_agent)),
+        )
         .layer(axum::middleware::from_fn_with_state(Arc::clone(&state), authorize_agent));
     Router::new()
         .merge(web)
@@ -276,6 +284,18 @@ async fn handshake(
     Ok(Json(serde_json::json!({"success": true})))
 }
 
+/// The measures of an agent wait here, before their body is read, while another request of the
+/// same agent is still at work: the memory that one agent can take is one body.
+async fn one_upload_per_agent(State(state): State<Shared>, request: Request, next: Next) -> Response {
+    let Some(agent) = request.extensions().get::<AgentCaller>().map(|caller| caller.agent.id) else {
+        return Refusal::Internal(anyhow::anyhow!("the measures were not authorized as the request of an agent")).into_response();
+    };
+    let turn = Arc::clone(state.uploads.lock().unwrap_or_else(std::sync::PoisonError::into_inner).entry(agent).or_insert_with(|| Arc::new(tokio::sync::Semaphore::new(1))));
+    // The turns are never closed, so this never fails.
+    let _turn = turn.acquire().await;
+    next.run(request).await
+}
+
 async fn performances(
     State(state): State<Shared>,
     Extension(caller): Extension<AgentCaller>,
@@ -381,7 +401,29 @@ async fn delete_tenant_key(State(state): State<Shared>, Path(id): Path<i32>) -> 
     ok()
 }
 
+/// The stored credentials of a channel were given for one destination: its endpoint and the
+/// certificate authority that proves it. The endpoint is a column of the database, which the
+/// web server writes, so a new destination is taken only together with the credentials for
+/// it: otherwise who is inside the web server would have the stored ones sent to an address of
+/// its own.
 async fn put_otel(State(state): State<Shared>, Path(id): Path<i32>, Json(body): Json<OtelCredentials>) -> Answer<Value> {
+    let bound = state.secrets.get(SecretKey::OtelEndpoint(id)).await?;
+    let same_endpoint = body.endpoint.as_deref().is_none_or(|endpoint| bound.as_ref().is_some_and(|bound| bound.expose() == endpoint));
+    let stored_ca = state.secrets.get(SecretKey::OtelCaCertificate(id)).await?;
+    let same_ca = body.ca_certificate.as_deref().is_none_or(|ca| stored_ca.as_ref().is_some_and(|stored| stored.expose() == ca));
+    if !same_endpoint || !same_ca {
+        for (key, given) in [
+            (SecretKey::OtelAuthorization(id), &body.authorization_header),
+            (SecretKey::OtelTenantSecret(id), &body.tenant_secret),
+        ] {
+            if given.is_none() && state.secrets.contains(key).await? {
+                return Err(Refusal::Conflict("the endpoint and the certificate authority of a channel change only together with its credentials"));
+            }
+        }
+    }
+    if let Some(endpoint) = body.endpoint {
+        state.secrets.put(SecretKey::OtelEndpoint(id), SecretString::new(endpoint)).await?;
+    }
     for (key, value) in [
         (SecretKey::OtelAuthorization(id), body.authorization_header),
         (SecretKey::OtelTenantSecret(id), body.tenant_secret),
@@ -396,7 +438,7 @@ async fn put_otel(State(state): State<Shared>, Path(id): Path<i32>, Json(body): 
 }
 
 async fn delete_otel(State(state): State<Shared>, Path(id): Path<i32>) -> Answer<Value> {
-    for key in [SecretKey::OtelAuthorization(id), SecretKey::OtelTenantSecret(id), SecretKey::OtelCaCertificate(id)] {
+    for key in [SecretKey::OtelAuthorization(id), SecretKey::OtelTenantSecret(id), SecretKey::OtelCaCertificate(id), SecretKey::OtelEndpoint(id)] {
         state.secrets.delete(key).await?;
     }
     state.otel.invalidate(id).await;

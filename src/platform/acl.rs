@@ -309,8 +309,12 @@ mod imp {
 
     #[cfg(test)]
     mod tests {
-        use super::{FULL_CONTROL, MODIFY, READ_AND_EXECUTE, grants_write, writers};
-        use crate::platform::identity::{ADMINISTRATORS_SID, SYSTEM_SID};
+        use std::path::Path;
+
+        use super::{FULL_CONTROL, MODIFY, READ_AND_EXECUTE, apply, grants_write, writers};
+        use crate::platform::acl::{Mode, Right};
+        use crate::platform::identity::{ADMINISTRATORS_SID, AccountId, SYSTEM_SID};
+        use crate::platform::ownership::owns_the_machine;
 
         #[test]
         fn reading_is_not_writing() {
@@ -329,6 +333,40 @@ mod imp {
             let accounts = writers(&file).unwrap();
             std::fs::remove_file(&file).unwrap();
             assert!(accounts.iter().any(|account| account.0 != SYSTEM_SID && account.0 != ADMINISTRATORS_SID));
+        }
+
+        /// An account that can write a folder can put a junction into it, and turn the folder
+        /// itself into one when it is empty. What the junction names must keep its permissions.
+        #[test]
+        fn a_junction_keeps_the_permissions_of_the_folder_it_names() {
+            const GUESTS_SID: &str = "S-1-5-32-546";
+            let root = std::env::temp_dir().join(format!("alyvix-acl-{}", uuid::Uuid::new_v4()));
+            let (outside, folder, replaced) = (root.join("outside"), root.join("folder"), root.join("replaced"));
+            std::fs::create_dir_all(&outside).unwrap();
+            std::fs::create_dir_all(folder.join("plain")).unwrap();
+            std::fs::write(outside.join("secret"), "text").unwrap();
+            let junction = |link: &Path| {
+                // A junction needs no privilege, and the standard library cannot make one.
+                let made = std::process::Command::new("cmd.exe").args(["/C", "mklink", "/J"]).arg(link).arg(&outside).output().unwrap();
+                assert!(made.status.success(), "{made:?}");
+            };
+            junction(&folder.join("inside"));
+            junction(&replaced);
+            let lists = || [writers(&outside).unwrap(), writers(&outside.join("secret")).unwrap()];
+            let before = lists();
+            // Giving a folder to the Administrators needs an elevated process, as the orchestrator
+            // and the builds are: without one there is nothing to compare.
+            if owns_the_machine(&before[0][0].0) {
+                let guests = [(AccountId(GUESTS_SID.to_owned()), Right::Modify)];
+                apply(&folder, &guests, Mode::Tenant).unwrap();
+                apply(&replaced, &guests, Mode::Tenant).unwrap();
+                apply(&replaced, &[], Mode::Traverse).unwrap();
+                assert!(writers(&folder.join("plain")).unwrap().contains(&AccountId(GUESTS_SID.to_owned())));
+                assert_eq!(lists(), before);
+            }
+            std::fs::remove_dir(folder.join("inside")).unwrap();
+            std::fs::remove_dir(&replaced).unwrap();
+            std::fs::remove_dir_all(&root).unwrap();
         }
     }
 }

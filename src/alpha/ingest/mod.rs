@@ -583,7 +583,13 @@ mod tests {
         };
         let id = row.insert(db).await.unwrap().id;
         let ca = InternalCa::for_tests().certificate_pem().to_owned();
-        for (key, value) in [(SecretKey::OtelAuthorization(id), "Bearer test".to_owned()), (SecretKey::OtelTenantSecret(id), "tenant-of-the-test".to_owned()), (SecretKey::OtelCaCertificate(id), ca)] {
+        let credentials = [
+            (SecretKey::OtelEndpoint(id), format!("http://{address}")),
+            (SecretKey::OtelAuthorization(id), "Bearer test".to_owned()),
+            (SecretKey::OtelTenantSecret(id), "tenant-of-the-test".to_owned()),
+            (SecretKey::OtelCaCertificate(id), ca),
+        ];
+        for (key, value) in credentials {
             secrets.put(key, SecretString::new(value)).await.unwrap();
         }
         id
@@ -599,6 +605,11 @@ mod tests {
         let (address, received) = collector().await;
         let answering = otel_channel(db, &secrets, tenant_id, address).await;
         otel_channel(db, &secrets, tenant_id, silent_collector().await).await;
+        // A channel whose row was pointed to another collector after its credentials were stored,
+        // as who is inside the web server could do.
+        let (elsewhere, taken) = collector().await;
+        let pointed = otel_channel(db, &secrets, tenant_id, address).await;
+        db.execute_raw(statement("UPDATE open_telemetry SET endpoint = $1 WHERE id = $2", [format!("http://{elsewhere}").into(), pointed.into()])).await.unwrap();
 
         let report = std::env::temp_dir().join(format!("alyvix-ingest-test-{}.alyvix-report", Uuid::new_v4().simple()));
         std::fs::write(&report, &bytes).unwrap();
@@ -653,6 +664,8 @@ mod tests {
         }
         assert!(has("/v1/traces", "open_login") && has("/v1/traces", "/alpha/v1/ours/runs/"));
         assert!(has("/v1/metrics", "alyvix.measure.duration") && has("/v1/metrics", "open_login"));
+        // The credentials of a channel go only to the endpoint that they were given for.
+        assert!(taken.lock().unwrap().is_empty());
         // Neither the arguments nor the text attributes of a span leave.
         assert!(!has("/v1/traces", "https://example.com"));
         database.drop().await;
