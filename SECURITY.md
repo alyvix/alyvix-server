@@ -100,7 +100,7 @@ Trust boundaries, from the most to the least exposed:
 
 | Party | Windows | Linux | Rights |
 | --- | --- | --- | --- |
-| Orchestrator (service) | `LocalSystem`, service `AlyvixOrchestrator` | `root`, unit `alyvix-orchestrator.service` | Everything; it must read the secrets store, log off desktops, read other users' processes, set ACLs. |
+| Orchestrator (service) | `LocalSystem`, service `AlyvixOrchestrator` | `root`, unit `alyvix-orchestrator.service`, with seven capabilities and `NoNewPrivileges` (section 12) | Everything; it must read the secrets store, log off desktops, read other users' processes, set ACLs. |
 | Orchestrator (by hand) | Elevated prompt: `alyvix-server --orchestrator` | `sudo alyvix-server --orchestrator` | It refuses to start without Administrators / root. |
 | Web server (service) | Virtual account `NT SERVICE\AlyvixWebServer`, not in Administrators, only `SeChangeNotifyPrivilege` | User `alyvix-web`, only `CAP_NET_BIND_SERVICE` | Read its configuration, write its log folder, listen on its port. |
 | Web server (by hand) | Elevated prompt: `alyvix-server --webserver` | `sudo` (or as `alyvix-web`) | The orchestrator accepts it only from an administrator or the service account. |
@@ -768,7 +768,11 @@ does, so that a later installation proposes the same values; who wipes a machine
 
 The package installs:
 
-- `alyvix-orchestrator.service`: `User=root`, `ProtectSystem=full` with `ReadWritePaths=/etc/alyvix`
+- `alyvix-orchestrator.service`: `User=root` with a `CapabilityBoundingSet` of seven capabilities
+  (`CHOWN`, `DAC_OVERRIDE` and `FOWNER` for the owners, modes and ACLs of the files of other
+  accounts; `SETUID` and `SETGID` to write in the home of an agent as that account; `SYS_PTRACE`
+  to identify the process of a loopback connection; `NET_BIND_SERVICE` for an endpoint on a port
+  below 1024) and `NoNewPrivileges`, `ProtectSystem=full` with `ReadWritePaths=/etc/alyvix`
   (the orchestrator rewrites `config.json`; the test case folders and the homes stay writable
   because their paths come from `config.json`), `PrivateTmp`, `ProtectKernelTunables`,
   `ProtectKernelModules`, `ProtectKernelLogs`, `ProtectControlGroups`, `ProtectClock`,

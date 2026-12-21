@@ -12,6 +12,13 @@ ExecStart=/usr/lib/alyvix/server/alyvix-server --orchestrator
 # autostart entries in the homes of the agent accounts, sets the ACLs of the tenant folders and
 # reads /proc to identify its callers.
 User=root
+# Root, but only the powers that this needs: CHOWN, DAC_OVERRIDE and FOWNER for the owners, modes
+# and ACLs of the files of other accounts; SETUID and SETGID to write in a home as its account
+# (setfsuid); SYS_PTRACE to read /proc/<pid>/fd and /proc/<pid>/exe of the web server;
+# NET_BIND_SERVICE for an endpoint on a port below 1024. xrdp-sesexec runs as root, so no KILL.
+CapabilityBoundingSet=CAP_CHOWN CAP_DAC_OVERRIDE CAP_FOWNER CAP_SETUID CAP_SETGID CAP_SYS_PTRACE CAP_NET_BIND_SERVICE
+# Nothing that it starts gains more.
+NoNewPrivileges=yes
 Restart=on-failure
 RestartSec=5
 # Stopping disconnects and logs off every desktop.

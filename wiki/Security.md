@@ -12,7 +12,7 @@ in `SECURITY.md` of the repository.
 
 | Party | Windows | Linux | Container | Rights |
 | --- | --- | --- | --- | --- |
-| Orchestrator | `LocalSystem` | `root` | root, six capabilities | Everything: it holds the secrets, opens the desktops, sets permissions |
+| Orchestrator | `LocalSystem` | `root`, seven capabilities, `NoNewPrivileges` | root, six capabilities | Everything: it holds the secrets, opens the desktops, sets permissions |
 | Web server | `NT SERVICE\AlyvixWebServer`, only `SeChangeNotifyPrivilege` | `alyvix-web`, only `CAP_NET_BIND_SERVICE` | `alyvix-web`, no capability | Read its configuration, write its log folder, listen on its port |
 | Runner | `NT SERVICE\AlyvixRunner`, only `SeChangeNotifyPrivilege` | `alyvix-runner`, no capability | `10001`, no capability | Read its settings and the runtime, write its own folders, start the runtime |
 | Agent | The account of the agent | The account of the agent | | Its desktop and the folder of its tenant |
