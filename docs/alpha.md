@@ -148,7 +148,9 @@ takes no slot.
 
 - **`local_slots` is 0 today.** A run on the machine of the server must first have the identity of
   its tenant, which is not built yet, so the pool of the orchestrator has no local slots yet.
-- **`runners`** are the runners with at least one open connection, by name. `free` counts the
+- **`runners`** are the runners with at least one open connection, by name. An administrator
+  gets all of them; any other caller gets only the runners of the tenants of its token, so
+  one tenant does not learn the machines of another. `free` counts the
   connections that wait for a run, `busy` the ones with a run. A runner may have fewer connections
   than `slots` while it starts or after a connection ended. `tenant_id` is the only tenant that
   the runner serves. Without `alpha.runner.listen` the list is empty.
@@ -269,7 +271,7 @@ _Where an error of `/alpha/v1` gets its body. The route does not know the reques
 | `internal_error` | 500 | Anything else; the details are in the log |
 | `queue_full` | 503 | See [Schedules in the API](#schedules-in-the-api) |
 | `report_timeout` | 503 | See [The report file of a run](#the-report-file-of-a-run) |
-| `server_busy` | 503 | Too many large bodies, or too many uploaded files to unpack, at the same time: the request waited 30 seconds for its turn. Send it again |
+| `server_busy` | 503 | Too many large bodies, too many uploaded files to unpack, or too many screenshots and report files to build again for a download, at the same time: the request waited 30 seconds for its turn. Send it again |
 
 ## Test cases in the API
 
@@ -1023,7 +1025,7 @@ nothing else: it is the role of the token of a pipeline (see
 | 200 `{"run_id": "..."}` | The tenant has this run already: nothing changed, so a pipeline may send the same report again |
 | 409 `run_exists` | A run with the id of the report is stored already, but not in this tenant |
 | 413 `too_large` | The body is over 64 MiB (`REPORT_MAX_BYTES`, the limit of the report of a run of the server) |
-| 422 `report_invalid` | The file is not a report that can be read, or its start cannot be true. The message is the one of the reader or of `store`: it names the file, never the server |
+| 422 `report_invalid` | The file is not a report that can be read, or its start cannot be true. The message is the one of the reader or of `store`: it names the file, never the server. A report with more than 10 000 screenshots, with one of more than 50 megapixels or with more than 8 000 megapixels together is refused before any picture is decoded (`ingest/report.rs: pictures_fit`); the message says to take fewer screenshots or a smaller viewport |
 | 422 `testcase_unknown` | The tenant has no test case with the id of the report |
 
 - **The file is untrusted.** It is read with `ingest/report.rs: read` on the blocking pool, with
@@ -1629,7 +1631,10 @@ gives away the seats and the slots that are free._
   that the runner does not have, and reads the journal of systemd on Linux and the Application
   event log on Windows: both runs are stored as failed, and the message is there once.
 - **"Run now"** (`Scheduler::run_now`) needs a test case of the tenant that asks, and takes an
-  optional revision and location. At most 1000 runs wait at the same time. The route
+  optional revision and location. At most 1000 runs wait at the same time, and at most 500 of
+  one tenant, so that no tenant alone keeps the schedules of the others out: beyond that a
+  "run now" answers 503 `queue_full`, and a schedule misses that run and says so in the log
+  (a warning). The route
   `POST .../schedules/{schedule_id}/run-now` asks it with what its schedule runs.
 - **Before a run enters the queue** (`Scheduler::admit`) it gets its arguments, the names of its
   secrets and the names of its files, and its packages are checked against the allow list of the

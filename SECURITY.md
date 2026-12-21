@@ -107,7 +107,8 @@ Trust boundaries, from the most to the least exposed:
 **Why the runner has an account of its own.** A runner starts the programs of the folder that
 `runtime_home` of its `runner.json` names, and the code of the test cases runs with its account.
 As LocalSystem or root, whoever could change that file or that folder, or take a run over, would
-own the machine. So the runner never runs with those rights: its service has an account that is
+own the machine. So the runner never runs with those rights: on Linux `--runner` refuses to start
+as root, its service has an account that is
 not an administrator and has no privilege, and `--install-runner-service` refuses a `runner.json`
 that an account other than the Administrators and SYSTEM can change (see
 [A runner on a host](docs/alpha.md#a-runner-on-a-host)). The orchestrator, which is LocalSystem or
@@ -184,7 +185,9 @@ What the web server does so that a few clients cannot stop it for the others
 | Opens many connections | On Linux the service may hold 65536 open files (`LimitNOFILE`), not the 1024 of the default |
 | Sends a body without a valid token | Answers 401 and does not read the body |
 | Sends many large bodies at once (over 1 MiB, or of a size not stated) | Reads 8 at a time; a body is at most 64 MiB. The others wait up to 30 seconds, then get 503 with `Retry-After` (`server_busy` in `/alpha/v1`) |
-| Uploads many test case files or report files at once | Unpacks 4 at a time, because an unpacked file takes up to 256 MiB of memory however small it is. The others wait in the same way |
+| Uploads many test case files or report files at once | Unpacks 4 at a time, because an unpacked file takes memory however small it is: a test case up to 256 MiB, a report up to 512 MiB and its screenshots as pixels on top. The others wait in the same way. A turn ends with the work, not when the caller leaves |
+| Uploads a report with pictures made to cost time: very many, or very large ones of one colour, which are a few bytes each | Refuses it before any picture is decoded: at most 10 000 screenshots, 50 megapixels each, 8 000 megapixels together |
+| Downloads many screenshots or report files at once, each built again in memory | Builds 8 at a time. The others wait in the same way |
 
 A caller with a valid token can still take every turn of the large uploads with slow ones, and
 the others then wait or get 503; the requests with a small body are not touched. The log shows
@@ -834,6 +837,8 @@ The images, `compose.yaml` and the Helm chart are described in
   to `debug` to see them; the registry of the runners shows when each runner was last seen.
 - **What a runner sends is not trusted** also in the log and in the database: the code of a
   failed run is stored only when it is a short word, and its message is cut at 2000 characters.
+  The same holds for the codes and the messages inside a report file, of the run and of each
+  of its steps, whether a runner sent it or a client uploaded it.
   The session of a run comes from the process of the run, which a runner passes on as it is:
   the events that arrive in place of the answer to a command may take 1 MiB in one session,
   then the run ends as failed, so the code of a test case cannot fill the memory of the
@@ -980,7 +985,8 @@ volume is protected and backed up like the master key it holds.
 - **Memory**: secrets are not wiped from memory after use.
 - **Runs of the new test cases** (`docs/alpha.md`): a run has the account of the process that
   starts it and an environment of its own. On Windows it is inside a job object with limits,
-  which nothing it starts can leave. On Linux it is a process group: a process that leaves the
+  which nothing it starts can leave. On Linux it leads a session and a process group of its
+  own, so it never has the terminal of a runner that was started by hand; a process that leaves the
   group on purpose is not killed with the run, and the processes and the memory of one run are
   not limited, so a runner on Linux belongs in a container or in a service with limits of its
   own. An account for each tenant is not built yet. Runs on the machine of the server are off for this reason
