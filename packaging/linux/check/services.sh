@@ -40,6 +40,9 @@ finish() {
         sudo journalctl --unit alyvix-orchestrator --unit alyvix-web-server --no-pager --lines 300 || true
         log "log of PostgreSQL"
         cat "$work/pg.log" || true
+        # A service that cannot open its port names the port, not the program that holds it.
+        log "the programs that listen on this machine"
+        sudo ss --listening --tcp --numeric --processes || true
     fi
     exit "$status"
 }
