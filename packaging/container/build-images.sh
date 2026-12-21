@@ -56,6 +56,14 @@ else
     local_package=$(one_file "$SERVER_PACKAGE" "SERVER_PACKAGE" "Download the artifact alyvix-server-linux-packages of the workflow \"Linux packages\" of the repository alyvix/alyvix-server (Actions > Linux packages > the last run > Artifacts), unzip it and put the .deb next to images.env.")
     cp "$local_package" "$package"
 fi
+# The executable of the package runs as root in the server image: take only the package expected.
+if [ -n "$SERVER_PACKAGE_SHA256" ]; then
+    command -v sha256sum > /dev/null || fail "sha256sum is missing: install coreutils to check SERVER_PACKAGE_SHA256."
+    checksum=$(sha256sum "$package")
+    [ "${checksum%% *}" = "${SERVER_PACKAGE_SHA256,,}" ] ||
+        fail "The server package does not match SERVER_PACKAGE_SHA256 in images.env, so it is not used: it is damaged or not the package expected. Download it again from a source you trust. If the package is right, the checksum in images.env is wrong. $SHA256_HELP"
+    echo "== the server package has the checksum of SERVER_PACKAGE_SHA256"
+fi
 
 echo "== opening the server package"
 # dpkg-deb of the base image writes the files of the package as a tar stream; the tar of the host

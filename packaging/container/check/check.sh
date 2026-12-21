@@ -5,15 +5,17 @@
 # End-to-end check of the container deployment (compose.yaml with check/compose.check.yaml and
 # check/compose.nats.yaml):
 #
-#  1. PostgreSQL with TLS and the server start; the server runs as compose.yaml says (users,
-#     capabilities, files).
+#  1. PostgreSQL with TLS and the server start; the role of the server is no superuser and owns
+#     its database, and the superuser cannot log in over the network; the server runs as
+#     compose.yaml says (users, capabilities, files).
 #  2. An administrator creates a tenant, its OpenTelemetry channel, its NATS channel, a secret, a
 #     test case and a runner in the API, and gives the enrolment token to the runner container.
 #     The allow list of the Python packages of the tenant is sent and read back in the text
 #     format. A NATS server that asks every client for a certificate starts, with a Telegraf that
 #     reads the subjects of the channel as InfluxDB line protocol.
-#  3. The runner enrols and connects; it runs as compose.yaml says, and the browser starts with
-#     its sandbox under the system call filter of the image.
+#  3. The runner enrols and connects; it runs as compose.yaml says, it reaches the runner endpoint
+#     of the server and not the database, and the browser starts with its sandbox under the
+#     system call filter of the image.
 #  4. A schedule is created; its run happens on the runner, and its measures reach the
 #     collector, and Telegraf through NATS: the lines say what the API says of the measures.
 #  5. A package with compiled code, which the runner image does not have, goes on the allow list
@@ -184,6 +186,20 @@ make_nats_files
 
 log "database"
 start_database
+# The role of the server, asked as the superuser on the socket inside the database container.
+role=$(compose exec -T postgres psql --username postgres --dbname postgres --no-psqlrc --tuples-only --no-align --field-separator ' ' \
+    --command "SELECT r.rolsuper, r.rolcreatedb, r.rolcreaterole, pg_get_userbyid(d.datdba) FROM pg_roles r, pg_database d
+               WHERE r.rolname = 'alyvix' AND d.datname = 'alyvix_server'" < /dev/null) || fail "PostgreSQL could not be asked about the role alyvix"
+[ "$role" = "f f f alyvix" ] ||
+    fail "the role alyvix must not be a superuser nor create databases or roles, and must own alyvix_server (superuser, create databases, create roles, owner): $role"
+ok "the role alyvix of the server is no superuser, creates no database and no role, and owns alyvix_server"
+if compose exec -T postgres psql 'host=postgres dbname=postgres user=postgres sslmode=require' --no-password --command 'SELECT 1' \
+    < /dev/null > "$work/superuser" 2>&1; then
+    fail "the superuser postgres logged in over the network"
+fi
+grep --quiet --fixed-strings 'no pg_hba.conf entry' "$work/superuser" ||
+    fail "the superuser postgres was refused over the network, but not by the access file: $(cat "$work/superuser")"
+ok "the access file refuses the superuser postgres over the network"
 
 log "server"
 start_server
@@ -319,6 +335,7 @@ grep --extended-regexp '^(Uid|CapPrm|CapEff|CapBnd|CapAmb|NoNewPrivs|Seccomp):' 
 echo "listening $(awk '$4 == "0A" && $2 !~ /^0B00007F:/ {print $2}' /proc/net/tcp /proc/net/tcp6 | tr '\n' ' ')"
 echo "state $(stat --format '%U %a' /var/lib/alyvix-runner)"
 echo "identity $(stat --format '%U %a' /var/lib/alyvix-runner/identity.json)"
+echo "tmp $(awk '$2 == "/tmp" {print $4}' /proc/mounts)"
 case ",$(awk '$2 == "/" {print $4}' /proc/mounts)," in
     *,ro,*) echo "root_file_system read-only" ;;
     *) echo "root_file_system writable" ;;
@@ -340,6 +357,24 @@ ok "the root file system of the runner is read-only"
 [ "$(runner_fact state)" = "alyvix-runner 700" ] && [ "$(runner_fact identity)" = "alyvix-runner 600" ] ||
     fail "the state of the runner is $(runner_fact state), its key file $(runner_fact identity)"
 ok "the key and the certificate of the runner are in its volume, for its user only"
+limits=$(docker inspect --format '{{.HostConfig.PidsLimit}} {{.HostConfig.Memory}} {{.HostConfig.MemorySwap}}' "$(compose ps --quiet runner)")
+[ "$limits" = "2048 4294967296 4294967296" ] ||
+    fail "the runner container has the limits $limits (processes, memory, memory with swap), not 2048 4294967296 4294967296"
+[[ ",$(runner_fact tmp)," == *,size=2097152k,* ]] || fail "the /tmp of the runner is not limited to 2 GiB: $(runner_fact tmp)"
+ok "the runner container has its limits: 2048 processes and threads, 4 GiB of memory and no swap, 2 GiB of /tmp"
+
+# runner_connects HOST PORT: the exit code of connect_probe (common.sh) in the runner container.
+runner_connects() { compose exec -T runner /opt/alyvix/runtime/bin/python -I -c "$connect_probe" "$1" "$2"; }
+runner_connects server 7444 || fail "the runner container cannot open a connection to server:7444, so the probe below would prove nothing"
+postgres_address=$(docker inspect --format '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "$(compose ps --quiet postgres)")
+[ -n "$postgres_address" ] || fail "the address of the database container could not be read"
+for target in postgres "$postgres_address"; do
+    reached=0
+    runner_connects "$target" 5432 || reached=$?
+    [ "$reached" = 3 ] ||
+        fail "the runner container reached the database at $target:5432, or the probe failed (exit code $reached): the database must be on a network of its own (compose.yaml, networks)"
+done
+ok "the runner container reaches server:7444 and not the database, neither by its name nor at $postgres_address:5432"
 
 compose exec -T runner /opt/alyvix/runtime/bin/python -I -c 'import alyvix._native' ||
     fail "the native module of the runtime does not load in the image"
@@ -444,7 +479,8 @@ mkdir "$work/allow-list"
     cd "$work/allow-list"
     echo 'msgpack==1.1.2' > requirements.in
     python3 -m venv allow-list-tools
-    allow-list-tools/bin/python -m pip install pip-tools uv
+    # A fixed version: the license of the check is on this machine while the tool runs.
+    allow-list-tools/bin/python -m pip install uv==0.14.0
     allow-list-tools/bin/uv pip compile --python-version 3.12 requirements.in -o requirements.txt
     allow-list-tools/bin/uv pip compile --generate-hashes --python-version 3.12 requirements.txt -o allow-list.txt
 )

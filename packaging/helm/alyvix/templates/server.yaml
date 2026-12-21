@@ -37,7 +37,22 @@ spec:
     - name: https
       port: 8443
       targetPort: https
-    # For the runners only.
+---
+# The runner endpoint has a Service of its own, always ClusterIP: a server.service.type of
+# LoadBalancer or NodePort publishes HTTPS only, never the endpoint of the runners.
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $fullname }}-server-runners
+  labels:
+    {{- include "alyvix.labels" . | nindent 4 }}
+    app.kubernetes.io/component: server
+spec:
+  type: ClusterIP
+  selector:
+    {{- include "alyvix.selector" . | nindent 4 }}
+    app.kubernetes.io/component: server
+  ports:
     - name: runners
       port: 7444
       targetPort: runners

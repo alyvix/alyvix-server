@@ -9,6 +9,8 @@
 #   AUTHORITY_FILE     the certificate of the internal authority of the server
 #                      (/var/lib/alyvix/certs/internal/ca.crt in the server container)
 #   RUNNER_TOKEN_FILE  the one-time enrolment token of the runner; owner 10001, mode 0400
+# Optional: ALYVIX_RUNNER_MEMORY, the memory of the runner container (default 4g; start.sh takes
+# it from RUNNER_MEMORY of images.env).
 
 name: alyvix
 
@@ -30,11 +32,14 @@ services:
       pg-tls-init:
         condition: service_completed_successfully
     environment:
-      POSTGRES_USER: alyvix
-      # The official image reads the file as root at its start.
+      # The official image reads the file as root at its start, and makes a new cluster only with
+      # a password. pg-init-role.sh gives it to the role alyvix of the server, which is no
+      # superuser, and takes it away from the bootstrap superuser postgres.
       POSTGRES_PASSWORD_FILE: /run/secrets/alyvix_db_password
     secrets:
       - alyvix_db_password
+    # Only on the network of the database: the code of a test case in the runner cannot reach it.
+    networks: [database]
     command:
       - -c
       - ssl=on
@@ -47,8 +52,12 @@ services:
     volumes:
       - pgtls:/pgtls:ro
       - pgdata:/var/lib/postgresql
+      # Run once, when the volume pgdata is new.
+      - ./pg-init-role.sh:/docker-entrypoint-initdb.d/alyvix-role.sh:ro
     healthcheck:
-      test: [CMD, pg_isready, --username, alyvix]
+      # Over TCP: while the image makes a new cluster, its server listens on the socket only.
+      # A refusal of the access file still counts as an answer.
+      test: [CMD, pg_isready, --host, 127.0.0.1, --username, alyvix]
       interval: 2s
       retries: 60
 
@@ -71,6 +80,8 @@ services:
     depends_on:
       postgres:
         condition: service_healthy
+    # The database, and the default network of the runner, the channels and the clients.
+    networks: [default, database]
     environment:
       ALYVIX_SERVER__PORT: "8443"
       ALYVIX_SERVER__LOG_LEVEL: ${ALYVIX_LOG_LEVEL:-error}
@@ -102,11 +113,18 @@ services:
     security_opt:
       - no-new-privileges:true
       - seccomp=runner-seccomp.json
+    # Limits of the whole runner, its runs included, so that a test case cannot take the host:
+    # about 1 GiB of memory and 300 processes and threads for each slot with a browser (see
+    # docs/containers.md, "Limits of a runner"). /dev/shm and /tmp are memory and count too. No
+    # swap: a run over the limit ends instead of slowing the host down.
+    pids_limit: 2048
+    mem_limit: ${ALYVIX_RUNNER_MEMORY:-4g}
+    memswap_limit: ${ALYVIX_RUNNER_MEMORY:-4g}
     # The browser keeps its shared memory here.
     shm_size: 1gb
     tmpfs:
-      # The folders of the runs.
-      - /tmp:mode=1777
+      # The folders of the runs, and the downloads of the installer of the Python packages.
+      - /tmp:mode=1777,size=2g
     environment:
       ALYVIX_RUNNER_ORCHESTRATOR: server:7444
     secrets:
@@ -115,6 +133,12 @@ services:
     volumes:
       # The key and the certificate of the runner, and the Python packages of the test cases.
       - runner-state:/var/lib/alyvix-runner
+
+networks:
+  # PostgreSQL and the server only. Internal: no route out of it, and Docker keeps the other
+  # networks out. Every other service is on the default network.
+  database:
+    internal: true
 
 volumes:
   pgtls:

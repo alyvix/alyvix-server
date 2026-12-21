@@ -31,7 +31,10 @@ The rules that stay the same everywhere:
   from the environment.
 - The server drops every capability and adds back only six (see [Capabilities](#capabilities)),
   with `no-new-privileges`.
-- A runner is an unprivileged user with no capability, no listening port and no database address.
+- A runner is an unprivileged user with no capability and no listening port. It holds no
+  database address. In Compose its network does not reach the database; in Kubernetes the
+  address of the database goes into the blocked ranges of the runners (see
+  [The network of the runners](#the-network-of-the-runners)).
 - A runner serves one tenant. Each runner is one row of the runner registry, with its own one-time
   token and its own volume.
 - The orchestrator never starts a program from a path that a configuration value chooses.
@@ -46,10 +49,12 @@ value:
 | Value | What it chooses | Used by |
 | --- | --- | --- |
 | `SERVER_PACKAGE` | The `.deb` of the server: a file (`*` matches any text, so the default takes the one `.deb` next to `images.env`) or an `https://` address | build |
+| `SERVER_PACKAGE_SHA256` | The SHA-256 checksum of that package. Needed for an `https://` address, checked when given for a file: the build stops when the package does not match (see [Base images and checksums](#base-images-and-checksums)) | build |
 | `RUNTIME_WHEEL` | The wheel of the runtime for Linux x86-64 (`alyvix_alpha-*.whl`) | build |
 | `SERVER_IMAGE`, `RUNNER_IMAGE` | The names and tags of the two images | build, start |
 | `BROWSERS` | The browsers of the runner image: `chromium` (needed), `firefox`, `webkit` | build |
 | `EXTRA_PYTHON_PACKAGES` | More Python packages in the runtime of the runner image, as pip writes them | build |
+| `RUNNER_MEMORY` | The memory of the runner container, `4g` by default (see [Limits of a runner](#limits-of-a-runner)) | start |
 | `HOST_FILES_DIR` | The folder of the host for the database password, the authority certificate and the token of the runner (default `/srv/alyvix`) | start |
 | `MAPPING_FILE`, `JWT_PUBLIC_KEY_FILE` | The role mapping and the public key of the signed tokens | start |
 
@@ -122,7 +127,9 @@ Windows folder shared with Docker Desktop does not keep. That is why there is no
    with mode `0400`.
 3. It writes `.env` next to `compose.yaml`, so every `docker compose` command run in that folder
    finds the same files and images.
-4. It starts PostgreSQL, puts `mapping.json` and the key into the configuration volume with a
+4. It starts PostgreSQL, and stops when the database was made by an earlier `compose.yaml`
+   (see [A database made by an earlier compose.yaml](#a-database-made-by-an-earlier-composeyaml)).
+   It puts `mapping.json` and the key into the configuration volume with a
    one-time container, starts (or replaces) the server container and waits for HTTPS on
    `127.0.0.1:8443`. A replaced container keeps its license: the host name and the volumes stay.
 5. It copies the certificate of the internal authority into `authority.crt`.
@@ -142,9 +149,11 @@ flowchart LR
     admin["Administrator (browser or API client)"]
     subgraph host["Host"]
         files["Files of the host:<br/>DB_PASSWORD_FILE<br/>AUTHORITY_FILE<br/>RUNNER_TOKEN_FILE"]
-        subgraph network["Compose network"]
+        subgraph database["Network database (internal)"]
             postgres["postgres<br/>PostgreSQL 18, TLS only"]
-            subgraph server["server (alyvix-server image)"]
+        end
+        subgraph network["Network default"]
+            subgraph server["server (alyvix-server image), on both networks"]
                 orchestrator["alyvix-server --orchestrator<br/>root, six capabilities"]
                 web["alyvix-server --webserver<br/>alyvix-web, no capability"]
             end
@@ -174,12 +183,46 @@ flowchart LR
 ```
 
 _The containers of `compose.yaml`. Only port 8443 of the web server is published, on the loopback
-address of the host; the runner endpoint (7444) and the database stay inside the Compose network.
-Dotted lines are mounts._
+address of the host; the runner endpoint (7444) stays inside the default network, and the
+database is on the internal network `database`, which only the server joins besides it. Dotted
+lines are mounts._
 
 The service `pg-tls-init` runs once before PostgreSQL: it makes the certificates of the database
 with `alyvix-server --db-tls-init`, under the host name `postgres`, and an access file that allows
-TLS connections only (`hostssl ... scram-sha-256`, `hostnossl ... reject`).
+over the network only the role `alyvix`, only to the databases `alyvix_server` and `postgres`, and
+only with TLS (`hostssl alyvix_server,postgres alyvix ... scram-sha-256`, `hostnossl ... reject`).
+
+When the volume `pgdata` is new, the image of PostgreSQL makes the cluster with its bootstrap
+superuser `postgres` and runs
+[packaging/container/pg-init-role.sh](../packaging/container/pg-init-role.sh): the role `alyvix`
+of the server logs in with the password of `DB_PASSWORD_FILE`, is no superuser, creates no
+database and no role, and owns the database `alyvix_server`. The superuser then loses its
+password: it logs in only on the socket inside the database container
+(`docker compose exec postgres psql --username postgres`). The password goes to `psql` through
+its environment, never on a command line or into a log.
+
+### A database made by an earlier compose.yaml
+
+Earlier versions of `compose.yaml` made the role `alyvix` the superuser of PostgreSQL, and a
+volume `pgdata` keeps its cluster. `start.sh` stops with a message when it finds such a
+database. Move the data into a database made by the current files, in `packaging/container`:
+
+```bash
+docker compose stop runner server
+# Every run and setting of the server, without owners: the restore makes them the role's.
+docker compose exec -T postgres pg_dump --username alyvix --format custom --no-owner --no-acl alyvix_server > alyvix_server.dump
+docker compose down
+docker volume rm alyvix_pgdata alyvix_pgtls
+docker compose up --detach --wait postgres
+docker compose exec -T postgres pg_restore --username alyvix --dbname alyvix_server --no-owner --no-acl < alyvix_server.dump
+sudo ./start.sh
+```
+
+`pg_restore` names each statement it could not apply. When it names one, do not run `start.sh`
+on the incomplete database: keep `alyvix_server.dump`, which holds every run, and send the
+message of `pg_restore` to the support of Alyvix. The dump holds the data of the server in clear
+(no secret: those are in the state volume): delete it once the server runs. The volumes of the server and of the runner are not
+touched.
 
 ## Building the images
 
@@ -228,6 +271,31 @@ engine in `BROWSERS`, or change the engine of the test case.
 - Both images use the BuildKit syntax (`COPY --chmod`, `RUN --mount`), which `docker build` uses
   by default.
 
+### Base images and checksums
+
+**The server package.** Its executable runs as root in the server image, so `build-images.sh`
+and `build-images.ps1` check it against `SERVER_PACKAGE_SHA256` of `images.env`. The value is
+needed when `SERVER_PACKAGE` is an `https://` address, and checked when it is given for a file.
+The workflow "Linux packages" writes the file `SHA256SUMS` next to the packages (in the artifact
+`alyvix-server-linux-packages`; no release is published yet). Or compute the
+value on a copy you trust: `sha256sum alyvix-server_2.9.1-1_amd64.deb` on Linux,
+`Get-FileHash -Algorithm SHA256 .\alyvix-server_2.9.1-1_amd64.deb` on Windows. When the package
+does not match, the build stops and says so; download the package again, and take the
+checksum again from where the package is published.
+
+**The base images stay tags.** `ubuntu:24.04` (both images), `postgres:18.7` (Compose and the
+check of the chart), `docker/dockerfile:1` (the syntax line of the Dockerfile) and `almalinux:9`
+(the build of the Linux packages) are named by tag, not by digest. A tag moves to the image with
+the latest security updates; a digest would keep the old image, with its known faults, until
+somebody moves it by hand. To pin them, for a build that must be the same every time, write the
+digest after the tag, and change it when the tag moves:
+
+```bash
+docker pull ubuntu:24.04 && docker image inspect --format '{{index .RepoDigests 0}}' ubuntu:24.04
+# ubuntu@sha256:<64 hexadecimal digits>: write FROM ubuntu:24.04@sha256:<...> in the Dockerfile,
+# and image: postgres:18.7@sha256:<...> in compose.yaml, the same way.
+```
+
 ## Configuration
 
 The server takes its settings from the `ALYVIX_*` variables of `compose.yaml` (see the README,
@@ -246,7 +314,7 @@ keys are described in [docs/alpha.md](alpha.md#on-the-machine-of-the-runner).
 
 | Variable | File | Owner and mode on the host |
 | --- | --- | --- |
-| `DB_PASSWORD_FILE` | The password of the database user `alyvix`. PostgreSQL takes it at its first start, the orchestrator at every start | root, `0600` or `0400`: the orchestrator refuses any other |
+| `DB_PASSWORD_FILE` | The password of the database role `alyvix`, which is no superuser. PostgreSQL takes it when it makes its cluster, the orchestrator at every start | root, `0600` or `0400`: the orchestrator refuses any other |
 | `AUTHORITY_FILE` | The certificate of the internal authority of the server. Not a secret, but nobody may change it | readable by user 10001 |
 | `RUNNER_TOKEN_FILE` | The one-time enrolment token of the runner | user 10001, `0400` |
 
@@ -256,7 +324,9 @@ missing, so create the two files of the runner empty before the first start, and
 later (a bind mount keeps the file, not its name).
 
 Optional variables: `ALYVIX_SERVER_IMAGE` and `ALYVIX_RUNNER_IMAGE` (the images, default
-`alyvix-server:latest` and `alyvix-runner:latest`), `ALYVIX_LOG_LEVEL` (default `error`).
+`alyvix-server:latest` and `alyvix-runner:latest`), `ALYVIX_LOG_LEVEL` (default `error`),
+`ALYVIX_RUNNER_MEMORY` (the memory of the runner, default `4g`; `start.sh` writes it from
+`RUNNER_MEMORY` of `images.env`).
 
 ## First start, step by step
 
@@ -367,8 +437,120 @@ With `no-new-privileges`, and the container has its own process namespace: never
 no capability at all: the change of user drops them, and `setpriv --no-new-privs` keeps it that way.
 
 **Runner.** User 10001, `cap_drop: [ALL]` and nothing added, `no-new-privileges`, a read-only root
-file system, `/tmp` as a `tmpfs` for the folders of the runs. It has no listening port and no
-database address: it only dials the runner endpoint of the server.
+file system, `/tmp` as a `tmpfs` for the folders of the runs. It has no listening port and holds
+no database address: it dials the runner endpoint of the server, and the pages of the test cases.
+
+## Limits of a runner
+
+The code of a test case runs in a runner and is not trusted. One run must not take the memory,
+the processes or the disk of the machine. The limits hold for the whole runner (all its slots
+together), because the runner gives each run a process group, not a container of its own.
+
+| Limit | Compose (`compose.yaml`) | Helm chart (`values.yaml`) | Linux service (`alyvix-runner.service`) |
+| --- | --- | --- | --- |
+| Memory | `mem_limit`, 4 GiB (`RUNNER_MEMORY` of `images.env`) | `runner.resources.limits.memory`, 4 GiB; request 1 GiB | `MemoryMax=4G` |
+| Swap | none (`memswap_limit` equal to the memory) | none (Kubernetes gives no swap by default) | `MemorySwapMax=0` |
+| Processes and threads | `pids_limit: 2048` | the `podPidsLimit` of the kubelet (a setting of the cluster) | `TasksMax=2048` |
+| CPU | none | `runner.resources.limits.cpu`, 4; request 0.5 | none |
+| `/tmp` (the folders of the runs) | 2 GiB `tmpfs`, counted in the memory | `runner.tmpSize`, 2 GiB | the private `/tmp` of the service, on the disk of the machine |
+
+**How the defaults were chosen.** One slot runs Chromium and the runtime: about 1 GiB at most for
+an ordinary web page, and about 300 processes and threads. 4 GiB holds three slots with the
+shared memory of the browsers and some files in `/tmp`; 2048 tasks hold about six slots and still
+stop a process that forks without end. Without swap, a run that takes too much memory ends at once
+instead of making every other run slow.
+
+**How to raise them.** A runner with more slots, or with heavy pages, needs more: count about
+1 GiB for each slot.
+
+- Compose: `RUNNER_MEMORY=8g` in `images.env`, then `sudo ./start.sh`. For more processes or a
+  larger `/tmp`, change `pids_limit` or the `size` of `/tmp` in `compose.yaml`.
+- Helm: `runner.resources.limits.memory`, `runner.tmpSize` and `runner.shmSize` in your values.
+- Linux service: `sudo systemctl edit alyvix-runner`, then for example `[Service]`,
+  `MemoryMax=8G` and `TasksMax=4096`, and `sudo systemctl restart alyvix-runner`.
+
+**What a user sees.** When the memory is full, the kernel ends the largest process of the runner,
+which is nearly always the browser of one run: that run fails, the other runs go on (the unit
+sets `OOMPolicy=continue` so that systemd does not stop the whole runner for it). If the kernel
+ends the runner itself, the container or the unit starts it again, and the runs it had are stored as failed with the code `runner_lost`. When the processes are at
+the limit, a new process or thread cannot start and the run that asks for it fails. When `/tmp`
+is full, the run that writes fails with "No space left on device" in its log; in Kubernetes the
+kubelet evicts a runner pod whose `/tmp` grows over `runner.tmpSize`, so all its runs end with
+`runner_lost` and the Deployment starts a new pod. A run that fails
+for one of these reasons again and again is the sign to raise the limit.
+
+## The network of the runners
+
+The code of a test case runs in a runner and is not trusted. A runner must reach the runner
+endpoint of the server and the applications under test, and nothing that would give it more.
+
+```mermaid
+flowchart LR
+    subgraph default["Network default"]
+        runner["runner"]
+        server["server<br/>(on both networks)"]
+    end
+    subgraph database["Network database, internal"]
+        postgres["postgres"]
+    end
+    apps["Applications under test,<br/>the internet"]
+    runner -->|"TLS to server:7444"| server
+    server -->|"TLS to postgres:5432"| postgres
+    runner -->|"through the host"| apps
+    runner -. "no route: not on the network" .-> postgres
+```
+
+_Compose. PostgreSQL is only on the internal network `database`, which the server joins besides
+the default network; the runner, and every other service, is only on the default network, so it
+neither resolves the name `postgres` nor reaches its address. The check of the workflow tries
+both._
+
+```mermaid
+flowchart LR
+    subgraph cluster["Cluster"]
+        runners["Runner pods of the release"]
+        server["Server pod"]
+        other["Other pods"]
+        dns["DNS"]
+    end
+    apps["Applications under test,<br/>the database if not blocked"]
+    blocked["runnerBlockedRanges<br/>default 169.254.0.0/16, fd00:ec2::/32"]
+    runners -->|"TCP 7444, Service release-server-runners"| server
+    runners -->|"port 53"| dns
+    runners -->|"any other address"| apps
+    runners -. "refused by the NetworkPolicy" .-> blocked
+    other -->|"TCP 8443, Service release-server"| server
+    other -. "refused: TCP 7444" .-> server
+    other -. "refused: every port" .-> runners
+```
+
+_The Helm chart, with `networkPolicy.enabled` (the default). The server takes HTTPS from
+anywhere and the runner endpoint only from the runner pods of the release. The runner endpoint
+has a Service of its own, always `ClusterIP`, so a `LoadBalancer` or a `NodePort` for HTTPS
+(`server.service.type`) does not publish it outside the cluster. The server's own traffic out
+(database, NATS, OpenTelemetry, identity provider) is not limited. A runner pod takes nothing
+in, and goes out to DNS, to the runner endpoint and to every address but the blocked ranges.
+The check of the workflow tries, from a pod that is not a runner, that HTTPS answers and the
+runner endpoint does not._
+
+**Kubernetes.** The policies work only with a network plugin that enforces NetworkPolicies
+(Calico, Cilium and most others do; kind does from v0.24). The default blocked ranges are the
+link-local ones, where the metadata service of a cloud node gives the credentials of the node
+(`169.254.169.254`, and `fd00:ec2::254` on AWS). Private ranges are not blocked, because the
+applications under test are often there. Add to `networkPolicy.runnerBlockedRanges` the ranges of
+the pods and of the Services of the cluster and the address of the database, unless a test case
+must reach one of them: a runner still reaches DNS and the runner endpoint, which have rules of
+their own.
+
+**Docker host.** Compose cannot block an address outside its networks: a runner container
+reaches everything the host reaches, the metadata service of a cloud machine included. On a
+cloud machine, close it for the containers on the host: drop what the containers send to it in
+the chain `DOCKER-USER` of the firewall, which Docker keeps for the rules of the administrator
+(`iptables -I DOCKER-USER -d 169.254.169.254 -j DROP`, and the same with `ip6tables` for
+`fd00:ec2::254`; make the rule permanent with the firewall tools of the host), or make the
+metadata service answer only on the host itself (on AWS: tokens required and a hop limit of 1,
+which a container behind the bridge of Docker does not reach). The server does not use the
+metadata service either.
 
 ## The browser sandbox and the system call filter
 
@@ -386,8 +568,18 @@ So the runner uses its own filter,
 filter of Docker (`profiles/seccomp/default.json` of `github.com/moby/profiles`, commit
 `9ee3204f0d0cfa19ca2c6a7b0fcf5a2b353954ae`) with one rule added at the top, which allows
 `chroot`, `clone`, `setns` and `unshare` without a capability. Everything else is as in the
-default filter. The new namespaces give no power over the host: they are owned by user 10001, and
-`no-new-privileges` still holds.
+default filter. The rule holds for every process of the container, not only for the browser: the
+code of a test case may create user and network namespaces too. Inside its own user namespace a
+process holds every capability, though only over what that namespace owns: it gets no right on
+the files, the processes or the network of the host, and `no-new-privileges` still holds. What is
+given up is kernel surface: in such a namespace the code reaches parts of the kernel (for example
+the configuration of network interfaces, packet filters and mounts of its own) that the default
+filter of Docker keeps away from an unprivileged container, and a fault in one of those parts
+of the kernel can be used to break out of the container. This is accepted because a browser
+without its sandbox is the larger danger: every page that a test case opens is then one fault of
+the browser away from the account of the runner. Keep the kernel of the hosts of the runners up to date; where
+that is not enough, run the runners without the filter (the browser then starts without its
+sandbox) or on a host of their own.
 
 On an Ubuntu host from 23.10 on, AppArmor also restricts unprivileged user namespaces
 (`kernel.apparmor_restrict_unprivileged_userns = 1`) to programs under a profile that allows them.
@@ -476,7 +668,9 @@ orchestrator asks. No value of the chart holds a secret, only names of existing 
 ConfigMaps. `mapping.json` and the key of the signed tokens come from the ConfigMap of
 `server.jwtConfigMap`; an init container copies them into the configuration volume at every start
 of the server pod, because the orchestrator sets the owner and the mode of both files and a mounted
-ConfigMap is read-only. The filter of the runners must be copied to the nodes.
+ConfigMap is read-only. The filter of the runners must be copied to the nodes. NetworkPolicies
+limit the network of the runner pods and of the runner endpoint (see
+[The network of the runners](#the-network-of-the-runners)).
 
 ## What the workflow checks
 
@@ -512,11 +706,14 @@ tried.
 | `start.sh` puts `mapping.json` and the key into the configuration volume: a token signed with that key is accepted | Tried |
 | `start.sh` run again with the token in its file starts the runner, which enrols and connects | Tried |
 | `build-images.ps1` on Windows with Docker Desktop | **Not tried** |
-| `SERVER_PACKAGE` as an `https://` address | **Not tried**: no release is published yet |
+| `SERVER_PACKAGE` as an `https://` address | **Not tried**: no release is published yet (an address without `SERVER_PACKAGE_SHA256` is refused before any download: tried) |
+| `SERVER_PACKAGE_SHA256`: a package with a wrong checksum is refused, the right checksum builds | Tried with `build-images.sh`; `build-images.ps1` **not tried** |
 | The `.deb` of the workflow "Linux packages" (built on Enterprise Linux 9) in the images | **Not tried**: the workflow packs the executable it built on Ubuntu 24.04 |
 | The wheel of the workflow "Wheels" of `alyvix/alyvix` (manylinux) in the runner image | **Not tried**: the workflow builds the wheel on Ubuntu 24.04 |
 | `BROWSERS` other than `chromium`, and `EXTRA_PYTHON_PACKAGES` | **Not tried** |
 | PostgreSQL 18 with TLS only; the server connects to it with `password_file` | Tried |
+| The role `alyvix` of the server is no superuser, creates no database and no role, and owns `alyvix_server`; the superuser `postgres` is refused over the network by the access file | Tried (in the cluster of kind too: the role is no superuser) |
+| `start.sh` on a database made by an earlier `compose.yaml` stops with the steps of [A database made by an earlier compose.yaml](#a-database-made-by-an-earlier-composeyaml), and those steps | **Not tried** |
 | The orchestrator runs as root, the web server as `alyvix-web` with no capability | Tried |
 | The server container: every capability dropped but six, `no-new-privileges`, its own process namespace | Tried |
 | The password file is root's with mode `0600`; `config.json` holds no password | Tried |
@@ -525,6 +722,8 @@ tried.
 | The allow list of the Python packages of the tenant is sent and read back as a requirements file with hashes, with the `curl` options of [docs/packages.md](packages.md), and comes back the same; it is read as JSON too, and a list with a wrong line is refused with the number of the line; the empty list is put back after | Tried |
 | The runner enrols with its one-time token and connects; it reports its runtime, the capability `browser`, the browser engine `browser:chromium`, and a browser that starts with its sandbox (`browser_sandbox`) | Tried |
 | The runner runs as 10001 with no capability, `no-new-privileges`, a system call filter, a read-only root, no listening port; its key is in its volume, mode `0600` | Tried |
+| The runner container reaches `server:7444` and not the database, neither by the name `postgres` nor at the address of its container | Tried |
+| The runner container has its limits: 2048 processes, 4 GiB of memory, no swap, a `/tmp` of 2 GiB | Tried (the settings; a run that reaches a limit is not tried) |
 | The wheel built on Ubuntu 24.04 loads its native module in the image | Tried |
 | The browser starts with its sandbox under `runner-seccomp.json` | Tried (the result under the default filter of Docker is printed as a note) |
 | A schedule runs the test case on the runner container; the page is inside the Compose network | Tried, when the license secret is given |
@@ -545,6 +744,9 @@ tried.
 | A read-only mount of `config.json` | **Not tried**, avoided by design: the entry point writes the file into the configuration volume |
 | Docker secrets other than a file of the host (Swarm, external secrets) | **Not tried** |
 | The Helm chart in a cluster of one node made with kind, with the commands of the wiki: password Secret `0400` with no `fsGroup`, the init container that copies `mapping.json` and the key, `--license-request` and `--import-license` in the server pod, the runner with the filter on the node enrols, connects and runs a test case with the browser | Tried |
+| The NetworkPolicies of the chart in kind: a pod that is not a runner reaches HTTPS of the server, and not its runner endpoint (through the Service and at the address of the pod) | Tried |
+| The Service of HTTPS has port 8443 only; the runner endpoint has a `ClusterIP` Service of its own, which the runners dial | Tried |
+| The egress rules of the runner pods: the blocked ranges are refused | **Not tried**: a cluster of kind has no metadata service; the runner reaches its server and the page of the test case through these rules |
 | The Helm chart in other distributions of Kubernetes, with other storage classes or more than one node | **Not tried** |
 | The sandbox of the browser in a runner pod under the AppArmor profile of the container runtime of a node with `kernel.apparmor_restrict_unprivileged_userns = 1` | **Not tried**: the pods of kind run without AppArmor, so the check sets the kernel setting to 0 |
 | The orchestrator as a Windows service with `password_file` | **Not tried** here (not a container topic) |

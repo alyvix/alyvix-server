@@ -1,0 +1,91 @@
+# SPDX-FileCopyrightText: 2026 Alan Pipitone
+# SPDX-License-Identifier: AGPL-3.0-or-later
+
+{{- /* The network around the pods of the release. The code of a test case in a runner is not
+trusted: a runner pod reaches DNS, the runner endpoint of the server and everything else but the
+ranges of networkPolicy.runnerBlockedRanges, and no pod reaches a runner. The runner endpoint
+takes enrolments without a client certificate, so only the runner pods of the release reach it. */}}
+{{- if .Values.networkPolicy.enabled }}
+{{- $fullname := include "alyvix.fullname" . }}
+{{- $ipv4 := list }}
+{{- $ipv6 := list }}
+{{- range .Values.networkPolicy.runnerBlockedRanges }}
+{{- if contains ":" . }}
+{{- $ipv6 = append $ipv6 . }}
+{{- else }}
+{{- $ipv4 = append $ipv4 . }}
+{{- end }}
+{{- end }}
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ $fullname }}-server
+  labels:
+    {{- include "alyvix.labels" . | nindent 4 }}
+    app.kubernetes.io/component: server
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "alyvix.selector" . | nindent 6 }}
+      app.kubernetes.io/component: server
+  # Its egress is not limited: the database, NATS, OpenTelemetry, the identity provider.
+  policyTypes: [Ingress]
+  ingress:
+    # HTTPS of the web server, from anywhere.
+    - ports:
+        - port: 8443
+          protocol: TCP
+    # The runner endpoint, from the runner pods of this release only.
+    - from:
+        - podSelector:
+            matchLabels:
+              {{- include "alyvix.selector" . | nindent 14 }}
+              app.kubernetes.io/component: runner
+      ports:
+        - port: 7444
+          protocol: TCP
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ $fullname }}-runners
+  labels:
+    {{- include "alyvix.labels" . | nindent 4 }}
+    app.kubernetes.io/component: runner
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "alyvix.selector" . | nindent 6 }}
+      app.kubernetes.io/component: runner
+  # No ingress rule: a runner listens on no port.
+  policyTypes: [Ingress, Egress]
+  egress:
+    # DNS, to any address: a node-local cache of DNS often has a link-local address.
+    - ports:
+        - port: 53
+          protocol: UDP
+        - port: 53
+          protocol: TCP
+    - to:
+        - podSelector:
+            matchLabels:
+              {{- include "alyvix.selector" . | nindent 14 }}
+              app.kubernetes.io/component: server
+      ports:
+        - port: 7444
+          protocol: TCP
+    # The applications under test: every address but the blocked ranges.
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            {{- with $ipv4 }}
+            except:
+              {{- toYaml . | nindent 14 }}
+            {{- end }}
+        - ipBlock:
+            cidr: ::/0
+            {{- with $ipv6 }}
+            except:
+              {{- toYaml . | nindent 14 }}
+            {{- end }}
+{{- end }}

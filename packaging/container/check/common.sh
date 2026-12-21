@@ -30,6 +30,18 @@ compose() {
 }
 random() { openssl rand -hex 24; }
 
+# Python code that ends with 0 when it opens a TCP connection to the host argv[1], port argv[2],
+# within 5 seconds, and with 3, printing the reason, when it does not. Any other exit code: the
+# probe itself failed.
+connect_probe='
+import socket, sys
+try:
+    socket.create_connection((sys.argv[1], int(sys.argv[2])), timeout=5).close()
+except OSError as error:
+    print(f"{sys.argv[1]}:{sys.argv[2]}: {error}")
+    sys.exit(3)
+'
+
 # Runs "$@" every 3 seconds until it succeeds, for at most $1 seconds.
 wait_until() {
     local seconds=$1 what=$2

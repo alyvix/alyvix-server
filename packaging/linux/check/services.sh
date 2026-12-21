@@ -7,7 +7,8 @@
 #  1. The package installs and prints its next step, `alyvix-server --setup`; PostgreSQL gets TLS
 #     from `alyvix-server --db-tls-init`; config.json is written by `alyvix-server --configure`
 #     (the same code as `--setup`, without questions), and the command it printed starts the
-#     orchestrator and the web server. The web server answers on HTTPS.
+#     orchestrator and the web server. The web server answers on HTTPS; the orchestrator keeps
+#     only the capabilities of its unit, with NoNewPrivs.
 #  2. The same package with a higher release installs over it: the services that ran are
 #     restarted and answer again.
 #  3. The removal stops and disables the services and keeps the configuration and the secrets.
@@ -139,6 +140,12 @@ wait_until 180 "GET /v6/openapi.json answers 200" openapi_answers
 expect_active alyvix-orchestrator alyvix-web-server
 [ "$(stat --format=%U "/proc/$(main_pid alyvix-web-server)")" = alyvix-web ] || fail "the web server does not run as alyvix-web"
 ok "the web server runs as alyvix-web"
+# CHOWN, DAC_OVERRIDE, FOWNER, SETGID, SETUID, NET_BIND_SERVICE and SYS_PTRACE: bits 0, 1, 3, 6, 7, 10, 19.
+orchestrator_status=$(cat "/proc/$(main_pid alyvix-orchestrator)/status")
+grep --quiet --extended-regexp '^CapBnd:\s+00000000000804cb$' <<< "$orchestrator_status" &&
+    grep --quiet --extended-regexp '^NoNewPrivs:\s+1$' <<< "$orchestrator_status" ||
+    fail "the orchestrator has $(grep --extended-regexp '^(CapBnd|NoNewPrivs):' <<< "$orchestrator_status" | xargs), not CapBnd 00000000000804cb (CHOWN, DAC_OVERRIDE, FOWNER, SETGID, SETUID, NET_BIND_SERVICE, SYS_PTRACE) and NoNewPrivs 1"
+ok "the orchestrator keeps seven capabilities of root and gains no other"
 sudo grep --quiet '"encrypted_password"' /etc/alyvix/config.json || fail "the orchestrator did not encrypt the password"
 if sudo grep --quiet '"password"' /etc/alyvix/config.json; then
     fail "config.json still holds the password in clear text"

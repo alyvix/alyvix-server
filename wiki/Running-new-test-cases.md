@@ -128,8 +128,9 @@ The detailed guide, with every error code, is `docs/packages.md` in the reposito
 | Report file | 64 MB | `max_report_mb` of the runner; the server takes at most 64 MiB |
 | Files given to a run | 100 files, 10 MiB each, 64 MiB together | Fixed |
 
-On Linux the runner sets no limit of processes or memory for a run: set them for the whole
-service or container (see [Add a runner](Add-a-runner#the-settings-of-a-runner)).
+On Linux the runner sets no limit of processes or memory for one run: the unit and the container
+limit the whole runner, by default to 4 GiB and 2048 processes for all its slots together (see
+[Add a runner](Add-a-runner#the-settings-of-a-runner)).
 
 ## Reports and runs
 

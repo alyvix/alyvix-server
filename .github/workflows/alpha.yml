@@ -199,19 +199,6 @@ jobs:
           git -c credential.helper= -c credential.helper='!f() { echo "username=${TIMEPERIOD_GIT_USER:-x-token-auth}"; echo "password=${TIMEPERIOD_GIT_TOKEN}"; }; f' \
             clone --quiet --depth 1 --branch develop \
             https://bitbucket.org/siwuerthphoenix/timeperiod.git siwuerthphoenix-timeperiod
-      - name: Get the license of the check
-        env:
-          LICENSE_BUNDLE: ${{ secrets.ALYVIX_CHECK_LICENSE_BUNDLE }}
-        run: |
-          if [ -z "$LICENSE_BUNDLE" ]; then
-            echo "::error::The secret ALYVIX_CHECK_LICENSE_BUNDLE is not set: without a license no run starts. See the top of containers.yml."
-            exit 1
-          fi
-          # Relative paths: GNU tar takes "D:" of a Windows path for the name of another machine.
-          cd "$RUNNER_TEMP"
-          (umask 0077 && base64 --decode <<< "$LICENSE_BUNDLE" > license.tar.gz)
-          mkdir license
-          tar --extract --gzip --file license.tar.gz --directory license
       - name: Install the system libraries the build needs
         if: runner.os == 'Linux'
         run: |
@@ -243,6 +230,20 @@ jobs:
         if: runner.os == 'Linux'
         run: bash alyvix-server/tools/check_identity_provider.sh start "$CHECK_WORK"
 
+      # Only now, after the builds and the code of other repositories: the license holds a key.
+      - name: Get the license of the check
+        env:
+          LICENSE_BUNDLE: ${{ secrets.ALYVIX_CHECK_LICENSE_BUNDLE }}
+        run: |
+          if [ -z "$LICENSE_BUNDLE" ]; then
+            echo "::error::The secret ALYVIX_CHECK_LICENSE_BUNDLE is not set: without a license no run starts. See the top of containers.yml."
+            exit 1
+          fi
+          # Relative paths: GNU tar takes "D:" of a Windows path for the name of another machine.
+          cd "$RUNNER_TEMP"
+          (umask 0077 && base64 --decode <<< "$LICENSE_BUNDLE" > license.tar.gz)
+          mkdir license
+          tar --extract --gzip --file license.tar.gz --directory license
       - name: Install the server, the runtime and the runner service (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
@@ -494,12 +495,36 @@ jobs:
         run: |
           sudo install -d -o alyvix-runner -g alyvix-runner -m 0700 /var/lib/alyvix-runner
           sudo install -o alyvix-runner -g alyvix-runner -m 0600 "$CHECK_WORK/runner-token" /var/lib/alyvix-runner/token
+          # Which protection of the unit, if any, takes the sandbox from the browser: the browser
+          # check of the runtime under the unit as it is, then with each protection turned off,
+          # one at a time. This only reports; the next step fails when the runner says that its
+          # browser starts without the sandbox.
+          dropin=/run/systemd/system/alyvix-runner.service.d
+          sudo mkdir -p "$dropin"
+          for off in "" ProtectHome=no PrivateDevices=no ProtectProc=default ProtectKernelTunables=no ProtectKernelModules=no \
+            ProtectKernelLogs=no ProtectControlGroups=no ProtectClock=no RestrictSUIDSGID=no LockPersonality=no \
+            RestrictRealtime=no SystemCallArchitectures=; do
+            printf '%s\n' '[Service]' 'Type=oneshot' 'Restart=no' 'TimeoutStartSec=120' 'ExecStart=' \
+              'ExecStart=/opt/alyvix-runtime/bin/python -I -m alyvix browsers check' \
+              'Environment=HOME=/tmp TMPDIR=/tmp LANG=C.UTF-8 PLAYWRIGHT_BROWSERS_PATH=/opt/alyvix-runtime/browsers' \
+              "$off" | sudo tee "$dropin/browser-check.conf" > /dev/null
+            sudo systemctl daemon-reload
+            sudo systemctl start alyvix-runner || true
+            echo "Browser check, ${off:-the unit as it is}: exit code $(systemctl show --property=ExecMainStatus --value alyvix-runner) (0: with the sandbox, 3: without it)"
+          done
+          sudo rm -r "$dropin"
+          sudo systemctl daemon-reload
+          sudo systemctl reset-failed alyvix-runner || true
           sudo systemctl enable --now alyvix-runner
           systemctl is-active alyvix-runner
           pid="$(systemctl show --property=MainPID --value alyvix-runner)"
           test "$(stat --format=%U "/proc/$pid")" = alyvix-runner
           grep -E '^CapEff:\s+0+$' "/proc/$pid/status"
           grep -E '^NoNewPrivs:\s+1$' "/proc/$pid/status"
+          # The limits of the whole runner: 2048 processes and threads, 4 GiB, no swap.
+          limits=$(for property in TasksMax MemoryMax MemorySwapMax; do systemctl show --property=$property --value alyvix-runner; done | xargs)
+          echo "TasksMax, MemoryMax and MemorySwapMax of the runner: $limits"
+          test "$limits" = "2048 4294967296 0"
 
       - name: Enrolment, connection, a run with the browser on the service runner, and a test case that no place can run
         env:

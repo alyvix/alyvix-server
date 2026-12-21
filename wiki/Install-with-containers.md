@@ -40,8 +40,11 @@ You need Docker with Compose on a Linux host, `curl`, and a copy of the folder
    `jwt-public.pem`, the public key that checks the signed tokens. How:
    [APIs and sign-in](APIs-and-sign-in#make-your-own-administrator-token). Without them every
    request gets 401.
-3. **Read `images.env`** and change what you need: the names of the images, the browsers of the
-   runner (`chromium`, `firefox`, `webkit`), more Python packages, the folder of the host files
+3. **Read `images.env`** and change what you need: the checksum of the server package
+   (`SERVER_PACKAGE_SHA256`, needed when `SERVER_PACKAGE` is an `https://` address; the value is
+   in the file `SHA256SUMS` next to the package), the names of the images, the browsers of the
+   runner (`chromium`, `firefox`, `webkit`), more Python packages, the memory of the runner
+   (`RUNNER_MEMORY`, default `4g`: about 1 GiB for each slot), the folder of the host files
    (default `/srv/alyvix`). Every value has a comment. The defaults work as they are.
 4. **Build the images.**
 
@@ -139,10 +142,12 @@ flowchart LR
     admin["Administrator<br/>(curl, browser)"]
     subgraph host["Docker host"]
         files["Files of the host:<br/>DB_PASSWORD_FILE, AUTHORITY_FILE, RUNNER_TOKEN_FILE"]
-        subgraph network["Compose network"]
-            init["pg-tls-init<br/>runs once"]
+        init["pg-tls-init<br/>runs once, no network"]
+        subgraph database["Network database (internal)"]
             postgres["postgres<br/>PostgreSQL 18, TLS only"]
-            subgraph server["server (alyvix-server image)"]
+        end
+        subgraph network["Network default"]
+            subgraph server["server (alyvix-server image), on both networks"]
                 orch["orchestrator<br/>root, six capabilities"]
                 web["web server<br/>alyvix-web"]
             end
@@ -163,8 +168,9 @@ flowchart LR
 ```
 
 _The services of `compose.yaml`. Only port 8443 of the web server is published, and only on the
-loopback address of the host. The runner endpoint (7444) and PostgreSQL stay inside the Compose
-network. Dotted lines are mounted files._
+loopback address of the host. The runner endpoint (7444) stays inside the default network.
+PostgreSQL is on the internal network `database`, which only the server joins besides it: the
+runner cannot reach the database. Dotted lines are mounted files._
 
 ### The files of the host
 
@@ -172,7 +178,7 @@ Compose mounts three files of the host as secrets. You name them with variables:
 
 | Variable | Content | Owner and mode on the host |
 | --- | --- | --- |
-| `DB_PASSWORD_FILE` | The password of the database user `alyvix`. PostgreSQL takes it at its first start, the orchestrator at every start | root, no right for the group and the others (`0600` or `0400`): the orchestrator refuses any other |
+| `DB_PASSWORD_FILE` | The password of the database role `alyvix`, which is no superuser. PostgreSQL takes it when it makes its cluster, the orchestrator at every start | root, no right for the group and the others (`0600` or `0400`): the orchestrator refuses any other |
 | `AUTHORITY_FILE` | The certificate of the internal authority of the server, for the runner | readable by user 10001; nobody else may change it |
 | `RUNNER_TOKEN_FILE` | The one-time enrolment token of the runner | user 10001, `0400` |
 
@@ -180,7 +186,8 @@ Compose refuses to start any service while one of the three is not set. Create t
 the runner empty at first, and fill them later.
 
 Optional variables: `ALYVIX_SERVER_IMAGE`, `ALYVIX_RUNNER_IMAGE` (default `alyvix-server:latest`
-and `alyvix-runner:latest`) and `ALYVIX_LOG_LEVEL` (default `error`).
+and `alyvix-runner:latest`), `ALYVIX_LOG_LEVEL` (default `error`) and `ALYVIX_RUNNER_MEMORY`
+(the memory of the runner, default `4g`).
 
 ### First start, step by step
 
@@ -199,7 +206,10 @@ of the repository.
 
 2. **The database.** `docker compose up --detach --wait postgres`. The service `pg-tls-init` runs
    once before it and makes the certificates of PostgreSQL for the host name `postgres`, with an
-   access file that accepts TLS only.
+   access file that accepts only the role `alyvix`, only over TLS. At its first start PostgreSQL
+   makes the role `alyvix` with the password of `DB_PASSWORD_FILE` (no superuser, see
+   [Database](Database#the-role)) and its database `alyvix_server`; its own superuser `postgres`
+   has no password and logs in only inside the container.
 3. **The token key and the role mapping.** Make `certs/jwt/public.pem` and `mapping.json` as in
    [APIs and sign-in](APIs-and-sign-in#make-your-own-administrator-token), in a folder
    `seed/etc/alyvix/`, and copy them into the configuration volume before the first start of the
@@ -278,9 +288,43 @@ the measures to your monitoring, add a channel:
 - **Runner:** user 10001, no capability, `no-new-privileges`, a read-only root file system, `/tmp`
   in memory, and the system call filter `runner-seccomp.json`. The filter is the default filter of
   Docker plus one rule that lets the browser build its sandbox. Without it the browser starts
-  without its sandbox, and the runner says `browser_sandbox: false`.
+  without its sandbox, and the runner says `browser_sandbox: false`. The rule lets all the code of
+  the container, test cases too, create user and network namespaces: they give no right on the
+  host, but they open parts of the kernel that the default filter hides, so keep the kernel of the
+  host up to date (`docs/containers.md`, "The browser sandbox and the system call filter").
+- **Limits of the runner:** 4 GiB of memory (`RUNNER_MEMORY`) and no swap, 2048 processes and
+  threads, a `/tmp` of 2 GiB, for all its slots together. A run that goes over the memory fails
+  and the other runs go on. Count about 1 GiB for each slot; `docs/containers.md`, section
+  "Limits of a runner", says how the defaults were chosen, how to raise them and what a user
+  sees at a limit.
+- **Network:** the database is on a network of its own, which only the server joins. The runner
+  still reaches everything the host reaches, the metadata service of a cloud machine
+  (`169.254.169.254`) included: on a cloud machine, block that address for the containers in
+  the firewall of the host (chain `DOCKER-USER`), as `docs/containers.md` explains, section "The
+  network of the runners".
 - **Do not mount `config.json` read-only:** the orchestrator sets its owner and mode at every
   start.
+
+### A database made by an earlier compose.yaml
+
+Earlier versions of `compose.yaml` made the role `alyvix` of the server the superuser of
+PostgreSQL. `start.sh` stops with a message when it finds such a database. Move the data into a
+database made by the current files, in `packaging/container`:
+
+```bash
+docker compose stop runner server
+docker compose exec -T postgres pg_dump --username alyvix --format custom --no-owner --no-acl alyvix_server > alyvix_server.dump
+docker compose down
+docker volume rm alyvix_pgdata alyvix_pgtls
+docker compose up --detach --wait postgres
+docker compose exec -T postgres pg_restore --username alyvix --dbname alyvix_server --no-owner --no-acl < alyvix_server.dump
+sudo ./start.sh
+```
+
+The runs and the settings are kept; the volumes of the server and of the runner are not touched.
+If `pg_restore` names a statement that it could not apply, do not run `start.sh`: keep
+`alyvix_server.dump` and send the message to the support of Alyvix. Delete the dump once the
+server runs: it holds the data of the server in clear.
 
 ### Volumes
 
@@ -313,7 +357,9 @@ file into the container.
 ## Kubernetes with Helm
 
 The chart `packaging/helm/alyvix` applies the same rules as Compose, but the `/tmp` of a runner is
-an `emptyDir` volume on disk, not in memory.
+an `emptyDir` volume on disk, not in memory (`runner.tmpSize`, 2 GiB). The limits of a runner pod
+are `runner.resources` (by default 4 GiB of memory and 4 CPUs); its number of processes is the
+`podPidsLimit` of the kubelet, a setting of your nodes.
 
 > The workflow `Containers` installs the chart with the commands below in a cluster of one node
 > made with kind (`packaging/container/check/kubernetes.sh`): PostgreSQL with TLS, the server, the
@@ -325,9 +371,19 @@ an `emptyDir` volume on disk, not in memory.
 
 It makes one server Deployment with one replica (strategy `Recreate`), its two volumes, a Service
 `<release>-server` (`<release>-alyvix-server` when the name of the release does not contain
-`alyvix`) with port 8443 (HTTPS) and port 7444 (runners), and one Deployment with one
+`alyvix`) with port 8443 (HTTPS) of the type `server.service.type`, a Service
+`<release>-server-runners` with port 7444 (runners) that is always `ClusterIP`, so it never
+leaves the cluster, and one Deployment with one
 replica and one volume for **each runner** of the list `runners`. PostgreSQL is not part of the
 chart: bring your own, with TLS and a certificate that names `server.database.host`.
+
+It also makes two NetworkPolicies (`networkPolicy.enabled`, on by default; they need a network
+plugin that enforces NetworkPolicies). Only the runner pods of the release reach the runner
+endpoint of the server. A runner pod reaches DNS, the runner endpoint and every address except
+`networkPolicy.runnerBlockedRanges`: by default the link-local ranges, where the metadata
+service of a cloud node answers. **Add to that list the ranges of the pods and of the Services
+of your cluster and the address of your database**, unless a test case must reach them; the
+README of the chart (`packaging/helm/alyvix/README.md`, "The network") shows how.
 
 No value of the chart holds a secret. You create these first:
 

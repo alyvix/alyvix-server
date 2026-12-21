@@ -14,8 +14,10 @@ Set-StrictMode -Version Latest
 
 $here = $PSScriptRoot
 $envFile = Join-Path $here 'images.env'
-$keys = 'SERVER_PACKAGE', 'RUNTIME_WHEEL', 'SERVER_IMAGE', 'RUNNER_IMAGE', 'BROWSERS', 'EXTRA_PYTHON_PACKAGES',
-    'HOST_FILES_DIR', 'MAPPING_FILE', 'JWT_PUBLIC_KEY_FILE'
+$keys = 'SERVER_PACKAGE', 'SERVER_PACKAGE_SHA256', 'RUNTIME_WHEEL', 'SERVER_IMAGE', 'RUNNER_IMAGE', 'BROWSERS',
+    'EXTRA_PYTHON_PACKAGES', 'HOST_FILES_DIR', 'MAPPING_FILE', 'JWT_PUBLIC_KEY_FILE', 'RUNNER_MEMORY'
+# Where an administrator finds the checksum of the server package.
+$sha256Help = 'Take it from the file SHA256SUMS published next to the package, or compute it on a copy you trust with: Get-FileHash -Algorithm SHA256 FILE (Windows) or sha256sum FILE (Linux).'
 
 function Stop-Build([string] $message) {
     [Console]::Error.WriteLine("Error: $message")
@@ -32,7 +34,7 @@ $number = 0
 foreach ($line in Get-Content -LiteralPath $envFile) {
     $number++
     if ($line -match '^\s*(#|$)') { continue }
-    if ($line -notmatch '^([A-Z_]+)=(.*)$') { Stop-Build "$envFile, line ${number}: write KEY=VALUE, with no spaces around `"=`"." }
+    if ($line -notmatch '^([A-Z][A-Z0-9_]*)=(.*)$') { Stop-Build "$envFile, line ${number}: write KEY=VALUE, with no spaces around `"=`"." }
     $key = $Matches[1]
     if ($keys -notcontains $key) { Stop-Build "$envFile, line ${number}: $key is not a key of images.env. The keys are: $($keys -join ' ')." }
     $values[$key] = $Matches[2].TrimEnd()
@@ -54,6 +56,13 @@ if ($isUrl -and $serverPackage -cnotmatch $urlPattern) {
 }
 if (-not $isUrl -and $serverPackage -cnotmatch $globPattern) {
     Stop-Build "SERVER_PACKAGE in $envFile must name the .deb of the server, with letters, digits, spaces and . _ / \ : + - * ? only."
+}
+$serverPackageSha256 = $values['SERVER_PACKAGE_SHA256'].ToLowerInvariant()
+if ($serverPackageSha256 -cnotmatch '^([0-9a-f]{64})?$') {
+    Stop-Build "SERVER_PACKAGE_SHA256 in $envFile must be empty or the SHA-256 checksum of the server package: 64 hexadecimal digits. $sha256Help"
+}
+if ($isUrl -and $serverPackageSha256 -ceq '') {
+    Stop-Build "SERVER_PACKAGE in $envFile is an https:// address, so SERVER_PACKAGE_SHA256 must hold the SHA-256 checksum of that package. $sha256Help"
 }
 if ($values['RUNTIME_WHEEL'] -cnotmatch $globPattern) {
     Stop-Build "RUNTIME_WHEEL in $envFile must name the wheel of the runtime, with letters, digits, spaces and . _ / \ : + - * ? only."
@@ -128,6 +137,14 @@ try {
     } else {
         $localPackage = Get-OneFile $serverPackage 'SERVER_PACKAGE' 'Download the artifact alyvix-server-linux-packages of the workflow "Linux packages" of the repository alyvix/alyvix-server (Actions > Linux packages > the last run > Artifacts), unzip it and put the .deb next to images.env.'
         Copy-Item -LiteralPath $localPackage -Destination $package
+    }
+    # The executable of the package runs as root in the server image: take only the package expected.
+    if ($serverPackageSha256 -cne '') {
+        $checksum = (Get-FileHash -LiteralPath $package -Algorithm SHA256).Hash.ToLowerInvariant()
+        if ($checksum -cne $serverPackageSha256) {
+            Stop-Build "The server package does not match SERVER_PACKAGE_SHA256 in images.env, so it is not used: it is damaged or not the package expected. Download it again from a source you trust. If the package is right, the checksum in images.env is wrong. $sha256Help"
+        }
+        Write-Host '== the server package has the checksum of SERVER_PACKAGE_SHA256'
     }
 
     Write-Host '== opening the server package'

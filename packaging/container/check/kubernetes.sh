@@ -19,7 +19,8 @@
 #     its ConfigMap (step 4).
 #  5. Through a port-forward of the Service: a tenant, the secret and the parameter of the test
 #     case portal_login, the test case, the runner; its token in a Secret and the runner in the
-#     list of the chart (step 5).
+#     list of the chart (step 5). Before that, the NetworkPolicies of the chart: a pod that is not
+#     a runner reaches HTTPS of the server, and not its runner endpoint.
 #  6. The runner pod enrols and connects, and reports its runtime, Chromium and the sandbox of the
 #     browser; one run of the test case with the browser happens on it and is stored. The page is
 #     the site of the Compose check, served in the cluster.
@@ -114,11 +115,13 @@ kubectl create namespace alyvix
 mkdir pgtls
 docker run --rm --network none --hostname postgres --user "$(id -u):$(id -g)" --volume "$work/pgtls:/pgtls" \
     --entrypoint /usr/lib/alyvix/server/alyvix-server "$server_image" --db-tls-init /pgtls > /dev/null
-# The server pod is not in the network of the database pod: TLS from any address.
-printf '%s\n' 'local     all  all                 trust' 'hostssl   all  all  all            scram-sha-256' \
-    'hostnossl all  all  0.0.0.0/0      reject' 'hostnossl all  all  ::/0           reject' > pgtls/pg_hba.conf
+# The server pod is not in the network of the database pod: TLS from any address, for the role of
+# the server only. The role and its database are made by pg-init-role.sh, as in Compose.
+printf '%s\n' 'local     all                     all     trust' 'hostssl   alyvix_server,postgres  alyvix  all        scram-sha-256' \
+    'hostnossl all                     all     0.0.0.0/0  reject' 'hostnossl all                     all     ::/0       reject' > pgtls/pg_hba.conf
 kubectl --namespace alyvix create secret generic postgres-tls \
     --from-file=server.crt=pgtls/server.crt --from-file=server.key=pgtls/server.key --from-file=pg_hba.conf=pgtls/pg_hba.conf
+kubectl --namespace alyvix create configmap postgres-init --from-file=alyvix-role.sh="$here/pg-init-role.sh"
 (umask 0077 && random > db-password)
 cp pgtls/root.crt root.crt
 kubectl --namespace alyvix create secret generic alyvix-db --from-file=password=./db-password
@@ -158,14 +161,13 @@ spec:
           image: postgres:18.7
           args: [-c, ssl=on, -c, ssl_cert_file=/pgtls/server.crt, -c, ssl_key_file=/pgtls/server.key, -c, hba_file=/pgtls/pg_hba.conf]
           env:
-            - name: POSTGRES_USER
-              value: alyvix
             # The official image reads the file as root at its start.
             - name: POSTGRES_PASSWORD_FILE
               value: /db/password
+          # Over TCP: while the image makes a new cluster, its server listens on the socket only.
           readinessProbe:
             exec:
-              command: [pg_isready, --username, alyvix]
+              command: [pg_isready, --host, 127.0.0.1, --username, alyvix]
             periodSeconds: 2
           volumeMounts:
             - name: pgtls
@@ -176,6 +178,9 @@ spec:
               readOnly: true
             - name: data
               mountPath: /var/lib/postgresql
+            - name: init
+              mountPath: /docker-entrypoint-initdb.d
+              readOnly: true
       volumes:
         - name: pgtls
           secret:
@@ -187,9 +192,16 @@ spec:
             defaultMode: 0440
         - name: data
           emptyDir: {}
+        - name: init
+          configMap:
+            name: postgres-init
 YAML
 kubectl --namespace alyvix rollout status deployment/postgres --timeout 300s
 ok "PostgreSQL 18 runs with TLS"
+role=$(kubectl --namespace alyvix exec deployment/postgres -- psql --username postgres --dbname postgres --no-psqlrc --tuples-only \
+    --no-align --field-separator ' ' --command "SELECT rolsuper, rolcreatedb FROM pg_roles WHERE rolname = 'alyvix'")
+[ "$role" = "f f" ] || fail "the role alyvix of the server is a superuser or creates databases (superuser, create databases): $role"
+ok "the chart is checked with a role of the server that is no superuser"
 
 # --- 3. The chart without runners (step 1 of the wiki) -------------------------------------
 
@@ -291,6 +303,26 @@ spec:
             name: site-login
 YAML
 kubectl --namespace alyvix rollout status deployment/site --timeout 300s
+
+# The NetworkPolicies of the chart, from the site pod, which is not a runner. kind (v0.24 and
+# later) enforces NetworkPolicies with kube-network-policies, next to its network plugin kindnet.
+site_connects() { kubectl --namespace alyvix exec deployment/site -- python3 -I -c "$connect_probe" "$1" "$2"; }
+# The Service of HTTPS has no runner endpoint; that one has a ClusterIP Service of its own.
+services=$(kubectl --namespace alyvix get service alyvix-server alyvix-server-runners \
+    --output jsonpath='{range .items[*]}{.metadata.name} {.spec.type} {.spec.ports[*].port};{end}')
+[ "$services" = "alyvix-server ClusterIP 8443;alyvix-server-runners ClusterIP 7444;" ] ||
+    fail "the Services of the server are \"$services\", not alyvix-server with 8443 only and alyvix-server-runners (ClusterIP) with 7444 only"
+ok "the runner endpoint has a ClusterIP Service of its own; the Service of HTTPS has port 8443 only"
+site_connects alyvix-server 8443 || fail "a pod that is not a runner cannot open a connection to alyvix-server:8443, so the probe below would prove nothing"
+server_address=$(kubectl --namespace alyvix get pod -l app.kubernetes.io/instance=alyvix,app.kubernetes.io/component=server \
+    --output jsonpath='{.items[0].status.podIP}')
+for target in alyvix-server-runners "$server_address"; do
+    reached=0
+    site_connects "$target" 7444 || reached=$?
+    [ "$reached" = 3 ] ||
+        fail "a pod that is not a runner reached the runner endpoint at $target:7444, or the probe failed (exit code $reached): the NetworkPolicy of the server is missing, or the cluster does not enforce NetworkPolicies (kind before v0.24)"
+done
+ok "a pod that is not a runner reaches HTTPS of the server and not its runner endpoint (Service and pod $server_address)"
 
 create_tenant_with_testcase http://site:8080
 register_runner "$work/runner-token"

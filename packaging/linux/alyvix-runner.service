@@ -17,14 +17,38 @@ Group=alyvix-runner
 CapabilityBoundingSet=
 AmbientCapabilities=
 NoNewPrivileges=yes
-# Everything read-only but its own folder, and a /tmp of its own.
+# Everything read-only but its own folder, a /tmp of its own and /dev/shm (the shared memory of
+# the browsers); the homes invisible; only the pseudo devices such as /dev/null in /dev.
 ProtectSystem=strict
 StateDirectory=alyvix-runner
 StateDirectoryMode=0700
 PrivateTmp=yes
+ProtectHome=yes
+PrivateDevices=yes
 UMask=0077
+# The processes of other users invisible, and the settings, the modules, the log and the clock of
+# the kernel out of reach of the code of the test cases.
+ProtectProc=invisible
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+RestrictRealtime=yes
+SystemCallArchitectures=native
 # The browser of the test cases builds its sandbox with user namespaces. RestrictNamespaces takes
 # them away, as a SystemCallFilter without clone and unshare would, so neither is set here.
+# Limits of the whole runner, its runs included, so that a test case cannot take the machine:
+# about 1 GiB of memory and 300 processes and threads for each slot with a browser; these hold
+# three slots. Raise them with a drop-in (systemctl edit alyvix-runner) for more slots. No swap:
+# a run over the limit ends instead of slowing the machine down. The kernel then ends the largest
+# process, usually the browser of a run: that run fails, the runner and the other runs go on.
+TasksMax=2048
+MemoryMax=4G
+MemorySwapMax=0
+OOMPolicy=continue
 Restart=on-failure
 RestartSec=5
 

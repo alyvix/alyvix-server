@@ -168,6 +168,32 @@ jobs:
         run: |
           bash alyvix-server/packaging/container/build-images.sh
           docker image ls 'alyvix-*'
+      - name: build-images.sh takes the package only with its checksum
+        # On a copy of the folder, so that the steps below use images.env as it is in the
+        # repository. The build with the right checksum takes every layer from the cache.
+        run: |
+          copy="$RUNNER_TEMP/checksum-check"
+          cp -R alyvix-server/packaging/container "$copy"
+          # try VALUE_OF_SERVER_PACKAGE VALUE_OF_SERVER_PACKAGE_SHA256: build-images.sh with them.
+          try() {
+            sed -i "s|^SERVER_PACKAGE=.*|SERVER_PACKAGE=$1|; s|^SERVER_PACKAGE_SHA256=.*|SERVER_PACKAGE_SHA256=$2|" "$copy/images.env"
+            bash "$copy/build-images.sh" > "$RUNNER_TEMP/checksum-check.log" 2>&1
+          }
+          refused() {
+            if try "$1" "$2"; then
+              echo "::error::build-images.sh took SERVER_PACKAGE=$1 with SERVER_PACKAGE_SHA256=$2"
+              exit 1
+            fi
+            grep --quiet "$3" "$RUNNER_TEMP/checksum-check.log" || { cat "$RUNNER_TEMP/checksum-check.log"; exit 1; }
+          }
+          refused https://example.invalid/alyvix-server.deb "" "must hold the SHA-256 checksum"
+          refused 'alyvix-server_*_amd64.deb' "$(printf '0%.0s' {1..64})" "does not match SERVER_PACKAGE_SHA256"
+          package=$(cd "$copy" && echo alyvix-server_*_amd64.deb)
+          right=$(cd "$copy" && sha256sum "$package")
+          try "$package" "${right%% *}" || { cat "$RUNNER_TEMP/checksum-check.log"; exit 1; }
+          grep --quiet "has the checksum of SERVER_PACKAGE_SHA256" "$RUNNER_TEMP/checksum-check.log"
+          echo "An address with no checksum and a package with a wrong one are refused; the right checksum builds."
+          rm -rf "$copy"
       - name: Put the images and the wheel aside for the job "End to end with Studio"
         run: |
           mkdir "$RUNNER_TEMP/end-to-end-images"
@@ -309,6 +335,10 @@ jobs:
         working-directory: alyvix-studio
         run: npx electron --version
 
+      # Studio here and the runner in its container open the page of the site at the same address.
+      - name: The name site is this machine
+        run: echo "127.0.0.1 site" | sudo tee --append /etc/hosts
+      # Only now, after the packages of Studio are installed and built: the license holds a key.
       - name: Get the license of the check
         env:
           LICENSE_BUNDLE: ${{ secrets.ALYVIX_CHECK_LICENSE_BUNDLE }}
@@ -319,9 +349,6 @@ jobs:
           fi
           (umask 0077 && base64 --decode <<< "$LICENSE_BUNDLE" > "$RUNNER_TEMP/license.tar.gz")
           echo "ALYVIX_CHECK_LICENSE_BUNDLE=$RUNNER_TEMP/license.tar.gz" >> "$GITHUB_ENV"
-      # Studio here and the runner in its container open the page of the site at the same address.
-      - name: The name site is this machine
-        run: echo "127.0.0.1 site" | sudo tee --append /etc/hosts
       - name: Start the deployment, prepared as an administrator does
         working-directory: alyvix-server
         run: |
