@@ -487,6 +487,9 @@ is in the repository. Then it runs
 [packaging/container/check/check.sh](../packaging/container/check/check.sh) against
 `compose.yaml` plus [check/compose.check.yaml](../packaging/container/check/compose.check.yaml),
 which adds a static page and an OpenTelemetry collector that writes what it receives to a file,
+and [check/compose.nats.yaml](../packaging/container/check/compose.nats.yaml), which adds a NATS
+server that asks every client for a certificate and a Telegraf that reads the subjects of the
+NATS channel as InfluxDB line protocol,
 and then [check/first-start.sh](../packaging/container/check/first-start.sh), which starts the
 deployment again from nothing with `start.sh`, as an administrator does. Every password, key and
 token of the checks is made at run time. It also runs `helm lint` and `helm template` on the
@@ -526,10 +529,15 @@ tried.
 | The browser starts with its sandbox under `runner-seccomp.json` | Tried (the result under the default filter of Docker is printed as a note) |
 | A schedule runs the test case on the runner container; the page is inside the Compose network | Tried, when the license secret is given |
 | The trace of the run and the gauge of its measure reach the collector | Tried, when the license secret is given |
+| The NATS channel of the tenant is created in the API with a certificate for the client; the NATS server of the check (NATS 2.15) refuses a client without a certificate | Tried |
+| The lines of version 2 of a run reach that NATS server, and Telegraf 1.41 reads each of them as InfluxDB line protocol: one line for each measure, with the name, the status, the duration and the thresholds that the API gives, on the subject `<subject>.v2`, with a time inside the run; nothing arrives on the subject of version 1 | Tried, when the license secret is given |
+| With NATS stopped a run ends well and is stored, and the server writes one error for it; when NATS is back, the next run reaches it | Tried, when the license secret is given |
+| The lines of version 1, of the test cases of the previous versions, on a NATS server | **Not tried**: the check runs no such test case; they go through the same connection |
+| A NATS cluster, and NATS accounts with permissions on the subjects | **Not tried** |
 | A package with compiled code that the runtime of the runner image does not have (`msgpack`) goes on the allow list as `uv pip compile --generate-hashes` writes it from the public package index, with the commands of [docs/packages.md](packages.md); a test case whose code node imports it is uploaded | Tried |
 | That test case runs once on the runner container ("run now"): the runner installs the built file for CPython 3.12 on Linux from the public index by its hashes, and the code node loads the compiled module from the packages of the runner | Tried, when the license secret is given |
 | The license depends on the host name and on `server_id`: a new container on the same volumes keeps the same server id, host name and license | Tried (the license part when the secret is given) |
-| `--new-master-key` with `password_file`, in a one-time container on the volumes of the stopped server; the runs after it read their secrets | Tried |
+| `--new-master-key` with `password_file`, in a one-time container on the volumes of the stopped server; the runs after it read their secrets, and the certificate and the key of the NATS channel | Tried |
 | The runner connects again with its certificate after the server is replaced | Tried |
 | `--import-secrets` and `--export-secrets` in a one-time container | **Not tried**: they need a terminal for the passphrase |
 | `--license-request` and `--import-license` in a one-time container | **Not tried** |

@@ -2,22 +2,27 @@
 # SPDX-FileCopyrightText: 2026 Alan Pipitone
 # SPDX-License-Identifier: AGPL-3.0-or-later
 
-# End-to-end check of the container deployment (compose.yaml with check/compose.check.yaml):
+# End-to-end check of the container deployment (compose.yaml with check/compose.check.yaml and
+# check/compose.nats.yaml):
 #
 #  1. PostgreSQL with TLS and the server start; the server runs as compose.yaml says (users,
 #     capabilities, files).
-#  2. An administrator creates a tenant, its OpenTelemetry channel, a secret, a test case and a
-#     runner in the API, and gives the enrolment token to the runner container. The allow list
-#     of the Python packages of the tenant is sent and read back in the text format.
+#  2. An administrator creates a tenant, its OpenTelemetry channel, its NATS channel, a secret, a
+#     test case and a runner in the API, and gives the enrolment token to the runner container.
+#     The allow list of the Python packages of the tenant is sent and read back in the text
+#     format. A NATS server that asks every client for a certificate starts, with a Telegraf that
+#     reads the subjects of the channel as InfluxDB line protocol.
 #  3. The runner enrols and connects; it runs as compose.yaml says, and the browser starts with
 #     its sandbox under the system call filter of the image.
 #  4. A schedule is created; its run happens on the runner, and its measures reach the
-#     collector.
+#     collector, and Telegraf through NATS: the lines say what the API says of the measures.
 #  5. A package with compiled code, which the runner image does not have, goes on the allow list
 #     as uv writes it from the public package index (the steps of docs/packages.md); a test case
 #     whose code node imports it runs once on the runner, which installs it by its hashes.
 #  6. The server is stopped, its secrets get a new master key in a one-time container on the
 #     same volumes, and a new server container on those volumes runs the schedule again.
+#  7. NATS is stopped: a run still ends well and is stored, and the server writes one error.
+#     NATS is started again: the next run reaches it.
 #
 # Every password, key and token is made here, for this run only. Needs Docker with Compose,
 # curl, jq, openssl, python3 with venv, sudo (the secret files must belong to root and to the
@@ -37,11 +42,122 @@ testcase_file=${ALYVIX_CHECK_TESTCASE:-$here/../../../alyvix-alpha/alyvix/spec/f
 runner_image=${ALYVIX_RUNNER_IMAGE:-alyvix-runner:latest}
 tenant=check
 runner_name=check-runner-1
-compose_files=("$here/check/compose.check.yaml")
+compose_files=("$here/check/compose.check.yaml" "$here/check/compose.nats.yaml")
+# The subject of the NATS channel of the tenant; check/telegraf.conf reads it, with `.v2` and
+# `.selftest` after it.
+nats_subject=alyvix.check
 # shellcheck source=common.sh
 source "$here/check/common.sh"
 
 [ -f "$testcase_file" ] || fail "the test case file is missing: $testcase_file"
+
+# --- NATS ------------------------------------------------------------------------------------
+
+# The authority of the NATS server of the check and the two certificates that it signs, for this
+# run only: the one of the NATS server, and the one that the Alyvix server, Telegraf and the
+# command line client present.
+make_nats_files() {
+    export CHECK_NATS_DIR="$work/nats"
+    local tls="$CHECK_NATS_DIR/tls" name extensions
+    mkdir -p "$tls" "$CHECK_NATS_DIR/out"
+    # Telegraf writes as its own user.
+    chmod 0777 "$CHECK_NATS_DIR/out"
+    openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -keyout "$work/nats-authority.key" \
+        -subj /CN=check-nats-authority -days 2 -out "$tls/ca.crt" 2> /dev/null
+    for name in server client; do
+        extensions="extendedKeyUsage=${name}Auth"
+        [ "$name" = client ] || extensions+=$'\nsubjectAltName=DNS:nats'
+        openssl req -new -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -keyout "$tls/$name.key" \
+            -subj "/CN=check-nats-$name" -out "$work/nats-$name.csr" 2> /dev/null
+        openssl x509 -req -in "$work/nats-$name.csr" -CA "$tls/ca.crt" -CAkey "$work/nats-authority.key" \
+            -CAserial "$work/nats-authority.srl" -CAcreateserial -days 2 -extfile <(echo "$extensions") -out "$tls/$name.crt" 2> /dev/null
+    done
+    # The containers read the two keys as users of their own. The folder above is for the user of
+    # this run only.
+    chmod 0755 "$CHECK_NATS_DIR" "$tls"
+    chmod 0644 "$tls"/*
+    ok "made an authority for NATS, a certificate for the NATS server and one for its clients"
+}
+
+# The NATS channel of $tenant towards the NATS server of the check, with the certificate of the
+# clients.
+create_nats_channel() {
+    local tls="$CHECK_NATS_DIR/tls" channel
+    channel=$(jq --null-input --arg tenant "$tenant" --arg subject "$nats_subject" --rawfile ca "$tls/ca.crt" \
+        --rawfile certificate "$tls/client.crt" --rawfile key "$tls/client.key" \
+        '{tenant_name: $tenant, nats_ca: $ca, nats_cert: $certificate, nats_key: $key, nats_ip_port: "nats:4222",
+          nats_subject_name: $subject, nats_influxdb_version: 1}')
+    json 200 POST /v6/super-admin/nats-influxdb "$channel" > /dev/null
+    ok "NATS channel of the tenant towards the NATS server of the check, subject $nats_subject"
+}
+
+# What Telegraf read from NATS: one JSON object for each line.
+received() { sudo cat "$CHECK_NATS_DIR/out/received.jsonl" 2> /dev/null || true; }
+
+# nats_client [OPTIONS] pub SUBJECT BODY: the command line client of NATS, which trusts the
+# authority of the check.
+nats_client() { compose run --rm --no-deps -T nats-box --server tls://nats:4222 --tlsca /tls/ca.crt "$@" < /dev/null; }
+client_certificate=(--tlscert /tls/client.crt --tlskey /tls/client.key)
+
+# Sends a line with the tag from=$1 and says whether Telegraf read a line with that tag: Telegraf
+# is then connected and reads the subjects.
+selftest_arrived() {
+    nats_client "${client_certificate[@]}" pub "$nats_subject.selftest" "alyvix_selftest,from=$1 value=1i" > /dev/null 2>&1 &&
+        received | jq --exit-status --slurp --arg from "$1" --arg subject "$nats_subject.selftest" \
+            'any(.[]; .name == "alyvix_selftest" and .tags.from == $from and .tags.subject == $subject)' > /dev/null
+}
+
+# The messages that Telegraf could not read as line protocol.
+telegraf_errors() { compose logs --no-color telegraf 2>&1 | grep --fixed-strings 'failed to handle message on subject' || true; }
+one_telegraf_error() { [ "$(telegraf_errors | wc -l)" -eq 1 ]; }
+
+# The measures of the run $1 as the API gives them: every item of the test case, then its points
+# of that run.
+api_measures() {
+    local item
+    expect 200 GET "/alpha/v1/$tenant/testcases/$testcase_id/measures/summary" > "$work/measures-summary.json"
+    jq --raw-output '.measures[].item_ref' "$work/measures-summary.json" | while read -r item; do
+        expect 200 GET "/alpha/v1/$tenant/testcases/$testcase_id/measures" --get --data-urlencode "item=$item" --data-urlencode limit=500 |
+            jq --arg item "$item" --arg run "$1" '.points[] | select(.run_id == $run) |
+                {item_ref: $item, measure: .name, status, duration_us, warning_ms, critical_ms, timeout_ms}'
+    done | jq --slurp --sort-keys --compact-output 'sort'
+}
+
+# The measures of the run $1 as Telegraf read them from the lines of version 2.
+nats_measures() {
+    received | jq --slurp --sort-keys --compact-output --arg run "$1" \
+        '[.[] | select(.name == "alyvix_measure" and .fields.run_id == $run) |
+            {item_ref: .tags.item_ref, measure: .tags.measure, status: .tags.status, duration_us: .fields.duration_us,
+             warning_ms: .fields.warning_ms, critical_ms: .fields.critical_ms, timeout_ms: .fields.timeout_ms}] | sort'
+}
+
+# Whether the lines of the run $1 reached Telegraf and say what the API says of its measures.
+on_nats() {
+    local sent got
+    sent=$(api_measures "$1" 2> /dev/null) && got=$(nats_measures "$1") && [ "$sent" != '[]' ] && [ "$sent" = "$got" ]
+}
+
+# check_on_nats RUN WHAT: waits until the measures of the run are on NATS as the API gives them,
+# one line for each. Then every line must be on the subject of version 2, name the test case, and
+# have a time inside the run.
+check_on_nats() {
+    local run=$1
+    if ! (wait_until 120 "$2" on_nats "$run"); then
+        echo "the measures of the run in the API:" >&2
+        api_measures "$run" >&2 || true
+        echo "the measures of the run that Telegraf read from NATS:" >&2
+        nats_measures "$run" >&2
+        exit 1
+    fi
+    expect 200 GET "/alpha/v1/$tenant/runs/$run" > "$work/nats-run.json"
+    received | jq --slurp --exit-status --arg run "$run" --arg subject "$nats_subject.v2" --slurpfile stored "$work/nats-run.json" '
+        ($stored[0].started_at | sub("\\.[0-9]+"; "") | sub("\\+00:00$"; "Z") | fromdateiso8601 * 1000000) as $start
+        | [.[] | select(.fields.run_id == $run)]
+        | all(.[]; .tags.subject == $subject and .tags.testcase == "portal_login"
+            and .timestamp >= $start and .timestamp <= $start + 1000000 + $stored[0].duration_us)' > /dev/null ||
+        fail "a line of the run $run is not on the subject $nats_subject.v2, does not name the test case, or has a time out of the run"
+    ok "its lines are on the subject $nats_subject.v2, name the test case and have a time inside the run"
+}
 
 work=$(mktemp -d)
 finish() {
@@ -60,6 +176,7 @@ trap finish EXIT
 
 log "files of this run"
 make_files
+make_nats_files
 
 # --- 1. Database and server ----------------------------------------------------------------
 
@@ -127,8 +244,9 @@ ok "the server container has its own process namespace, every capability dropped
 
 # --- 2. What an administrator does in the API ----------------------------------------------
 
-log "the administrator: tenant, channel, secret, test case, runner"
+log "the administrator: tenant, channels, secret, test case, runner"
 create_tenant
+create_nats_channel
 
 json 204 PUT "/alpha/v1/$tenant/secrets/password" "{\"value\": \"$(random)\"}" > /dev/null
 ok "the secret that the test case asks for"
@@ -158,6 +276,21 @@ testcase_id=$(expect 201 POST "/alpha/v1/$tenant/testcases?name=portal_login" \
 ok "test case uploaded ($testcase_id)"
 
 create_runner
+
+log "NATS"
+compose up --detach nats telegraf
+wait_until 120 "Telegraf is connected to NATS with its certificate and reads the subjects of the channel" selftest_arrived start
+if nats_client pub "$nats_subject.selftest" 'alyvix_selftest,from=nobody value=1i' > "$work/refused" 2>&1; then
+    cat "$work/refused" >&2
+    fail "NATS took a message from a client without a certificate"
+fi
+tail --lines 2 "$work/refused"
+ok "NATS refuses a client without a certificate"
+# The only message of this check that is not line protocol: the count of the errors of Telegraf
+# must stay one to the end.
+nats_client "${client_certificate[@]}" pub "$nats_subject.selftest" 'this is not a line' > /dev/null 2>&1 ||
+    fail "the command line client could not send a message to NATS"
+wait_until 60 "Telegraf wrote an error for a message that is not line protocol" one_telegraf_error
 
 # --- 3. The runner -------------------------------------------------------------------------
 
@@ -290,6 +423,7 @@ if [ "$licensed" = yes ]; then
     check_newest_run
     first_run=$(newest_run)
     wait_until 120 "its trace and the gauge of its measure open_login reached the collector" arrived "$first_run"
+    check_on_nats "$first_run" "its measures reached Telegraf through NATS, one line of version 2 for each, as the API gives them"
 fi
 
 # --- 5. A package with compiled code from the package index ---------------------------------
@@ -377,5 +511,42 @@ check_newest_run
 second_run=$(newest_run)
 [ "$second_run" != "$first_run" ] || fail "no new run"
 wait_until 120 "the second run reached the collector: the secrets were read with the new master key" arrived "$second_run"
+check_on_nats "$second_run" "the second run reached NATS: the certificate and the key of the channel were read with the new master key"
+
+# --- 7. NATS away, and back ------------------------------------------------------------------
+
+log "NATS away, and back"
+# From here on a run happens only when it is asked for: the errors of the server can be counted.
+switch_schedule false
+json 204 PUT "/alpha/v1/$tenant/parameters" '{"parameters": {"base_url": "http://site:8080"}}' > /dev/null
+# One slot: this run ends after every scheduled run that was still going.
+asked_run=$(run_now "$testcase_id" 600)
+check_on_nats "$asked_run" "a run asked with \"run now\" reached NATS"
+
+compose stop nats
+nats_stopped_at=$(date --utc +%Y-%m-%dT%H:%M:%SZ)
+away_run=$(run_now "$testcase_id" 600)
+expect 200 GET "/alpha/v1/$tenant/runs/$away_run" | jq --exit-status '.exit == "ok"' > /dev/null ||
+    fail "the run with NATS away did not end well"
+ok "with NATS away the run ended well and is stored"
+publication_errors() {
+    compose logs --no-color --since "$nats_stopped_at" server 2>&1 | grep --fixed-strings 'Unable to publish a run on NATS channel' || true
+}
+one_publication_error() { [ "$(publication_errors | wc -l)" -eq 1 ]; }
+wait_until 90 "the server wrote one error for the run that it could not publish" one_publication_error
+publication_errors
+
+compose start nats
+wait_until 120 "Telegraf is connected to NATS again" selftest_arrived back
+back_run=$(run_now "$testcase_id" 600)
+check_on_nats "$back_run" "the next run reached NATS: the server opened a new connection"
+
+one_telegraf_error || {
+    telegraf_errors >&2
+    fail "Telegraf could not read as line protocol a message that the server sent"
+}
+received | jq --slurp --exit-status --arg subject "$nats_subject" 'all(.[]; .tags.subject != $subject and .tags.from != "nobody")' > /dev/null ||
+    fail "a line arrived on the subject of version 1 of the line protocol, or from the client without a certificate"
+ok "Telegraf read every line that the server sent; nothing came on the subject of version 1, nothing from the client without a certificate"
 
 log "all checks passed"

@@ -5,7 +5,8 @@
 # its .deb and the two images are built from it by packaging/container/build-images.sh, with
 # images.env as it is in the repository; the Compose deployment is started and checked end to end
 # by packaging/container/check/check.sh (enrolment of a runner, a scheduled run on it, its
-# measures in an OpenTelemetry collector, a run of a code node with a package with compiled code
+# measures in an OpenTelemetry collector and, through a NATS server with TLS, in a Telegraf that
+# reads them as InfluxDB line protocol, a run of a code node with a package with compiled code
 # from the public package index); then check/first-start.sh starts it again from nothing
 # with packaging/container/start.sh, as an administrator does. Nothing is published.
 #
@@ -21,6 +22,9 @@
 # `alyvix/alyvix-studio`, with its submodule). Studio is taken at the input `studio_ref` of a run
 # on demand; on a push to a branch `ci/end-to-end...` at the branch of the same name; otherwise at
 # `main`. It needs the license below.
+#
+# A push to a branch `ci/containers...` runs the whole workflow too, with Studio at `main`: for a
+# change of the checks that is tried before it goes to `main`.
 #
 # The build needs two things next to the folder of this repository:
 #   alyvix-alpha                 the runtime, from the branch `alpha` of the public repository
@@ -44,7 +48,7 @@ name: Containers
 
 on:
   push:
-    branches: [main, "ci/end-to-end**"]
+    branches: [main, "ci/end-to-end**", "ci/containers**"]
   workflow_dispatch:
     inputs:
       studio_ref:

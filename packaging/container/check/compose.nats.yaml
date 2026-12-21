@@ -1,0 +1,47 @@
+# SPDX-FileCopyrightText: 2026 Alan Pipitone
+# SPDX-License-Identifier: AGPL-3.0-or-later
+
+# Added after check/compose.check.yaml by check.sh: a NATS server that takes only the clients with
+# a certificate of the authority of the check, and a Telegraf that reads the subjects of the NATS
+# channel as InfluxDB line protocol and writes each line as JSON to a file of the host. nats-box
+# is the command line client of NATS: it runs once for each message that the check itself sends.
+# Paths are relative to the folder of compose.yaml, the project folder.
+
+services:
+  nats:
+    image: nats:2.15.4
+    command: [--config, /etc/nats-check/nats.conf]
+    read_only: true
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    volumes:
+      - ./check/nats.conf:/etc/nats-check/nats.conf:ro
+      - ${CHECK_NATS_DIR:?the folder of the NATS files of the check}/tls:/tls:ro
+
+  telegraf:
+    image: telegraf:1.41.0
+    # Not root: the entry point of the image then changes no user and sets no capability.
+    user: "65534:65534"
+    # It ends when NATS does not answer yet.
+    restart: on-failure
+    depends_on: [nats]
+    read_only: true
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    volumes:
+      - ./check/telegraf.conf:/etc/telegraf/telegraf.conf:ro
+      - ${CHECK_NATS_DIR:?the folder of the NATS files of the check}/tls:/tls:ro
+      - ${CHECK_NATS_DIR:?the folder of the NATS files of the check}/out:/out
+
+  nats-box:
+    image: natsio/nats-box:0.20.2-nonroot
+    # Never started with the others: check.sh runs it with `compose run`.
+    profiles: [tools]
+    entrypoint: [nats]
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    volumes:
+      - ${CHECK_NATS_DIR:?the folder of the NATS files of the check}/tls:/tls:ro
