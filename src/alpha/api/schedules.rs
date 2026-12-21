@@ -126,6 +126,17 @@ async fn save(db: &impl ConnectionTrait, tenant_id: i32, schedule_id: Option<i64
     Ok(ScheduleSaved { schedule: schedule.into(), warnings })
 }
 
+/// A schedule of the tenant, and what may go wrong with its runs with the places of now. A
+/// schedule whose test case cannot run any more has no warnings: its runs say why.
+async fn read(db: &impl ConnectionTrait, tenant_id: i32, schedule_id: i64, capacity: &Capacity) -> ApiResult<ScheduleSaved> {
+    let schedule = schedules::find(db, tenant_id, schedule_id).await?.ok_or_else(ApiError::not_found)?;
+    let warnings = match schedules::definition(db, tenant_id, schedule.testcase_id, schedule.revision_id).await? {
+        Some(definition) => warnings(&places(db, tenant_id, capacity).await?, schedule.location.as_deref(), &definition.required_capabilities),
+        None => Vec::new(),
+    };
+    Ok(ScheduleSaved { schedule: schedule.into(), warnings })
+}
+
 /// One run of what a schedule of the tenant runs: its test case, revision, location and
 /// parameters. It is not tied to the schedule, so a run of the schedule in progress does not stop
 /// it.
@@ -187,6 +198,16 @@ pub async fn list_schedules(scope: Tenant<Write>, ValidQuery(paging): ValidQuery
 pub async fn create_schedule(scope: Tenant<Write>, State(state): State<AppState>, ValidJson(body): ValidJson<ScheduleBody>) -> ApiResult<(StatusCode, Json<ScheduleSaved>)> {
     let capacity = state.orchestrator.alpha_capacity().await?;
     Ok((StatusCode::CREATED, Json(save(&state.db, scope.tenant.id, None, body, &capacity).await?)))
+}
+
+#[utoipa::path(
+    get, path = "/{tenant_name}/schedules/{schedule_id}", tag = "schedules", summary = "A schedule, and what may go wrong with its runs now",
+    params(("tenant_name" = String, Path), ("schedule_id" = i64, Path)),
+    responses((status = 200, body = ScheduleSaved), (status = 401, body = ErrorBody), (status = 403, body = ErrorBody), (status = 404, body = ErrorBody))
+)]
+pub async fn read_schedule(scope: Tenant<Write>, ValidPath(path): ValidPath<SchedulePath>, State(state): State<AppState>) -> ApiResult<Json<ScheduleSaved>> {
+    let capacity = state.orchestrator.alpha_capacity().await?;
+    Ok(Json(read(&state.db, scope.tenant.id, path.schedule_id, &capacity).await?))
 }
 
 #[utoipa::path(
@@ -437,6 +458,12 @@ mod tests {
         // No runner exists: the runs would fail, and the save says so.
         assert_eq!(codes(&created.warnings), ["no_runner_available"]);
 
+        // Reading it says the same, and says the new state after a runner came, without a save.
+        assert_eq!(codes(&read(db, ours, schedule.id, &none).await.unwrap().warnings), ["no_runner_available"]);
+        runner(db, "rome-1", ours, "rome", &["browser"]).await;
+        let seen = read(db, ours, schedule.id, &none).await.unwrap();
+        assert_eq!((seen.schedule.id, seen.schedule.parameters.clone(), seen.warnings.len()), (schedule.id, json!({"city": "Rome"}), 0));
+
         // A test case, a revision or a timeperiod that is not of the tenant is refused.
         let unknown = |value: Value| save(db, ours, None, body(value), &none);
         assert_eq!(refused(unknown(json!({"testcase_id": theirs, "interval_minutes": 5})).await), (StatusCode::UNPROCESSABLE_ENTITY, "testcase_unknown"));
@@ -450,6 +477,7 @@ mod tests {
         // Another tenant does not see, change, run or delete it.
         assert!(schedules::list(db, others, 0, 10).await.unwrap().is_empty());
         assert!(schedules::find(db, others, schedule.id).await.unwrap().is_none());
+        assert_eq!(refused(read(db, others, schedule.id, &none).await), (StatusCode::NOT_FOUND, "not_found"));
         assert_eq!(refused(save(db, others, Some(schedule.id), body(json!({"testcase_id": theirs, "interval_minutes": 5})), &none).await), (StatusCode::NOT_FOUND, "not_found"));
         assert_eq!(refused(run_now_of(db, others, schedule.id).await), (StatusCode::NOT_FOUND, "not_found"));
         assert!(!schedules::delete(db, others, schedule.id).await.unwrap());

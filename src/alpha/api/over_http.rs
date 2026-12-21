@@ -171,6 +171,7 @@ fn tenant_routes(testcase: &str, revision: &str, run: &str) -> Vec<(Method, Stri
         (post.clone(), format!("/testcases/{testcase}/run-now")),
         (get.clone(), "/schedules".to_owned()),
         (post.clone(), "/schedules".to_owned()),
+        (get.clone(), "/schedules/1".to_owned()),
         (put.clone(), "/schedules/1".to_owned()),
         (delete.clone(), "/schedules/1".to_owned()),
         (post.clone(), "/schedules/1/run-now".to_owned()),

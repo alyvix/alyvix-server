@@ -372,6 +372,7 @@ for the API takes the tenant.
 | --- | --- |
 | `GET /alpha/v1/{tenant_name}/schedules` | The schedules, the oldest first, in pages (`limit`, `offset`, `next_offset` as for the test cases). The schedules of a deleted test case are listed too, so they can be deleted |
 | `POST /alpha/v1/{tenant_name}/schedules` | Creates a schedule (201). It never ran, so it is due at once |
+| `GET /alpha/v1/{tenant_name}/schedules/{schedule_id}` | One schedule with the `warnings` that a save would give now, and nothing is changed: a client asks this after a new revision of the test case, or when the runners changed |
 | `PUT /alpha/v1/{tenant_name}/schedules/{schedule_id}` | Sets every field of a schedule; a field left out takes its default |
 | `DELETE /alpha/v1/{tenant_name}/schedules/{schedule_id}` | Deletes it (204); its runs stay, without it |
 | `POST .../schedules/{schedule_id}/run-now` | One run of what the schedule runs, now (202 `{"request_id": "..."}`) |

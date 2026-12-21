@@ -69,6 +69,7 @@ async fn unpacking_turn() -> ApiResult<SemaphorePermit<'static>> {
     testcases::delete_lease,
     schedules::list_schedules,
     schedules::create_schedule,
+    schedules::read_schedule,
     schedules::update_schedule,
     schedules::delete_schedule,
     schedules::run_schedule_now,
@@ -128,7 +129,7 @@ pub fn router() -> Router<AppState> {
             .route("/{tenant_name}/testcases/{testcase_id}/measures", get(measures::list_measure_points))
             .route("/{tenant_name}/testcases/{testcase_id}/measures/summary", get(measures::summarise_measures))
             .route("/{tenant_name}/schedules", get(schedules::list_schedules).post(schedules::create_schedule))
-            .route("/{tenant_name}/schedules/{schedule_id}", put(schedules::update_schedule).delete(schedules::delete_schedule))
+            .route("/{tenant_name}/schedules/{schedule_id}", get(schedules::read_schedule).put(schedules::update_schedule).delete(schedules::delete_schedule))
             .route("/{tenant_name}/schedules/{schedule_id}/run-now", post(schedules::run_schedule_now))
             .route("/{tenant_name}/testcases/{testcase_id}/run-now", post(schedules::run_testcase_now))
             .route("/{tenant_name}/run-requests/{request_id}", get(schedules::read_run_request))
