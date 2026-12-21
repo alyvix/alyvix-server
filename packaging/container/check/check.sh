@@ -134,7 +134,9 @@ nats_measures() {
 # Whether the lines of the run $1 reached Telegraf and say what the API says of its measures.
 on_nats() {
     local sent got
-    sent=$(api_measures "$1" 2> /dev/null) && got=$(nats_measures "$1") && [ "$sent" != '[]' ] && [ "$sent" = "$got" ]
+    # Compared as JSON values: 4000.0 of the API is 4000 of Telegraf.
+    sent=$(api_measures "$1" 2> /dev/null) && got=$(nats_measures "$1") &&
+        jq --null-input --exit-status --argjson sent "$sent" --argjson got "$got" '($sent | length) > 0 and $sent == $got' > /dev/null
 }
 
 # check_on_nats RUN WHAT: waits until the measures of the run are on NATS as the API gives them,
