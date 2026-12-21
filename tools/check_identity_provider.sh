@@ -17,8 +17,9 @@
 #                                          tokens of the users, as Studio sends them
 #
 # What `check` asks, with an ID token for each:
-#   - an administrator of the tenant reads and writes; a viewer reads and does not write;
-#   - an administrator of another tenant is refused (403);
+#   - an administrator reads and writes; a viewer of the tenant reads and does not write;
+#   - an editor of another tenant is refused (403): only an administrator acts on a tenant that
+#     its token does not name;
 #   - a token for another application of the realm, a token of another realm with the same names,
 #     and a token that ended more than a minute ago are not taken (401), nor is any of them by
 #     the routes of the previous versions;
@@ -90,9 +91,9 @@ start() {
 
     (umask 0077 && printf '%s' "$(random)" > "$provider/admin-password" && printf '%s' "$(random)" > "$provider/user-password")
     # The password of the administrator goes through the environment, not the command line.
+    # Keycloak reads a realm from a file with the name of the realm and -realm.json after it.
     KC_BOOTSTRAP_ADMIN_PASSWORD=$(cat "$provider/admin-password") docker run --detach --name "$container" \
         --publish 127.0.0.1:8543:8443 --env KC_BOOTSTRAP_ADMIN_USERNAME=admin --env KC_BOOTSTRAP_ADMIN_PASSWORD \
-        `# Keycloak wants a file with the name of its realm and -realm.json after it.` \
         --volume "$repository/tools/keycloak/alyvix-check-realm.json:/opt/keycloak/data/import/alyvix-check-realm.json:ro" \
         --volume "$repository/tools/keycloak/another-realm.json:/opt/keycloak/data/import/another-realm-realm.json:ro" \
         --volume "$provider/tls:/tls:ro" "$image" start-dev --import-realm \
@@ -180,7 +181,7 @@ check() {
     answers 403 "the viewer does not write the parameters" "$vera" PUT "$parameters" "${write[@]}"
 
     otto=$(id_token "$realm" "$client" otto)
-    answers 403 "an administrator of another tenant is refused" "$otto" GET "$testcases"
+    answers 403 "an editor of another tenant is refused" "$otto" GET "$testcases"
 
     other_application=$(id_token "$realm" another-application ada)
     answers 401 "a token of the same user for another application of the realm is not taken" "$other_application" GET "$testcases"

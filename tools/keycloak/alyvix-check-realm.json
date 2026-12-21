@@ -3,7 +3,7 @@
   "enabled": true,
   "accessTokenLifespan": 10,
   "roles": {
-    "realm": [{ "name": "alyvix-admin" }, { "name": "alyvix-viewer" }]
+    "realm": [{ "name": "alyvix-admin" }, { "name": "alyvix-editor" }, { "name": "alyvix-viewer" }]
   },
   "groups": [{ "name": "service-check" }, { "name": "elsewhere" }],
   "users": [
@@ -34,7 +34,7 @@
       "email": "otto@check.invalid",
       "firstName": "Otto",
       "lastName": "Elsewhere",
-      "realmRoles": ["alyvix-admin"],
+      "realmRoles": ["alyvix-editor"],
       "groups": ["/elsewhere"]
     }
   ],

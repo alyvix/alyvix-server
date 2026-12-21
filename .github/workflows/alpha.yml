@@ -136,7 +136,8 @@ jobs:
           curl --silent --show-error --fail --location --max-time 120 --output "$NATS" "https://github.com/nats-io/nats-server/releases/download/v2.15.4/$NATS"
           echo "$NATS_SHA256  $NATS" | sha256sum --check -
           case "$NATS" in
-            *.zip) unzip -q "$NATS" ;;
+            # The shell of the Windows machines has no unzip.
+            *.zip) python -m zipfile --extract "$NATS" . ;;
             *) tar --extract --gzip --file "$NATS" ;;
           esac
           folder="$PWD/nats-server-v2.15.4-${{ runner.os == 'Windows' && 'windows' || 'linux' }}-amd64"
