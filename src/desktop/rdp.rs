@@ -120,7 +120,7 @@ impl RdpTarget {
     /// port. Another account of the system (the web server, a runner) must not get the password
     /// either.
     #[cfg(unix)]
-    fn refuse_foreign_listener(&self) -> Result<()> {
+    pub(crate) fn refuse_foreign_listener(&self) -> Result<()> {
         if self.host != LOCAL_HOST {
             return Ok(());
         }

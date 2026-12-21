@@ -36,6 +36,19 @@ pub fn run(dir: &Path) -> Result<()> {
     #[cfg(windows)]
     crate::commands::require_admin("--db-tls-init")?;
     create_dir_closed(dir)?;
+    // A folder that was there already keeps its permissions, and the certificate of the
+    // authority, which says whom the server takes for its database, would get them.
+    #[cfg(windows)]
+    {
+        let others = crate::platform::acl::others_who_can_change(dir)?;
+        anyhow::ensure!(
+            others.is_empty(),
+            "{} can be changed by {}. Give a folder that does not exist yet (this command makes it for \
+             administrators only), then copy the files to where PostgreSQL reads them",
+            dir.display(),
+            others.join(", ")
+        );
+    }
     let now = OffsetDateTime::now_utc();
 
     let ca_key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256)?;

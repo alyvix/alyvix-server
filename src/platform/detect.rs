@@ -64,9 +64,13 @@ pub fn found() -> Found {
         .find_map(|service| registry_number(&format!(r"SOFTWARE\PostgreSQL\Services\{service}"), "Port"))
         .and_then(|port| u16::try_from(port).ok());
     let test_cases = Path::new(r"C:\alyvix_testcases");
+    // Every user can make a folder in `C:\`, and who made it can change its permissions for as
+    // long as it keeps it open: only a folder of the administrators is proposed.
+    let trusted = test_cases.is_dir()
+        && super::ownership::owner(test_cases).is_ok_and(|owner| super::ownership::owns_the_machine(&owner));
     Found {
         python_homes: pythons.into_iter().map(|(_, home)| home).collect(),
-        test_case_path: test_cases.is_dir().then(|| test_cases.display().to_string()),
+        test_case_path: trusted.then(|| test_cases.display().to_string()),
         ssl_root_cert,
         database_port,
     }

@@ -365,9 +365,11 @@ other's certificate.*
   the agent names, and only that account.
 - **The account of an agent is a user.** A row that names a group, a service of the system
   (the web server is one) or, on Linux, an account with a user id below 1000 (root, the
-  database, `xrdp`), is not the row of an agent, and neither is a row with a slash in its
-  domain or in its user name: it gets no tenant folder, no key, no logon entry, no desktop
-  and no request on the internal endpoint, and the API refuses to create it.
+  database, `xrdp`), is not the row of an agent. Neither is a row with a slash in its domain
+  or in its user name, on Windows one whose user name is a SID, and on Linux one whose domain
+  starts with `_` (xrdp would read it as the address of another machine and send the password
+  there). Such a row gets no tenant folder, no key, no logon entry, no desktop and no request
+  on the internal endpoint, and the API refuses to create it.
 - **What an agent answers** is read up to 1 MiB (64 MiB for a screenshot): an agent runs the
   test cases of a tenant and is treated as a process that can be taken over.
 - **Proof of the account (Windows)**: the agent reads the file that the orchestrator names in its
@@ -982,7 +984,9 @@ Every command but the diagnostics `--client-rdp` and `--rdp-sessions` needs an e
 nothing and work with what the account that runs them may see and the credentials given to them.
 On Windows `--client-rdp` without `--show` to this machine (`127.0.0.2`) connects only when it
 can see that a service of Windows listens on the port of the Remote Desktop, and only an
-administrator can see that; `--show` opens the window without this check.
+administrator can see that; `--show` opens the window without this check, and still sends the
+password only with Network Level Authentication. On Linux both forms check who listens on the
+port first.
 Passphrases are read with a hidden prompt, never from the command line. The database password of
 `--configure` may be an argument, but a password on a command line is seen by the other local
 users while the command runs: by hand prefer `--setup`, which asks it hidden; scripts and the

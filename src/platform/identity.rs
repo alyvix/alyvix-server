@@ -99,7 +99,8 @@ mod windows_impl {
     /// test cases. A group would let in every member, and a service of the system must get
     /// neither: the web server is one, and it can write the row of an agent.
     pub fn agent_account(domain: &str, username: &str) -> Result<AccountId> {
-        if !plain_names(domain, username) {
+        // A SID in place of a name is not looked up, and would be the user of a logon task.
+        if !plain_names(domain, username) || OwnedSid::parse(username).is_ok() {
             bail!(NotForAgents);
         }
         let (account, kind) = lookup_account(domain, username)?;
@@ -215,6 +216,7 @@ mod windows_impl {
             let me = std::env::var("USERNAME").unwrap();
             assert!(agent_account("", &me).unwrap().0.starts_with("S-1-5-21-"), "{me}");
             assert!(agent_account("", &format!(".\\{me}")).unwrap_err().is::<NotForAgents>(), "{me}");
+            assert!(agent_account("", SYSTEM_SID).unwrap_err().is::<NotForAgents>());
         }
 
         #[test]
@@ -255,7 +257,9 @@ mod unix_impl {
     /// test cases, which then run as that account. The web server must get neither, and it can
     /// write the row of an agent.
     pub fn agent_account(domain: &str, username: &str) -> Result<AccountId> {
-        if !plain_names(domain, username) {
+        // xrdp reads a domain that starts with `_` as the address of another machine to connect
+        // the session to, and would send the password of the account there.
+        if !plain_names(domain, username) || domain.starts_with('_') {
             anyhow::bail!(NotForAgents);
         }
         let account = resolve_account(domain, username)?;
@@ -302,8 +306,8 @@ mod unix_impl {
 
         #[test]
         fn an_account_of_the_system_is_not_the_account_of_an_agent() {
-            for name in ["root", "daemon", "a/root"] {
-                assert!(agent_account("", name).unwrap_err().is::<NotForAgents>(), "{name}");
+            for (domain, name) in [("", "root"), ("", "daemon"), ("", "a/root"), ("_192.0.2.1", "root")] {
+                assert!(agent_account(domain, name).unwrap_err().is::<NotForAgents>(), "{domain} {name}");
             }
         }
     }

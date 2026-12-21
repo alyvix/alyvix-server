@@ -129,7 +129,8 @@ pub async fn create(
             return Err(AppError::unprocessable(vec![ValidationDetail::new(
                 "value_error",
                 vec![json!("body"), json!("username")],
-                "This account cannot be used for a session: it must be the account of a user, not a group, a service or the system",
+                "This account cannot be used for a session: it must be the account of a user (not a group, a service or the system), \
+                 and its domain and its user name must be two plain names, the domain in its own field",
                 json!(username),
             )]));
         }

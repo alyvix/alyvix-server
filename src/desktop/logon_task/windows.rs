@@ -3,7 +3,7 @@
 
 //! Windows Task Scheduler through COM.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use anyhow::{Context, Result};
 use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, RPC_E_CHANGED_MODE};
@@ -61,15 +61,19 @@ pub fn sync(accounts: &[Account], launch: &ClientLaunch, update_existing: bool) 
     // The COM objects below are released before `_com` drops (declaration order).
     let (service, root) = connect()?;
 
-    let wanted: HashSet<String> = accounts.iter().map(task_name).collect();
+    let wanted: HashMap<String, &Account> = accounts.iter().map(|account| (task_name(account), account)).collect();
     let mut existing = HashSet::new();
     let mut removed = Vec::new();
     let mut stale = Vec::new();
     for (name, user) in agent_tasks(&root)? {
-        if wanted.contains(&name) {
-            existing.insert(name);
-        } else {
-            stale.push((name, user));
+        match wanted.get(&name) {
+            // Every user can make a task of its own with this name before the orchestrator
+            // does: only the task of the account itself is left as it is.
+            Some(account) if user.eq_ignore_ascii_case(&account.to_string()) => {
+                existing.insert(name);
+            }
+            Some(_) => {}
+            None => stale.push((name, user)),
         }
     }
     for (name, user) in stale {

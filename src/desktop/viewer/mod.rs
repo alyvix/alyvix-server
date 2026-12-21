@@ -41,6 +41,12 @@ const SHUTDOWN_GRACE: Duration = Duration::from_secs(15);
 
 fn config(target: &RdpTarget) -> Result<Config> {
     let mut builder = target.builder()?;
+    // As the service client does: on this machine the password goes only to a server that has
+    // proved that it knows it already, never to a program that only listens on the port.
+    #[cfg(windows)]
+    if target.host == super::rdp::LOCAL_HOST {
+        builder = builder.with_tls(false);
+    }
     // The server picks the session layout from these fields, as with the Microsoft client.
     #[cfg(windows)]
     if let Some(info) = keyboard::keyboard_info() {
@@ -59,6 +65,10 @@ fn config(target: &RdpTarget) -> Result<Config> {
 
 /// Open the window and stay until it is closed, the session ends, Ctrl+C, or `duration`.
 pub fn run(target: &RdpTarget, keyboard_hook: KeyboardHookMode, duration: Option<Duration>) -> Result<()> {
+    // Linux: xrdp gets the password before it proves anything, so the listener is checked as the
+    // service client checks it.
+    #[cfg(unix)]
+    target.refuse_foreign_listener()?;
     let config = config(target)?;
     let size = PhysicalSize::new(u32::from(target.width), u32::from(target.height));
 

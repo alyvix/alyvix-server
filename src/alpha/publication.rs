@@ -11,7 +11,7 @@
 
 use std::collections::HashMap;
 
-use chrono::{DateTime, TimeDelta, Utc};
+use chrono::{DateTime, Datelike, TimeDelta, Utc};
 use opentelemetry::trace::{Span as _, Status, TraceContextExt, Tracer, TracerProvider as _};
 use opentelemetry::{Context, KeyValue};
 use opentelemetry_proto::tonic::metrics::v1::{Gauge, Metric, NumberDataPoint, metric, number_data_point};
@@ -43,8 +43,10 @@ pub struct StoredRun {
 }
 
 /// `at` plus `us` microseconds; `None` out of the calendar.
+/// `at` plus `us` microseconds, when every system can carry the result as a time of its own: a
+/// report claims its times, and Windows has none before 1601 or after the year 30828.
 fn plus(at: DateTime<Utc>, us: i64) -> Option<DateTime<Utc>> {
-    at.checked_add_signed(TimeDelta::microseconds(us))
+    at.checked_add_signed(TimeDelta::microseconds(us)).filter(|time| (1970..=9999).contains(&time.year()))
 }
 
 /// A text as one segment of a path: every byte but letters, digits and `-._~` is percent-encoded.
@@ -192,18 +194,23 @@ where
     T::Span: Send + Sync + 'static,
 {
     let run = &stored.run;
-    let mut root = tracer.span_builder(stored.testcase.clone()).with_start_time(run.started_at).with_attributes(run_attributes(stored)).start(tracer);
+    let Some(started_at) = plus(run.started_at, 0) else {
+        return;
+    };
+    let mut root = tracer.span_builder(stored.testcase.clone()).with_start_time(started_at).with_attributes(run_attributes(stored)).start(tracer);
     if run.exit == RunExit::Failed {
         root.set_status(Status::error(run.error_message.clone().unwrap_or_default()));
     }
-    root.end_with_timestamp(plus(run.started_at, run.duration_us).unwrap_or(run.started_at).into());
+    root.end_with_timestamp(plus(started_at, run.duration_us).unwrap_or(started_at).into());
     let root = Context::new().with_span(root);
     // The context of each span by number. The span of the run is the root itself, and a span that
     // was not executed lends the one of its parent.
     let mut contexts: HashMap<i32, Context> = HashMap::with_capacity(stored.spans.len());
     for span in &stored.spans {
         let parent = span.parent_span_id.and_then(|id| contexts.get(&id)).unwrap_or(&root).clone();
-        let (Some(_), Some(start), Some(wall_us)) = (span.parent_span_id, stored.start_of(span), span.wall_us) else {
+        let (Some(_), Some(start), Some(wall_us)) =
+            (span.parent_span_id, stored.start_of(span).and_then(|start| plus(start, 0)), span.wall_us)
+        else {
             contexts.insert(span.span_id, parent);
             continue;
         };
@@ -286,6 +293,16 @@ mod tests {
     use crate::alpha::entities::enums::{RunTrigger, SpanKind, TimingSource};
 
     const RUN_ID: &str = "019ae5c9-11d0-7a44-8c3e-5b6c7d8e9f10";
+
+    #[test]
+    fn a_time_that_a_system_cannot_carry_is_not_sent() {
+        let now = Utc::now();
+        assert_eq!(plus(now, 0), Some(now));
+        for claimed in [DateTime::<Utc>::MAX_UTC, DateTime::<Utc>::MIN_UTC, Utc.with_ymd_and_hms(1969, 12, 31, 0, 0, 0).unwrap()] {
+            assert_eq!(plus(claimed, 0), None, "{claimed}");
+        }
+        assert_eq!(plus(Utc.with_ymd_and_hms(9999, 12, 31, 23, 59, 59).unwrap(), 2_000_000), None);
+    }
     const TESTCASE_ID: &str = "019ae5c9-0000-7000-8000-000000000001";
 
     fn span(span_id: i32, parent_span_id: Option<i32>, kind: SpanKind, item_ref: &str, name: &str, times: Option<(i64, i64, i64)>, status: SpanStatus) -> RunSpan {
