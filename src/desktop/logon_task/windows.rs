@@ -64,22 +64,11 @@ pub fn sync(accounts: &[Account], launch: &ClientLaunch, update_existing: bool) 
     let wanted: HashSet<String> = accounts.iter().map(task_name).collect();
     let mut existing = HashSet::new();
     let mut removed = Vec::new();
-    // SAFETY: plain COM calls on live interfaces.
-    let tasks = unsafe { root.GetTasks(TASK_ENUM_HIDDEN.0) }?;
-    let count = unsafe { tasks.Count() }?;
     let mut stale = Vec::new();
-    for index in 1..=count {
-        let task = unsafe { tasks.get_Item(&VARIANT::from(index)) }?;
-        let name = unsafe { task.Name() }?.to_string();
-        if !name.starts_with(TASK_PREFIX) {
-            continue;
-        }
+    for (name, user) in agent_tasks(&root)? {
         if wanted.contains(&name) {
             existing.insert(name);
         } else {
-            let mut user = BSTR::new();
-            let _ = unsafe { task.Definition().and_then(|d| d.Principal()).and_then(|p| p.UserId(&mut user)) };
-            let user = user.to_string();
             stale.push((name, user));
         }
     }
@@ -106,6 +95,41 @@ pub fn sync(accounts: &[Account], launch: &ClientLaunch, update_existing: bool) 
         }
     }
     Ok(removed)
+}
+
+/// The logon tasks of the agents in the root folder, with the account each one runs as.
+fn agent_tasks(root: &ITaskFolder) -> Result<Vec<(String, String)>> {
+    let mut found = Vec::new();
+    // SAFETY: plain COM calls on live interfaces.
+    let tasks = unsafe { root.GetTasks(TASK_ENUM_HIDDEN.0) }?;
+    let count = unsafe { tasks.Count() }?;
+    for index in 1..=count {
+        let task = unsafe { tasks.get_Item(&VARIANT::from(index)) }?;
+        let name = unsafe { task.Name() }?.to_string();
+        if name.starts_with(TASK_PREFIX) {
+            let mut user = BSTR::new();
+            let _ = unsafe { task.Definition().and_then(|d| d.Principal()).and_then(|p| p.UserId(&mut user)) };
+            found.push((name, user.to_string()));
+        }
+    }
+    Ok(found)
+}
+
+/// Delete the logon task of every agent: the services that kept them are gone. Returns the
+/// names of the tasks that were deleted.
+pub fn delete_agent_tasks() -> Result<Vec<String>> {
+    let _com = ComApartment::enter()?;
+    let (_service, root) = connect()?;
+    let mut deleted = Vec::new();
+    for (name, _) in agent_tasks(&root)? {
+        // SAFETY: plain COM call on a live interface; the BSTR outlives the call.
+        match unsafe { root.DeleteTask(&BSTR::from(name.as_str()), 0) } {
+            Ok(()) => deleted.push(name),
+            Err(err) if err.code() == HRESULT::from_win32(ERROR_FILE_NOT_FOUND.0) => {}
+            Err(err) => return Err(err).with_context(|| format!("delete the scheduled task {name}")),
+        }
+    }
+    Ok(deleted)
 }
 
 /// Task Scheduler and its root folder. COM must be initialised on this thread.
