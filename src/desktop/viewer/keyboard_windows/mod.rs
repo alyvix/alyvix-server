@@ -84,11 +84,16 @@ impl Keyboard {
                 true
             }
             WindowEvent::Focused(false) => {
-                self.with_forwarder(KeyboardForwarder::focus_lost);
+                self.focus_lost();
                 true
             }
             _ => true,
         }
+    }
+
+    /// The window lost the focus, or is gone: the hook lets every key through again.
+    pub(crate) fn focus_lost(&self) {
+        self.with_forwarder(KeyboardForwarder::focus_lost);
     }
 
     pub(crate) fn session_connected(&self) {

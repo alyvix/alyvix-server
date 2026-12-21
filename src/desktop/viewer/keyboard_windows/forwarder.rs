@@ -65,7 +65,7 @@ impl KeyboardForwarder {
     /// `native` is a Windows scancode, see [`scancode::from_native`].
     pub(crate) fn key(&mut self, native: u32, pressed: bool) {
         let Some(mapped) = scancode::from_native(native) else {
-            debug!(native, "tasto senza scancode RDP: ignorato");
+            debug!(native, "key without an RDP scancode: ignored");
             return;
         };
         self.send(|state, events| state.apply(mapped, pressed, events));
@@ -81,8 +81,18 @@ impl KeyboardForwarder {
         self.send(|_, events| events.push(FastPathInputEvent::UnicodeKeyboardEvent(flags, code_unit)));
     }
 
+    /// The key went down through this forwarder and is not released yet.
+    pub(crate) fn is_held(&self, native: u32) -> bool {
+        matches!(
+            scancode::from_native(native),
+            Some(MappedKey::Key(key)) if self.state.pressed.contains(&key) || self.state.remapped.contains_key(&key)
+        )
+    }
+
     pub(crate) fn focus_gained(&mut self, locks: SynchronizeFlags) {
         self.focused = true;
+        // Keys whose release found the queue full when the focus was lost.
+        self.send(|state, events| state.release_all(events));
         self.synchronize(locks);
     }
 
@@ -235,7 +245,7 @@ fn push_pause(events: &mut Events) {
 
 #[cfg(test)]
 mod tests {
-    use ironrdp::pdu::input::fast_path::{FastPathInputEvent, KeyboardFlags};
+    use ironrdp::pdu::input::fast_path::{FastPathInputEvent, KeyboardFlags, SynchronizeFlags};
 
     use ironrdp::client::rdp::RdpInputSender;
 
@@ -251,6 +261,32 @@ mod tests {
         assert!(forwarder.take_passed_through(0x3A, true));
         assert!(forwarder.take_passed_through(0x3A, false));
         assert!(!forwarder.take_passed_through(0x3A, true));
+    }
+
+    #[test]
+    fn a_key_is_held_from_its_press_to_its_release() {
+        const LEFT_CTRL: u32 = 0x1D;
+        let (input, _receiver) = RdpInputSender::channel(4);
+        let mut forwarder = KeyboardForwarder::new(input);
+        assert!(!forwarder.is_held(LEFT_CTRL));
+        forwarder.key(LEFT_CTRL, true);
+        assert!(forwarder.is_held(LEFT_CTRL));
+        forwarder.key(LEFT_CTRL, false);
+        assert!(!forwarder.is_held(LEFT_CTRL));
+    }
+
+    #[test]
+    fn a_release_that_found_the_queue_full_is_sent_when_the_focus_comes_back() {
+        const LEFT_CTRL: u32 = 0x1D;
+        let (input, mut receiver) = RdpInputSender::channel(1);
+        let mut forwarder = KeyboardForwarder::new(input);
+        forwarder.key(LEFT_CTRL, true);
+        // The queue of one place is full: the release at the loss of focus is refused.
+        forwarder.focus_lost();
+        assert!(forwarder.is_held(LEFT_CTRL));
+        assert!(receiver.try_recv().is_ok());
+        forwarder.focus_gained(SynchronizeFlags::empty());
+        assert!(!forwarder.is_held(LEFT_CTRL));
     }
 
     fn feed(state: &mut KeyState, native: u32, pressed: bool) -> Vec<(KeyboardFlags, u8)> {

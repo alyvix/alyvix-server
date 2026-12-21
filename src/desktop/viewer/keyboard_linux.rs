@@ -146,6 +146,8 @@ impl Keyboard {
             WindowEvent::Focused(true) => {
                 self.focused = Some((window, false));
                 self.grab();
+                // Keys whose release found the queue full when the focus was lost.
+                self.release_all();
                 self.synchronize();
                 true
             }
@@ -163,13 +165,18 @@ impl Keyboard {
                 true
             }
             WindowEvent::Focused(false) => {
-                self.ungrab();
-                self.focused = None;
-                self.release_all();
+                self.focus_lost();
                 true
             }
             _ => true,
         }
+    }
+
+    /// The window lost the focus, or is gone: the keyboard goes back to the local desktop.
+    pub(crate) fn focus_lost(&mut self) {
+        self.ungrab();
+        self.focused = None;
+        self.release_all();
     }
 
     /// Sends the local lock state, then a Tab release so the server drops any Alt
@@ -208,7 +215,7 @@ impl Keyboard {
     fn key(&mut self, physical: PhysicalKey, pressed: bool) -> bool {
         let Some(mapped) = self.translate(physical) else {
             if self.xfree86 {
-                debug!(?physical, "tasto senza scancode RDP: ignorato");
+                debug!(?physical, "key without an RDP scancode: ignored");
             }
             return !self.xfree86;
         };
@@ -230,9 +237,8 @@ impl Keyboard {
         if let Some(remap) = self.remapped.get(&key).copied() {
             if pressed {
                 self.send(vec![key_event(remap.key, true)]);
-            } else {
+            } else if self.send(remap_release(remap)) {
                 self.remapped.remove(&key);
-                self.send(remap_release(remap));
             }
             return false;
         }
@@ -253,10 +259,13 @@ impl Keyboard {
         }
         if pressed {
             self.held.insert(key);
-        } else if !self.held.remove(&key) {
+        } else if !self.held.contains(&key) {
             return false;
         }
-        self.send(vec![key_event(key, pressed)]);
+        // A release that the queue refused stays held: the next change of focus sends it again.
+        if self.send(vec![key_event(key, pressed)]) && !pressed {
+            self.held.remove(&key);
+        }
         false
     }
 
@@ -284,24 +293,30 @@ impl Keyboard {
     fn release_all(&mut self) {
         let mut events: Vec<_> = self
             .remapped
-            .drain()
-            .flat_map(|(_, remap)| remap_release(remap))
+            .values()
+            .flat_map(|remap| remap_release(*remap))
             .collect();
-        events.extend(self.held.drain().map(|key| key_event(key, false)));
-        self.send(events);
+        events.extend(self.held.iter().map(|key| key_event(*key, false)));
+        // Kept when the queue refused them: the next change of focus sends them again.
+        if self.send(events) {
+            self.remapped.clear();
+            self.held.clear();
+        }
     }
 
-    fn send(&self, events: Vec<FastPathInputEvent>) {
+    /// Returns `false` when the queue was full and the events were dropped.
+    fn send(&self, events: Vec<FastPathInputEvent>) -> bool {
         if events.is_empty() {
-            return;
+            return true;
         }
-        if self
+        let sent = self
             .input
             .try_send(RdpInputEvent::FastPath(events.into_iter().collect()))
-            .is_err()
-        {
+            .is_ok();
+        if !sent {
             warn!("input queue full: keyboard event dropped");
         }
+        sent
     }
 }
 
@@ -435,6 +450,8 @@ impl X11 {
     /// Grabbing on the focused window itself makes X send no focus events for the grab,
     /// so winit keeps reporting the window as focused.
     fn grab(&self, window: u64) -> bool {
+        // SAFETY: here and below, `display` is the open connection of winit, which outlives
+        // this value and is used only on the thread of the window.
         let status = unsafe {
             (self.xlib.XGrabKeyboard)(
                 self.display,
@@ -456,6 +473,8 @@ impl X11 {
     /// or `evdev+aliases(qwerty)` on a local Xorg.
     fn keycodes_name(&self) -> Option<String> {
         const KEYCODES_NAME_MASK: u32 = 1;
+        // SAFETY: every pointer that Xlib gives is checked before it is read, and the keyboard
+        // description and the name are freed once, here.
         unsafe {
             let desc = (self.xlib.XkbAllocKeyboard)();
             if desc.is_null() {
@@ -478,6 +497,7 @@ impl X11 {
     }
 
     fn ungrab(&self) {
+        // SAFETY: two calls on the open connection, see `grab`.
         unsafe {
             (self.xlib.XUngrabKeyboard)(self.display, xlib::CurrentTime);
             (self.xlib.XFlush)(self.display);
@@ -487,6 +507,8 @@ impl X11 {
     fn lock_state(&self) -> SynchronizeFlags {
         let lit = |name: &CStr| {
             let mut on = 0;
+            // SAFETY: the name is a C string, `on` is a valid place for the answer, and the
+            // other answers are not asked for (null).
             unsafe {
                 let atom = (self.xlib.XInternAtom)(self.display, name.as_ptr(), xlib::False);
                 (self.xlib.XkbGetNamedIndicator)(

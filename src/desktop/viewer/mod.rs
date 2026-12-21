@@ -115,18 +115,25 @@ pub fn run(target: &RdpTarget, keyboard_hook: KeyboardHookMode, duration: Option
             input.request_graceful_close();
         }
     });
-    let client_thread = std::thread::Builder::new()
+    let (done, finished) = std::sync::mpsc::channel::<()>();
+    std::thread::Builder::new()
         .name(format!("rdp {}", target.account()))
         .spawn(move || {
             runtime.block_on(client.run());
             let _ = runtime.block_on(forwarder);
+            drop(done);
         })
         .context("cannot start the RDP thread")?;
 
     let result = event_loop.run_app(&mut app);
-    // Let the client finish its cleanup before the process exits (and memory tools report).
+    // The window takes no more events: the keyboard goes back to the local desktop now, not
+    // when the client has finished.
+    app.keyboard.focus_lost();
+    // Let the client finish its cleanup before the process exits (and memory tools report). A
+    // client that does not finish must not keep the process: the wait ends when the thread
+    // drops its end of the channel, or after the grace time.
     app.input.request_close();
-    let _ = client_thread.join();
+    let _ = finished.recv_timeout(SHUTDOWN_GRACE);
     result.context("the window event loop failed")
 }
 

@@ -21,11 +21,13 @@ pub(crate) struct KeyboardInfo {
 }
 
 pub(crate) fn keyboard_info() -> Option<KeyboardInfo> {
+    // SAFETY: the buffer has the nine units (`KL_NAMELENGTH`) that the call writes at most.
     let mut name = [0u16; 9];
     unsafe { GetKeyboardLayoutNameW(&mut name) }.ok()?;
     let length = name.iter().position(|unit| *unit == 0).unwrap_or(name.len());
     let layout = u32::from_str_radix(&String::from_utf16(&name[..length]).ok()?, 16).ok()?;
 
+    // SAFETY: the call takes a number and gives back one.
     let read = |flag: i32| u32::try_from(unsafe { GetKeyboardType(flag) }).ok();
     Some(KeyboardInfo {
         layout,
@@ -36,6 +38,7 @@ pub(crate) fn keyboard_info() -> Option<KeyboardInfo> {
 }
 
 pub(crate) fn lock_state() -> SynchronizeFlags {
+    // SAFETY: the call takes a number and gives back one.
     let toggled = |key: VIRTUAL_KEY| unsafe { GetKeyState(i32::from(key.0)) } & 1 != 0;
     let mut flags = SynchronizeFlags::empty();
     flags.set(SynchronizeFlags::CAPS_LOCK, toggled(VK_CAPITAL));
@@ -47,11 +50,15 @@ pub(crate) fn lock_state() -> SynchronizeFlags {
 
 /// The low-level hook sees keys for every window, so it acts only when one of ours is in front.
 pub(crate) fn foreground_window_is_ours() -> bool {
+    // SAFETY: the call takes nothing; a window that is gone a moment later only makes the next
+    // call write no process id.
     let window = unsafe { GetForegroundWindow() };
     if window.is_invalid() {
         return false;
     }
     let mut process_id = 0u32;
+    // SAFETY: `process_id` is a valid place for the one number that the call writes.
     unsafe { GetWindowThreadProcessId(window, Some(&mut process_id)) };
+    // SAFETY: the call takes nothing and cannot fail.
     process_id == unsafe { GetCurrentProcessId() }
 }
