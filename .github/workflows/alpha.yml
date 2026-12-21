@@ -2,8 +2,11 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 
 # The checks of every push to `main`, on Linux and on Windows: lint, tests, the tests that need a
-# database and the runtime, which start real runs, and the runner installed as a service, which
-# enrols to a server on the same machine and executes a run with the browser.
+# database and the runtime, which start real runs, the test of the NATS channels with a NATS
+# server, and the runner installed as a service, which enrols to a server on the same machine and
+# executes a run with the browser. That job also runs a test case that no place can take and reads
+# what the journal or the Application event log says of it, and on Linux it asks the routes of a
+# tenant with the tokens of a Keycloak (tools/check_identity_provider.sh).
 #
 # The build needs two things next to the folder of this repository:
 #   alyvix-alpha                 the runtime, from the branch `alpha` of the public repository

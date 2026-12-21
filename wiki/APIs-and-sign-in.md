@@ -174,7 +174,11 @@ the users of the new test cases sign in. Add to `config.json`:
       "jwks_url": "https://login.example.com/realms/alyvix/protocol/openid-connect/certs",
       "audience": "alyvix",
       "mapping": {
-        "role": { "editor": [["$.realm_access.roles[?(@ == 'alyvix-editor')]"]] },
+        "role": {
+          "admin": [["$.alyvix_roles[?(@ == 'alyvix-admin')]"]],
+          "editor": [["$.alyvix_roles[?(@ == 'alyvix-editor')]"]],
+          "viewer": [["$.alyvix_roles[?(@ == 'alyvix-viewer')]"]]
+        },
         "tenants": "$.alyvix_tenants"
       }
     }
@@ -189,6 +193,35 @@ the users of the new test cases sign in. Add to `config.json`:
   a key it does not know (at most once a minute).
 - Signatures with a private key only (RS256, RS384, RS512, PS256, PS384, PS512, ES256, ES384); a
   shared secret is never accepted. A clock difference of 60 seconds is tolerated.
-- `mapping` is written like `mapping.json`.
+- `mapping` is written like `mapping.json`. It reads the claims of the **ID token**: that is the
+  token that Alyvix Studio sends after the sign-in. A claim that the provider puts only into its
+  access token is not seen.
+- A user with the role `admin` acts on every tenant, whatever tenants the token names. An editor
+  or a viewer acts only on the tenants that the token names.
 
 The web server must reach the provider over HTTPS (see [Requirements](Requirements#ports-and-firewall)).
+It trusts the certificate authorities of the machine. When the certificate of the provider comes
+from an authority of your company, add that authority to the ones of the machine (on Ubuntu:
+copy it to `/usr/local/share/ca-certificates/` with the ending `.crt` and run
+`sudo update-ca-certificates`), then restart the web server.
+
+### With Keycloak
+
+Keycloak puts neither the roles nor the groups of a user into the ID token by itself. The
+`mapping` above works with this setup of the realm:
+
+1. Create the realm roles `alyvix-admin`, `alyvix-editor` and `alyvix-viewer`, and give each user
+   one of them.
+2. Create one group for each tenant, with the name of the tenant, and put each user into the
+   groups of the tenants that the user works on.
+3. Create the client of Alyvix; its client ID is the `audience`. In the client, open **Client
+   scopes**, then the dedicated scope of the client, and add two mappers:
+   - **User Realm Role**: token claim name `alyvix_roles`, **Multivalued** on, **Add to ID token**
+     on.
+   - **Group Membership**: token claim name `alyvix_tenants`, **Full group path** off, **Add to ID
+     token** on.
+4. `issuer` is `https://<address of Keycloak>/realms/<realm>`, and `jwks_url` is the same address
+   followed by `/protocol/openid-connect/certs`.
+
+When Keycloak gets a new signing key, the server takes the tokens signed with it within one
+minute, without a restart.

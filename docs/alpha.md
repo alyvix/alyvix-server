@@ -1163,8 +1163,19 @@ are old; most requests are checked with the keys in memory._
 
 A plain test (`auth::issuer`) starts a provider on the loopback address: a good token, another
 issuer, another audience, an expired token, a shared secret, the key of somebody else, a new key
-of the provider with and without the pause, and a provider that stops answering. No real identity
-provider was tried, and no request went through the authentication.
+of the provider with and without the pause, and a provider that stops answering.
+
+On Linux the job "Runner service" of the workflow Alpha tries a real provider
+([tools/check_identity_provider.sh](../tools/check_identity_provider.sh)): Keycloak 26.8 in a
+container, over HTTPS with a certificate of an authority that the machine trusts, and the two
+realms of `tools/keycloak`. The routes of a tenant are asked with the ID tokens of its users, as
+Studio sends them. An administrator reads and writes; a viewer of the tenant reads and is refused
+when it writes; an editor of another tenant is refused; a token for another client of the realm,
+a token of another realm with the same names and a token that ended more than a minute ago are
+401; the routes of the previous versions do not take these tokens; after Keycloak gets a new
+signing key, a token signed with it is taken without a restart. The roles and the groups are in
+the ID token because the client has a mapper for each: Keycloak puts neither there by itself.
+Other providers were not tried, and neither was the sign-in of a person in the browser.
 
 ## Personal access tokens
 
@@ -1613,6 +1624,9 @@ gives away the seats and the slots that are free._
   message goes to the Event Log too (source `AlyvixOrchestrator`). When the database does not
   answer, the row goes to the fallback log file, as every row. The scheduler keeps this state
   in memory: after a restart of the server the first run without a place says it again.
+  The job "Runner service" of the workflow Alpha runs twice a test case that asks for a browser
+  that the runner does not have, and reads the journal of systemd on Linux and the Application
+  event log on Windows: both runs are stored as failed, and the message is there once.
 - **"Run now"** (`Scheduler::run_now`) needs a test case of the tenant that asks, and takes an
   optional revision and location. At most 1000 runs wait at the same time. The route
   `POST .../schedules/{schedule_id}/run-now` asks it with what its schedule runs.
@@ -2064,8 +2078,15 @@ One test needs the database (`cargo test -- --ignored alpha::ingest::tests::a_st
 collector on a port of the loopback address, the other towards a port that takes the connection
 and never answers. The run of the report of the fixtures and a run without a place are stored
 without waiting for the collectors, and the collector that answers gets the trace of both runs and
-the gauge of the first. No NATS server was tried: the lines and the subject are tested as plain
-functions, and the sending over NATS is the code of version 1.
+the gauge of the first.
+
+Two checks send the lines to a real NATS server that asks every client for a certificate. An
+ignored test (`cargo test -- --ignored integrations::nats::`, with the program `nats-server` on
+the path) publishes lines of version 1 and of version 2 through the publisher of the channels and
+reads them back from their subjects; the workflow Alpha runs it on Linux and on Windows. The check
+of the container deployment ([docs/containers.md](containers.md), "What the workflow checks")
+sends the lines of real runs through NATS to a Telegraf, which reads them as InfluxDB line
+protocol.
 
 ## Retention
 
