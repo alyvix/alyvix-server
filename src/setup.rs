@@ -20,7 +20,7 @@ use serde_json::value::RawValue;
 use crate::commands::require_admin;
 use crate::config::Settings;
 use crate::platform::detect::{self, Found};
-use crate::platform::files::write_atomic;
+use crate::platform::files::write_secret;
 use crate::platform::{Paths, acl, identity};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -407,7 +407,8 @@ fn write_and_report(file: &Path, text: &str, changed: &[&Assignment]) -> Result<
         std::fs::create_dir_all(folder).with_context(|| format!("create {}", folder.display()))?;
         acl::data_root(folder).with_context(|| format!("protect {}", folder.display()))?;
     }
-    write_atomic(file, text.as_bytes())?;
+    // The password is in clear until the next start of the orchestrator.
+    write_secret(file, text.as_bytes())?;
     let web_server = identity::web_server_account().ok();
     acl::readable_by_web_server(file, web_server.as_ref())
         .with_context(|| format!("{} is written, but its permissions are not: run alyvix-server --fix-permissions", file.display()))?;
@@ -652,7 +653,7 @@ mod tests {
         let assignments = parse_arguments(&arguments(list))?;
         let (text, changed) = prepare(file, &assignments)?;
         if !changed.is_empty() {
-            write_atomic(file, text.as_bytes())?;
+            crate::platform::files::write_atomic(file, text.as_bytes())?;
         }
         Ok(changed.iter().map(|assignment| assignment.key.name).collect())
     }

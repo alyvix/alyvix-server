@@ -406,7 +406,8 @@ pub fn encrypt_password_file(file: &Path) -> Result<bool> {
             return Ok(false);
         }
         let blob = dpapi::protect(text.as_bytes(), PASSWORD_FILE_ENTROPY)?;
-        write_atomic(file, format!("{PASSWORD_FILE_PREFIX}{}\n", BASE64.encode(blob)).as_bytes())?;
+        // Every program of this machine can unwrap the blob: it is as secret as the password.
+        crate::platform::files::write_secret(file, format!("{PASSWORD_FILE_PREFIX}{}\n", BASE64.encode(blob)).as_bytes())?;
         Ok(true)
     }
     #[cfg(unix)]
@@ -672,6 +673,11 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn a_clear_password_file_becomes_encrypted_and_is_still_read() {
+        // The encrypted file is written closed, with the Administrators as its owner: that needs
+        // an administrator.
+        if !crate::platform::identity::current_process_is_admin() {
+            return;
+        }
         let (dir, store) = store();
         let secret = dir.join("db_password");
         std::fs::write(&secret, "s3cret \" pass\r\n").unwrap();
