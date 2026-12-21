@@ -209,8 +209,18 @@ fn prepare_store(paths: &Paths, overrides: &Overrides) -> Result<(Settings, Secr
         Ok(false) => {}
         Err(err) => tracing::error!("Unable to create the web server certificate: {err:#}"),
     }
-    for problem in permissions::apply_all(paths, web_account.as_ref()) {
+    let problems = permissions::apply_all(paths, web_account.as_ref());
+    for problem in &problems {
         tracing::error!(class_name = "Permissions", "Unable to protect {problem}");
+    }
+    // From now on only the data folders themselves are checked before a start: what they hold
+    // was checked by `refuse_foreign_items` before this start, and they are closed now.
+    #[cfg(windows)]
+    if problems.is_empty()
+        && !platform::data_folder_closed()
+        && let Err(err) = platform::mark_data_folder_closed()
+    {
+        tracing::warn!("Unable to note in the registry that the data folder is closed; it is checked again at the next start: {err:#}");
     }
     let settings = Settings::load(paths, overrides)?;
     #[cfg(windows)]
@@ -221,7 +231,7 @@ fn prepare_store(paths: &Paths, overrides: &Overrides) -> Result<(Settings, Secr
         if config::encrypt_password_file(file)? {
             tracing::info!("The database password file is now encrypted");
         }
-        // After the encryption: the rewritten file is a new one, with the permissions of its folder.
+        // Also when the file was encrypted before: who wrote it chose its permissions.
         permissions::protect_password_file(file)?;
     }
     for problem in permissions::shared_code_problems(paths, settings.python_home()) {

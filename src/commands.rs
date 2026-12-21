@@ -76,8 +76,15 @@ fn database_password(settings: &Settings, store: &SecretStore) -> Result<SecretS
     }
 }
 
+/// Before the first start of the orchestrator the key pair of the license is made here, so its
+/// folder is checked and closed first, as the orchestrator does it.
 fn license_service() -> Result<(Paths, LicenseService)> {
     let paths = Paths::resolve()?;
+    #[cfg(windows)]
+    permissions::refuse_foreign_items(&paths)?;
+    let keys = paths.cert_local_dir();
+    platform::files::create_dir_closed(&keys)?;
+    platform::acl::private(&keys).with_context(|| format!("protect {}", keys.display()))?;
     platform::ensure_server_id(&paths)?;
     let license = LicenseService::new(&paths);
     Ok((paths, license))

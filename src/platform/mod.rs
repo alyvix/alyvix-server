@@ -9,6 +9,8 @@ pub mod acl;
 pub mod detect;
 pub mod files;
 pub mod identity;
+#[cfg(windows)]
+pub mod ownership;
 mod paths;
 pub mod peer;
 
@@ -22,7 +24,7 @@ pub use paths::Paths;
 #[cfg(unix)]
 pub use unix::{fqdn, hostname, read_server_id};
 #[cfg(windows)]
-pub use windows::{fqdn, hostname, read_server_id, write_installer_values};
+pub use windows::{data_folder_closed, fqdn, hostname, mark_data_folder_closed, read_server_id, write_installer_values};
 
 use anyhow::Result;
 

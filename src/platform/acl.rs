@@ -81,27 +81,15 @@ pub fn writers(path: &Path) -> Result<Vec<AccountId>> {
     imp::writers(path)
 }
 
-/// The owner of a file or folder: the account that created it, until somebody gives it away.
-#[cfg(windows)]
-pub fn owner(path: &Path) -> Result<AccountId> {
-    Ok(imp::writers(path)?.swap_remove(0))
-}
-
-/// Whether `account` owns the machine anyway: the system, the Windows installer, the
-/// Administrators, and a member of them whose programs all run with the rights of one.
-#[cfg(windows)]
-pub fn owns_the_machine(account: &AccountId) -> bool {
-    use super::identity::{SYSTEM_SID, TRUSTED_INSTALLER_SID, is_full_administrator};
-
-    [SYSTEM_SID, TRUSTED_INSTALLER_SID].contains(&account.0.as_str()) || is_full_administrator(account)
-}
-
 /// The names of the accounts that can change `path`, without the ones that own the machine
-/// anyway.
+/// anyway (see [`super::ownership::owns_the_machine`]).
 #[cfg(windows)]
 pub fn others_who_can_change(path: &Path) -> Result<Vec<String>> {
-    let mut others: Vec<String> =
-        writers(path)?.iter().filter(|account| !owns_the_machine(account)).map(super::identity::account_name).collect();
+    let mut others: Vec<String> = writers(path)?
+        .iter()
+        .filter(|account| !super::ownership::owns_the_machine(&account.0))
+        .map(super::identity::account_name)
+        .collect();
     others.sort();
     others.dedup();
     Ok(others)
@@ -179,7 +167,7 @@ mod imp {
 
         let is_dir = path.is_dir();
         let inheritance: ACE_FLAGS = if is_dir { SUB_CONTAINERS_AND_OBJECTS_INHERIT } else { NO_INHERITANCE };
-        let sids: Vec<OwnedSid> = entries.iter().map(|(sid, _)| OwnedSid::parse(sid)).collect::<Result<_>>()?;
+        let sids: Vec<OwnedSid> = entries.iter().map(|(sid, _)| OwnedSid::parse(sid)).collect::<windows::core::Result<_>>()?;
         let explicit: Vec<EXPLICIT_ACCESS_W> = sids
             .iter()
             .zip(&entries)

@@ -18,14 +18,14 @@
 use std::net::{IpAddr, Ipv4Addr};
 use std::path::{Path, PathBuf};
 
-#[cfg(windows)]
-use anyhow::bail;
 use anyhow::{Context, Result};
 use rcgen::{CertificateParams, DistinguishedName, DnType, ExtendedKeyUsagePurpose, KeyPair, PKCS_ECDSA_P256_SHA256, SanType};
 use time::{Duration, OffsetDateTime};
 
-use crate::platform::files::write_atomic;
+use crate::platform::files::{create_dir_closed, write_atomic};
 use crate::platform::identity::AccountId;
+#[cfg(windows)]
+use crate::platform::ownership::{self, Foreign};
 use crate::platform::{Paths, acl};
 
 const CERT_FILE: &str = "cert.crt";
@@ -40,80 +40,90 @@ fn apply(errors: &mut Vec<String>, path: &Path, what: &str, set: impl FnOnce(&Pa
     }
 }
 
-/// Refuses an item that the services trust when it is a link, or does not belong to an
-/// administrator or to the system. Returns whether it is a folder.
+/// Why the services do not trust an item: it is a link, or it does not belong to an account
+/// that owns the machine. `data` is the folder that the message tells to give to the
+/// Administrators.
 #[cfg(windows)]
-fn refuse_foreign(path: &Path, data: &Path) -> Result<bool> {
-    use crate::platform::identity::{ADMINISTRATORS_SID, account_name};
+fn refusal(foreign: Foreign, data: &Path) -> anyhow::Error {
+    use crate::platform::identity::ADMINISTRATORS_SID;
 
     const TRUSTED: &str = "The services trust what the data folder holds (the configuration, the keys, the certificates), \
                            and before Alyvix is installed every user of this machine can put files there.";
-    let Ok(metadata) = std::fs::symlink_metadata(path) else {
-        return Ok(false);
-    };
-    if metadata.file_type().is_symlink() {
-        bail!(
+    match foreign {
+        Foreign::Link(path) => anyhow::anyhow!(
             "{} is a link. {TRUSTED} Put the real file or folder in its place, or delete the link, then run this again.",
             path.display()
-        );
-    }
-    let owner = acl::owner(path).with_context(|| format!("read the owner of {}", path.display()))?;
-    if !acl::owns_the_machine(&owner) {
-        bail!(
+        ),
+        Foreign::Owner(path, owner) => anyhow::anyhow!(
             "{} belongs to {}, not to the Administrators or to the system. {TRUSTED} If you put it there yourself, give the \
              data folder to the Administrators from an elevated prompt with: icacls \"{}\" /setowner *{ADMINISTRATORS_SID} /T /L. \
              Otherwise look at what it holds and delete it. Then run this again.",
             path.display(),
-            account_name(&owner),
+            ownership::account_name(&owner),
             data.display()
-        );
+        ),
+    }
+}
+
+/// Refuses a data folder that is a link, or does not belong to an account that owns the
+/// machine; what it holds is not read. Returns whether it is a folder.
+#[cfg(windows)]
+fn refuse_foreign_root(root: &Path) -> Result<bool> {
+    let Ok(metadata) = std::fs::symlink_metadata(root) else {
+        return Ok(false);
+    };
+    if metadata.file_type().is_symlink() {
+        return Err(refusal(Foreign::Link(root.to_path_buf()), root));
+    }
+    let owner = ownership::owner(root).with_context(|| format!("read the owner of {}", root.display()))?;
+    if !ownership::owns_the_machine(&owner) {
+        return Err(refusal(Foreign::Owner(root.to_path_buf(), owner), root));
     }
     Ok(metadata.is_dir())
 }
 
-/// `refuse_foreign` for each item, and for everything that a folder holds.
+/// Refuses each of `items`, and everything that a folder holds, when it is a link or does not
+/// belong to an account that owns the machine. `allowed`: see [`ownership::find_foreign`].
 #[cfg(windows)]
-fn refuse_foreign_trees(items: Vec<PathBuf>, data: &Path) -> Result<()> {
-    let mut pending = items;
-    while let Some(path) = pending.pop() {
-        if refuse_foreign(&path, data)? {
-            for entry in std::fs::read_dir(&path).with_context(|| format!("read {}", path.display()))? {
-                pending.push(entry.with_context(|| format!("read {}", path.display()))?.path());
-            }
-        }
+fn refuse_foreign_trees(items: Vec<PathBuf>, allowed: &[(PathBuf, String)], data: &Path) -> Result<()> {
+    match ownership::find_foreign(items, allowed)? {
+        Some(foreign) => Err(refusal(foreign, data)),
+        None => Ok(()),
     }
-    Ok(())
 }
 
-/// Windows, until the orchestrator has started once: every user can create a folder in
-/// `%ProgramData%`, so the data folder of Alyvix can be there before Alyvix is installed, with a
-/// configuration, a master key or a certificate authority that somebody else chose. The owner of
-/// an item is who created it, so what the services trust must belong to the administrators or
-/// to the system. The first start gives everything to the Administrators, closes the folder and
-/// writes the server id: from then on nothing is checked here.
+/// Windows, until the orchestrator has closed the data folder once: every user can create a
+/// folder in `%ProgramData%`, so the data folder of Alyvix can be there before Alyvix is
+/// installed, with a configuration, a master key, a certificate authority or a link that
+/// somebody else chose. The owner of an item is who created it, so everything in the data
+/// folders must belong to the administrators or to the system; only the log files of the web
+/// server and of a runner belong to their services. The first start gives everything to the
+/// Administrators, closes the folders and leaves a mark in the registry
+/// ([`crate::platform::mark_data_folder_closed`]): from then on only the folders themselves are
+/// checked.
 #[cfg(windows)]
 pub fn refuse_foreign_items(paths: &Paths) -> Result<()> {
-    if crate::platform::read_server_id(paths).is_ok() {
-        return Ok(());
-    }
-    let mut roots = vec![&paths.config_dir, &paths.state_dir, &paths.log_dir];
+    use crate::platform::identity;
+
+    let mut roots = vec![paths.config_dir.clone(), paths.state_dir.clone(), paths.log_dir.clone()];
     roots.dedup();
-    for root in roots {
+    for root in &roots {
         // The folder is closed before what it holds is read, so that nothing new appears meanwhile.
-        if refuse_foreign(root, root)? {
+        if refuse_foreign_root(root)? {
             acl::data_root(root).with_context(|| format!("protect {}", root.display()))?;
         }
     }
-    let trusted = vec![
-        paths.config_file(),
-        paths.mapping_file(),
-        paths.config_certs(),
-        paths.state_certs(),
-        paths.secrets_dir(),
-        paths.license_dir(),
-        paths.proof_dir(),
+    if crate::platform::data_folder_closed() {
+        return Ok(());
+    }
+    let services = [
+        (paths.webserver_log_dir(), identity::web_server_account()?.0),
+        (paths.runner_log_dir(), identity::runner_service_account().0),
     ];
-    refuse_foreign_trees(trusted, &paths.state_dir)
+    // A folder inside another one is read with it.
+    let all = roots.clone();
+    roots.retain(|root| !all.iter().any(|other| other != root && root.starts_with(other)));
+    refuse_foreign_trees(roots, &services, &paths.state_dir)
 }
 
 /// Apply the whole table. Returns the items that could not be protected; the caller logs them.
@@ -206,10 +216,11 @@ pub fn protect_password_file(file: &Path) -> Result<()> {
     acl::private(file)
 }
 
-/// Create the folders both services need, before the permissions are applied.
+/// Create the folders both services need, before the permissions are applied. A data folder
+/// that is missing is born closed.
 pub fn create_folders(paths: &Paths) -> Result<()> {
     for dir in paths.writable_dirs().iter().chain([&paths.orchestrator_log_dir(), &paths.webserver_log_dir()]) {
-        std::fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
+        create_dir_closed(dir)?;
     }
     Ok(())
 }
@@ -258,24 +269,19 @@ pub fn ensure_web_certificate(paths: &Paths) -> Result<bool> {
 
 #[cfg(all(test, windows))]
 mod windows_tests {
-    use std::path::PathBuf;
-
     use super::refuse_foreign_trees;
-    use crate::platform::acl;
+    use crate::platform::ownership;
 
     #[test]
-    fn only_what_the_administrators_or_the_system_own_is_trusted() {
-        let windows = PathBuf::from(std::env::var_os("SystemRoot").unwrap());
-        refuse_foreign_trees(vec![windows.join("System32").join("kernel32.dll"), windows.join("no such file")], &windows).unwrap();
-
+    fn an_item_of_another_account_is_refused_with_the_command_that_gives_it_away() {
         // What this test creates belongs to its account, or to the Administrators group when
         // it runs elevated. Without User Account Control an account of the group is trusted as
         // the group is.
         let folder = std::env::temp_dir().join(format!("alyvix-planted-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(folder.join("certs")).unwrap();
         std::fs::write(folder.join("certs").join("ca.crt"), "planted").unwrap();
-        let outcome = refuse_foreign_trees(vec![folder.clone()], &folder);
-        if acl::owns_the_machine(&acl::owner(&folder).unwrap()) {
+        let outcome = refuse_foreign_trees(vec![folder.clone()], &[], &folder);
+        if ownership::owns_the_machine(&ownership::owner(&folder).unwrap()) {
             outcome.unwrap();
         } else {
             let message = format!("{:#}", outcome.unwrap_err());
