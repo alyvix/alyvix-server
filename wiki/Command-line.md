@@ -41,7 +41,7 @@ The options with two words that earlier versions had also take an underscore, as
 | Option | Who | What it does |
 | --- | --- | --- |
 | `--install-service` | admin (Windows) | Windows: installs or updates `AlyvixOrchestrator` and `AlyvixWebServer` (automatic start, restart after a crash), removes the services of earlier versions (`AlyvixServer`, `Alyvix Server`, and `Alyvix Service` with its task `alyvix_check_service`; each is stopped first, its program folder is kept), applies the permissions. Linux: prints `systemctl enable --now alyvix-orchestrator alyvix-web-server` |
-| `--uninstall-service` | admin (Windows) | Windows: removes the two services; the configuration and the data stay. Linux: prints the `systemctl disable` command |
+| `--uninstall-service` | admin (Windows) | Windows: removes the two services and the logon tasks of the agents (`alyvix_client_*`); the configuration and the data stay. Linux: prints the `systemctl disable` command |
 | `--install-runner-service` | admin (Windows) | Windows: checks `runner.json`, protects the folders of the runner, installs `AlyvixRunner` (not started). See [Add a runner](Add-a-runner#step-4a-the-runner-as-a-windows-service). Linux: prints the `systemctl` command |
 | `--uninstall-runner-service` | admin (Windows) | Windows: stops and removes `AlyvixRunner`, keeps its folders |
 | `--fix-permissions` | admin | Applies the permissions of every file and folder now (see [Security](Security#files-and-permissions)). The tenant folders follow at the next start of the orchestrator |
@@ -57,7 +57,7 @@ The options with two words that earlier versions had also take an underscore, as
 
 | Option | Who | What it does |
 | --- | --- | --- |
-| `--db-tls-init DIR` | Windows: admin. Linux: anyone who can write `DIR` | Writes `root.crt`, `server.crt`, `server.key` into `DIR` for a PostgreSQL on this machine, and prints the settings to change. The key is readable only by who made it (Linux, mode `0600`) or by the administrators (Windows) |
+| `--db-tls-init DIR` | Windows: admin. Linux: anyone who can write `DIR` | Writes `root.crt`, `server.crt`, `server.key` into `DIR` for a PostgreSQL on this machine, and prints the settings to change. The key is readable only by who made it (Linux, mode `0600`) or by the administrators (Windows). On Windows a folder that it creates gets the permissions of the data folder, so that no other user can add to it |
 | `--migrate-legacy` | admin | Copies the old database `alyvix_service` into the database of the server (see [Database](Database#the-move-from-the-old-database)) |
 | `--migrate-legacy --dry-run` | admin | Only counts what would be copied |
 | `--migrate-legacy --force` | admin | Empties a database of the server that already has data, then copies |
@@ -76,6 +76,10 @@ The options with two words that earlier versions had also take an underscore, as
 | --- | --- |
 | `--rdp-sessions` | Prints the desktop sessions of this machine, as the orchestrator sees them |
 | `--client-rdp` | Opens one RDP connection and keeps it until Ctrl+C. Options below |
+
+They need no elevated prompt and change nothing. On Windows `--client-rdp` without `--show` to
+this machine (`127.0.0.2`, the default host) connects only when a service of Windows listens on port 3389, and only an
+administrator can see that: run it from an elevated prompt there.
 
 Options of `--client-rdp`:
 

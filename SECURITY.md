@@ -129,7 +129,7 @@ name are not.
 | Orchestrator, web server | PostgreSQL | TLS, always, also on localhost | `server.database.ssl_root_cert` and the host name (`verify-full`) | Database user and password |
 | Orchestrator | NATS | TLS | The channel's CA certificate | The channel's client certificate and key |
 | Orchestrator | OpenTelemetry | HTTPS, when the endpoint of the channel starts with `https://` | The channel's CA certificate | The channel's `Authorization` header |
-| Orchestrator | Desktop (RDP) | Windows: CredSSP (NLA) only. Linux: TLS | Windows: the server proves that it knows the password before it gets it. Linux: the listener of the port belongs to the system | The agent account's password |
+| Orchestrator | Desktop (RDP) | Windows: CredSSP (NLA) only. Linux: TLS | Windows: the listener of the port is a service of Windows, and the server proves that it knows the password before it gets it. Linux: the listener of the port belongs to the system | The agent account's password |
 
 The RDP client (IronRDP) refuses "Standard RDP Security" (RC4) and fails when the server picks a
 protocol it did not offer. The certificate of the RDP server is not checked (it is one that the
@@ -138,8 +138,13 @@ machine made for itself), so what protects the password of the agent account is 
 - **Windows**: to the Remote Desktop of the machine the client offers only Network Level
   Authentication (CredSSP). The password is sent only after the server has proved that it knows
   it, so a program that only listens on the port (while Remote Desktop is stopped, for example)
-  never gets it. A Remote Desktop that an administrator has set to refuse NLA
-  (`SecurityLayer` 0) cannot be used.
+  never gets it. Such a program would still get a proof made from the password (an NTLM
+  response), which can be attacked off line; next to the Remote Desktop Services nobody else
+  can listen on the port, but every user can while they are stopped. So before each connection
+  the orchestrator reads who listens on the port, and connects only when somebody does and
+  every listener runs as a service account of Windows (the system, the local service or the
+  network service). Otherwise the session is not opened and the log says who holds the port. A
+  Remote Desktop that an administrator has set to refuse NLA (`SecurityLayer` 0) cannot be used.
 - **Linux**: xrdp has no such proof and gets the password over TLS (`xrdp.ini` must allow it:
   `security_layer=tls`, or `negotiate` with a certificate). Port 3389 can be opened by every user
   while xrdp does not run, so before each connection the orchestrator reads who listens on it:
@@ -453,7 +458,10 @@ sequenceDiagram
 - **Windows: the file is encrypted.** At its start the orchestrator replaces a clear password
   with one line, `alyvix-password-file:v1:dpapi:<base64>`: the password wrapped with DPAPI in
   machine scope, as `master.key` is, with its own entropy string. A copy or a backup of the
-  file cannot be decrypted on another machine. To change the password, write the clear one in
+  file cannot be decrypted on another machine, but every program of this machine can unwrap the
+  line, so the file is as secret as the password: the new line is written in a new folder that
+  only the system and the Administrators can open, and moved over the file from there; no
+  other account can open the file while it is written. To change the password, write the clear one in
   the file again. The file does not depend on the master key, so `--new-master-key` leaves it
   as it is. On a new machine the admin writes the password again.
 - **Linux: the file stays as it is.** A mounted secret is read-only, and Linux has no
@@ -620,7 +628,7 @@ on demand. `<data>` is `%ProgramData%\Alyvix` on Windows; on Linux the configura
 | `proofs/` (Windows only, [section 5](#5-the-orchestrators-internal-endpoint)) | the folder: SYSTEM, Administrators only; each file also read by the account it is named after | none |
 | `logs/orchestrator/` | SYSTEM, Administrators only | `root 0700` |
 | `logs/webserver/` | SYSTEM, Administrators full; web server account modify | `alyvix-web 0750` |
-| The file of `server.database.password_file` (orchestrator only, not `--fix-permissions`) | SYSTEM, Administrators only; content encrypted with DPAPI | checked, not set: `root`, mode `0400` or `0600` |
+| The file of `server.database.password_file` (orchestrator only, not `--fix-permissions`) | SYSTEM, Administrators only, also while the orchestrator rewrites it; content encrypted with DPAPI | checked, not set: `root`, mode `0400` or `0600` |
 | Tenant folders | see [section 10](#10-tenant-isolation) | see [section 10](#10-tenant-isolation) |
 
 Every DACL is protected (no inheritance from the parent) and replaces what was there: a folder
@@ -637,16 +645,23 @@ account other than the system, the Windows installer and the Administrators. Onl
 itself is read, not every file under it.
 
 **Windows, before the first start.** Every user can create a folder in `%ProgramData%`, so the
-data folder of Alyvix can be there before Alyvix is installed, with a configuration, a master key
-or a certificate authority that somebody else chose; and who created an item owns it, and an
-owner can always change its permissions back. So until the orchestrator has started once (it
-then writes the registry value `server_id`), `--configure`, `--setup`, `--fix-permissions` and the
-start of the orchestrator refuse a data folder that is a link or that belongs to an account
-other than the system, the Windows installer and the Administrators, and the same for what it
-holds that the services trust: `config.json`, `mapping.json`, `certs`, `secrets`, `license`,
-`proofs`. The message names the item, its owner and the command that gives the folder to the
-Administrators. The first start gives everything to the Administrators and closes the folder;
-from then on the check is not made.
+data folder of Alyvix can be there before Alyvix is installed, with a configuration, a master key,
+a certificate authority or a link that somebody else chose; and who created an item owns it, and
+an owner can always change its permissions back. So `--configure`, `--setup`, `--fix-permissions`,
+`--license-request`, `--import-license` and the start of the orchestrator refuse a data folder
+that is a link or that belongs to an account other than the system, the Windows installer and the
+Administrators, and close it before they read what it holds. Until the orchestrator has closed
+the data folder once, they also read everything it holds, without following a link: an item that
+is a link, or that belongs to another account, is refused too. Only the files in `logs\webserver`
+and `logs\runner` may belong to the account of their service. The message names the item, its
+owner and the command that gives the folder to the Administrators. The first start that protects
+every item of the table above gives everything to the Administrators and writes the registry
+value `DataFolderClosed` under `HKLM\SOFTWARE\Alyvix\Server`, which only the administrators can
+change; from then on only the data folders themselves are checked. A server that ran an older
+version has no such value: its first start with this version reads the folders whole once, and
+finds there only what the system and the Administrators wrote and the log files of its services.
+A command that creates the data folder (`--configure`, `--setup`, `--db-tls-init`, the license
+commands) gives it these permissions before it puts anything in it.
 
 **Who counts as the Administrators.** In these checks (the owner of the data folder, who can
 change a code folder, the checks of `--install-service` and of `--install-runner-service`) the
@@ -715,18 +730,33 @@ installed with it.
   Windows Installer, as the system account.
 - **The password of the database** is a hidden property: Windows Installer does not write it in
   its log. It reaches `--configure` on the standard input, never on a command line, and it is
-  written nowhere else. Given to `msiexec` on its own command line (an installation without
-  pages), it is visible to the other administrators of the machine while `msiexec` runs.
+  written only in `config.json`, which no other account can open while it is written; then the
+  web server account may read it, until the orchestrator replaces the password with
+  `encrypted_password` at its next start. A first installation that is undone after
+  `--configure` deletes the `config.json` it wrote; a `config.json` that was there before stays,
+  and the orchestrator that the undone installation starts again encrypts a new password in it.
+  Given to `msiexec` on its own command line (an installation without pages), the password is
+  visible to the other administrators of the machine while `msiexec` runs.
 - **Only the answers that changed are written**, so the installer never puts back a value that
   an administrator changed by hand in `config.json`.
 - The steps that Windows Installer cannot do with its tables are in one library of this
   repository (`packaging/windows/actions`), packed inside the `.msi`. It starts no program but
-  the `alyvix-server.exe` that the same package installed, in a folder that only administrators
-  can change.
-- **The program folder is closed before any file is copied.** The services run as the system
-  account from it, and a folder chosen outside Program Files would take the permissions of its
-  parent, which often lets every user write. The installer gives the folder its own (system and
-  Administrators: all; Users: read and run), and the files take them. `--install-service`
+  the `alyvix-server.exe` that the same package installed, in a folder that it checked and
+  closed first (below).
+- **The program folder is checked and closed before any file is copied.** The services run as
+  the system account from it, and Windows loads a DLL from the folder of a program before the
+  program starts. So before anything is stopped or copied the installer reads the folder whole
+  and refuses it when it holds a link, or an item that belongs to an account other than the
+  system, the Windows installer and the Administrators (see "Who counts as the Administrators" in
+  [section 11](#11-file-and-folder-permissions)): a folder made beforehand by another user, or a
+  file that such a user put in it. The message names the item and what to do, and nothing is
+  changed. Then Windows Installer gives the folder, `server` and `alyvix_client` the owner
+  Administrators and their own permissions (system and Administrators: all; Users: read and
+  run), because a folder chosen outside Program Files would take the permissions of its parent,
+  which often lets every user write; the files take them. The folder is read again before the
+  files are copied, so that nothing that came in meanwhile stays. This holds for the role of a
+  runner and for a removal too; a change, a repair and a removal take the folder from the
+  registry, never from the command line. `--install-service`
   checks the folder of the executable and everything in it, and refuses to install the services
   when an account other than the system and the Administrators can change any of it: it names
   the item and the accounts. Not checked: the folders above it. A parent folder in which other
@@ -896,7 +926,12 @@ through the API.*
 
 ## 16. Admin commands
 
-Every command needs an elevated prompt (Windows) or root (Linux) and prints plain messages.
+Every command but the diagnostics `--client-rdp` and `--rdp-sessions` needs an elevated prompt
+(Windows) or root (Linux), and every command prints plain messages. The diagnostics change
+nothing and work with what the account that runs them may see and the credentials given to them.
+On Windows `--client-rdp` without `--show` to this machine (`127.0.0.2`) connects only when it
+can see that a service of Windows listens on the port of the Remote Desktop, and only an
+administrator can see that; `--show` opens the window without this check.
 Passphrases are read with a hidden prompt, never from the command line. The database password of
 `--configure` may be an argument, but a password on a command line is seen by the other local
 users while the command runs: by hand prefer `--setup`, which asks it hidden; scripts and the
@@ -909,10 +944,10 @@ Windows installer give it on the standard input with `--configure -`.
 | `--configure KEY=VALUE …` | Sets values of `config.json` (the keys are listed in the README), checks that a server starts with the result, writes it whole and applies its permissions ([section 11](#11-file-and-folder-permissions)). Never prints the password. |
 | `--setup` | The same keys, asked one by one in a console; the password without showing it. |
 | `--install-service` | Windows: installs the two services and removes the old ones (see [section 12](#12-services)). |
-| `--uninstall-service` | Windows: removes the two services. The configuration, the data and the [values left for the installer](#the-values-left-for-the-installer) stay. |
+| `--uninstall-service` | Windows: removes the two services and the logon tasks of the agents (`alyvix_client_*`). The configuration, the data and the [values left for the installer](#the-values-left-for-the-installer) stay. |
 | `--install-runner-service` / `--uninstall-runner-service` | Windows: installs / removes the service of a runner (see [section 12](#12-services)). |
 | `--fix-permissions` | Applies the permissions of [section 11](#11-file-and-folder-permissions) now. |
-| `--db-tls-init DIR` | Certificates and configuration lines for PostgreSQL TLS. The key is born closed: mode `0600` on Linux; on Windows (elevated prompt only) the system and the Administrators, whatever the permissions of `DIR`, and the administrator gives the account of PostgreSQL the right to read it after the move. |
+| `--db-tls-init DIR` | Certificates and configuration lines for PostgreSQL TLS. The key is born closed: mode `0600` on Linux; on Windows (elevated prompt only) the system and the Administrators, whatever the permissions of `DIR`, and the administrator gives the account of PostgreSQL the right to read it after the move. On Windows the highest folder it creates gets the permissions of a data folder, so a `DIR` in the data folder does not leave that folder open. |
 | `--new-master-key` | Encrypts every secret and `encrypted_password` again under a new master key. It writes the new key as `master.key.next` first, so an interrupted run can simply be repeated. The orchestrator must be stopped. |
 | `--export-secrets FILE` / `--import-secrets FILE` | Disaster recovery ([section 15](#15-disaster-recovery)). |
 | `--migrate-legacy` | Copies the database of the Python version; secrets go to the store. |

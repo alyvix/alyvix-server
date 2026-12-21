@@ -103,8 +103,8 @@ A first installation without `DB_USERNAME` and `DB_PASSWORD` stops before it cha
 The log does not hold the password, but the other administrators of the machine can see the
 command line while it runs.
 
-**To remove the server**, use *Settings > Apps > Alyvix Server > Uninstall*. The services and the
-files go away; `C:\ProgramData\Alyvix` (settings, secrets, logs) stays, so a later installation
+**To remove the server**, use *Settings > Apps > Alyvix Server > Uninstall*. The services, the
+logon tasks of the agents and the files go away; `C:\ProgramData\Alyvix` (settings, secrets, logs) stays, so a later installation
 finds the server as it was.
 
 ## 1. PostgreSQL with TLS
@@ -131,7 +131,8 @@ finds the server as it was.
    ```
 
    Run it from an elevated prompt ("Run as administrator"): only the administrators and the
-   system can read the key that it writes.
+   system can read the key that it writes. When `C:\ProgramData\Alyvix` is not there yet, the
+   command makes it with the permissions of the data folder, so that no other user can add to it.
 
    The command writes `root.crt`, `server.crt` and `server.key`. The certificate is valid for
    `localhost`, `127.0.0.1` and the name of this machine. The command prints what to change next;
