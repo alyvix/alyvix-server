@@ -54,6 +54,10 @@ token_life=10
 
 realms_answer() {
     local name
+    if [ "$(docker inspect --format '{{.State.Running}}' "$container" 2> /dev/null)" != true ]; then
+        docker logs --tail 40 "$container" >&2 || true
+        fail "Keycloak ended"
+    fi
     for name in "$realm" another-realm; do
         curl --silent --fail --max-time 5 --cacert "$provider/ca.crt" --output /dev/null \
             "$address/realms/$name/.well-known/openid-configuration" || return 1
@@ -88,8 +92,9 @@ start() {
     # The password of the administrator goes through the environment, not the command line.
     KC_BOOTSTRAP_ADMIN_PASSWORD=$(cat "$provider/admin-password") docker run --detach --name "$container" \
         --publish 127.0.0.1:8543:8443 --env KC_BOOTSTRAP_ADMIN_USERNAME=admin --env KC_BOOTSTRAP_ADMIN_PASSWORD \
+        `# Keycloak wants a file with the name of its realm and -realm.json after it.` \
         --volume "$repository/tools/keycloak/alyvix-check-realm.json:/opt/keycloak/data/import/alyvix-check-realm.json:ro" \
-        --volume "$repository/tools/keycloak/another-realm.json:/opt/keycloak/data/import/another-realm.json:ro" \
+        --volume "$repository/tools/keycloak/another-realm.json:/opt/keycloak/data/import/another-realm-realm.json:ro" \
         --volume "$provider/tls:/tls:ro" "$image" start-dev --import-realm \
         --https-certificate-file=/tls/server.crt --https-certificate-key-file=/tls/server.key > /dev/null
     wait_until 300 "Keycloak answers on $address with its two realms" realms_answer
