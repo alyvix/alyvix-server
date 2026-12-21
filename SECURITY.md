@@ -778,8 +778,14 @@ The package installs:
   `ProtectSystem=strict`, `ProtectHome`, `PrivateTmp`, `PrivateDevices`, writable only
   `/var/log/alyvix/webserver`, `Requires=` and `After=alyvix-orchestrator.service`;
 - `alyvix-runner.service`, for a runner on its own host: `User=alyvix-runner`, an empty
-  `CapabilityBoundingSet`, `NoNewPrivileges`, `PrivateTmp`, `ProtectSystem=strict` with only
-  `/var/lib/alyvix-runner` writable (`StateDirectory`, `0700`), `UMask=0077`, and limits for the
+  `CapabilityBoundingSet`, `NoNewPrivileges`, `ProtectSystem=strict` with only these places writable:
+  `/var/lib/alyvix-runner` (`StateDirectory`, `0700`), its own `/tmp` and `/var/tmp`
+  (`PrivateTmp`), and
+  `/dev/shm`, which every account of the machine shares (the shared memory of the browsers);
+  `ProtectHome`, `PrivateDevices`, `ProtectProc=invisible`, `ProtectKernelTunables`,
+  `ProtectKernelModules`, `ProtectKernelLogs`, `ProtectControlGroups`, `ProtectClock`,
+  `RestrictSUIDSGID`, `LockPersonality`, `RestrictRealtime`, `SystemCallArchitectures=native`,
+  `UMask=0077`, and limits for the
   whole runner: `TasksMax=2048`, `MemoryMax=4G`, `MemorySwapMax=0`, `OOMPolicy=continue` (a
   process that the kernel ends for memory fails its run, not the runner). `RestrictNamespaces`
   and a system call filter are left out: the browser builds its sandbox with user namespaces;

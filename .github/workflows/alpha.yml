@@ -495,6 +495,26 @@ jobs:
         run: |
           sudo install -d -o alyvix-runner -g alyvix-runner -m 0700 /var/lib/alyvix-runner
           sudo install -o alyvix-runner -g alyvix-runner -m 0600 "$CHECK_WORK/runner-token" /var/lib/alyvix-runner/token
+          # Which protection of the unit, if any, takes the sandbox from the browser: the browser
+          # check of the runtime under the unit as it is, then with each protection turned off,
+          # one at a time. This only reports; the next step fails when the runner says that its
+          # browser starts without the sandbox.
+          dropin=/run/systemd/system/alyvix-runner.service.d
+          sudo mkdir -p "$dropin"
+          for off in "" ProtectHome=no PrivateDevices=no ProtectProc=default ProtectKernelTunables=no ProtectKernelModules=no \
+            ProtectKernelLogs=no ProtectControlGroups=no ProtectClock=no RestrictSUIDSGID=no LockPersonality=no \
+            RestrictRealtime=no SystemCallArchitectures=; do
+            printf '%s\n' '[Service]' 'Type=oneshot' 'Restart=no' 'TimeoutStartSec=120' 'ExecStart=' \
+              'ExecStart=/opt/alyvix-runtime/bin/python -I -m alyvix browsers check' \
+              'Environment=HOME=/tmp TMPDIR=/tmp LANG=C.UTF-8 PLAYWRIGHT_BROWSERS_PATH=/opt/alyvix-runtime/browsers' \
+              "$off" | sudo tee "$dropin/browser-check.conf" > /dev/null
+            sudo systemctl daemon-reload
+            sudo systemctl start alyvix-runner || true
+            echo "Browser check, ${off:-the unit as it is}: exit code $(systemctl show --property=ExecMainStatus --value alyvix-runner) (0: with the sandbox, 3: without it)"
+          done
+          sudo rm -r "$dropin"
+          sudo systemctl daemon-reload
+          sudo systemctl reset-failed alyvix-runner || true
           sudo systemctl enable --now alyvix-runner
           systemctl is-active alyvix-runner
           pid="$(systemctl show --property=MainPID --value alyvix-runner)"

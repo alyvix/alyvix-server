@@ -196,7 +196,9 @@ certificate).
 
 The unit `alyvix-runner.service` runs `alyvix-server --runner` as the system user `alyvix-runner`,
 with no capability, `NoNewPrivileges`, its own `/tmp`, a read-only system except
-`/var/lib/alyvix-runner` (mode `0700`), `UMask=0077`, and limits for all its runs together:
+`/var/lib/alyvix-runner` (mode `0700`), that `/tmp` and `/dev/shm`, no view of the homes, of the
+devices and of the processes of other users, the kernel settings out of reach, `UMask=0077`, and
+limits for all its runs together:
 2048 processes and threads, 4 GiB of memory, no swap (see
 [The settings of a runner](#the-settings-of-a-runner)). It restarts 5 seconds
 after a failure.

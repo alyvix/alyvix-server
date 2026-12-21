@@ -2625,7 +2625,12 @@ refuses its token.
 The unit runs `alyvix-server --runner` as the system user `alyvix-runner`, with no capability
 (`CapabilityBoundingSet=` empty), `NoNewPrivileges`, a `/tmp` of its own (`PrivateTmp`), a
 system that is read-only (`ProtectSystem=strict`) except `/var/lib/alyvix-runner`
-(`StateDirectory`, mode `0700`), and `UMask=0077`. It is restarted 5 seconds after a failure.
+(`StateDirectory`, mode `0700`), that private `/tmp` and `/dev/shm`, and `UMask=0077`. The homes
+are invisible (`ProtectHome`), `/dev` holds only the pseudo devices (`PrivateDevices`), the
+processes of other users are invisible (`ProtectProc=invisible`), and the kernel is out of reach
+as far as the browser allows: `ProtectKernelTunables`, `ProtectKernelModules`,
+`ProtectKernelLogs`, `ProtectControlGroups`, `ProtectClock`, `RestrictSUIDSGID`,
+`LockPersonality`, `RestrictRealtime`, `SystemCallArchitectures=native`. It is restarted 5 seconds after a failure.
 `RestrictNamespaces` and a system call
 filter are not set: the sandbox of the browser is built with user namespaces. A run on Linux is
 a process group without limits of its own (see "Limits and open items" of `SECURITY.md`); the
@@ -2648,7 +2653,9 @@ administrator in the API.
   log file; a stop with exit code 0 within 60 seconds; the removal.
 - Linux: `systemd-analyze verify` on the unit; the AppArmor profile `alyvix-browsers` installed and
   loaded with the commands of the wiki (Ubuntu 24.04 restricts user namespaces); the unit running
-  as `alyvix-runner` with no effective capability and `NoNewPrivs`; its limits (`TasksMax`,
+  as `alyvix-runner` with no effective capability and `NoNewPrivs`; the browser check of the
+  runtime under the unit, and again with each protection of the unit turned off in turn, printed
+  so that a protection that takes the sandbox away is named; its limits (`TasksMax`,
   `MemoryMax`, `MemorySwapMax`) as the unit sets them; a stop with the result
   `success` and no restart.
 - Both: the runner is created in the API, enrols with the one-time token from its file, connects,
