@@ -51,8 +51,12 @@ sequenceDiagram
     Admin->>Pages: Install
     Pages->>Elevated: the answers (secure properties)
     Elevated->>Actions: PrepareActions, as the account that started the installer: an administrator (asked for a change or a repair)? which services run, which answers changed
+    Elevated->>Actions: CheckProgramFolder
+    Actions->>Actions: refuse a link, or an item of another account, in the program folder
     Elevated->>Actions: StopServices
     Actions->>Services: stop web server, orchestrator, runner
+    Elevated->>Elevated: give the program folders the owner Administrators and their permissions
+    Elevated->>Actions: CheckProgramFolder, again
     Elevated->>Elevated: remove the old files, copy the new ones
     Elevated->>Actions: Configure
     Actions->>Server: --configure - (changed answers on standard input)
@@ -74,12 +78,13 @@ The same sequence serves the four cases; what differs is which answers are propo
 | First installation on a new machine | no `%ProgramData%\Alyvix\config.json` | The values of an earlier installation when the `Setup` key is still there, else the Python folders and the PostgreSQL found in the registry, then the defaults of the server. The role and the password of the database are required |
 | New version, change, repair, installation after a removal | `config.json` and the `Setup` key exist | The current values. Only an answer that differs from them is written, so a value changed by hand in `config.json` after the last start of the server stays. An emptied field takes its member out of `config.json` |
 | A server set up by hand that never started this version | `config.json` exists, no `Setup` key | Nothing: the installer cannot read `config.json`. A field left empty keeps its value, and the page says so |
-| Removal | `REMOVE=ALL` | The services are removed; `%ProgramData%\Alyvix` (configuration, secrets, logs) and the `Setup` key stay |
+| Removal | `REMOVE=ALL` | The services and the logon tasks of the agents are removed; `%ProgramData%\Alyvix` (configuration, secrets, logs) and the `Setup` key stay |
 
 The server writes the `Setup` key at every start of the orchestrator and after every
 `--configure` or `--setup` (see `SECURITY.md`, "The values left for the installer"). The installer
 writes the `Installer` key with the folder and the role it installed with: Windows Installer does
-not remember a folder that was chosen.
+not remember a folder that was chosen. A new version, a change, a repair and a removal take the
+folder from there, never from the command line.
 
 ## The answers
 
@@ -88,7 +93,7 @@ role and the password) the `Setup` key holds its current value under the same na
 
 | Property | Key of `config.json` | Notes |
 | --- | --- | --- |
-| `INSTALLFOLDER` | – | Default `C:\Program Files\Alyvix`. The executable goes to `server\`, the agent to `alyvix_client\`. The installer sets the permissions of the folder (system and Administrators: all; Users: read and run), wherever it is |
+| `INSTALLFOLDER` | – | Default `C:\Program Files\Alyvix`. The executable goes to `server\`, the agent to `alyvix_client\`. The installer refuses a folder that holds a link or an item of an account other than the system, the Windows installer and the Administrators; it gives the folder, `server\` and `alyvix_client\` the owner Administrators and their permissions (system and Administrators: all; Users: read and run), wherever it is |
 | `INSTALL_ROLE` | – | `server` (default) or `runner`. A runner machine gets the files only; its service is set up with `--install-runner-service` |
 | `DB_HOST`, `DB_PORT`, `DB_NAME` | `server.database.host`, `.port`, `.name` | |
 | `DB_USERNAME` | `server.database.username` | Required at a first installation |
@@ -123,9 +128,13 @@ the machine while it runs; with the pages the password never reaches a command l
 ## When something fails
 
 - A wrong answer on a page is explained on that page, which cannot be left.
+- A program folder that holds a link, or an item of another account (made before the installation
+  by a user who is not an administrator, for example), is refused before anything is stopped or
+  copied: the message names the item and says what to do.
 - A failure of `--configure` or `--install-service` undoes the installation: Windows Installer
   puts the old files back, the services that ran are started again, and services are removed only
-  if this run made them. The message is the one of the server command.
+  if this run made them. A `config.json` that this run wrote, which holds the password in clear,
+  is removed; one that was there before stays. The message is the one of the server command.
 - A service says that it runs before it has reached its database. So the last step waits until
   the web server takes connections on its port (up to 90 seconds), which it does only when the
   orchestrator has finished its start. A server that does not get there does **not** undo the

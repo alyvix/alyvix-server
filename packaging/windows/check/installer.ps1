@@ -6,17 +6,22 @@
 #
 #  1. A first installation without the role of the database is refused before anything is
 #     changed. One with a wrong value is undone: no file, no service and no configuration stay.
+#     A program folder that a user who is not an administrator made beforehand is refused
+#     before anything is changed. An installation that fails after `--configure` wrote
+#     config.json is undone, and config.json, which holds the password in clear, goes with it.
 #  2. A first installation with its answers writes config.json through `alyvix-server
 #     --configure`, registers the two services and starts them; the web server answers on HTTPS.
-#     The password is in no log.
-#     A file left in the folder by an installation made by hand is replaced.
+#     The password is in no log and, once the orchestrator has started, in no file of the data
+#     folder; the orchestrator notes in the registry that it closed the data folder.
+#     A file left in the folder by an installation made by an administrator is replaced.
 #  3. A new version with a wrong value is undone: the installed version runs again. A new version
-#     installs over it: the services stop, are replaced and run again. An answer given to the
-#     new version is written; a value changed by hand in config.json stays.
+#     installs over it, in its own folder: the services stop, are replaced and run again. An
+#     answer given to the new version is written; a value changed by hand in config.json stays.
 #  4. The installed version run again with two answers changes those values only; one of them
 #     turns the new test cases on, and their API answers. The same run started by a user who
 #     is not an administrator is refused and changes nothing.
-#  5. The removal takes away the services and the files and keeps the configuration and the data.
+#  5. The removal takes away the services, the logon tasks of the agents and the files, and
+#     keeps the configuration and the data.
 #  6. An installation for a runner only puts the program there and registers no service of the
 #     server; its removal takes the program away.
 #
@@ -39,6 +44,11 @@ $config = Join-Path $data 'config.json'
 $installed = Join-Path $home_folder 'server\alyvix-server.exe'
 $services = 'AlyvixOrchestrator', 'AlyvixWebServer'
 $pg_port = 54329
+# A user who is not an administrator, made for this run only.
+$standard_user = 'alyvix-check-user'
+$standard_password = ConvertTo-SecureString ([guid]::NewGuid().ToString('N') + 'aA1!') -AsPlainText -Force
+# The name of the logon task of an agent, as the orchestrator makes it.
+$agent_task = 'alyvix_client_check_agent'
 New-Item -ItemType Directory -Force $work | Out-Null
 
 function Log([string] $text) { Write-Host "`n== $text" }
@@ -52,42 +62,33 @@ function Invoke-Installer([string] $name, [string[]] $arguments) {
     $process.ExitCode
 }
 
-# The same as a user who is not an administrator, made for this run only. Windows Installer
-# works with full rights also for such a user when the product is installed for the machine.
+# Runs a program as the user who is not an administrator and gives its exit code.
+function Invoke-AsStandardUser([string] $program, [string[]] $arguments) {
+    $credential = [pscredential]::new("$env:COMPUTERNAME\$standard_user", $standard_password)
+    $process = Start-Process $program -ArgumentList $arguments -Credential $credential -WorkingDirectory $env:SystemRoot -PassThru
+    # Without the handle the exit code of a process of another user cannot be read.
+    $null = $process.Handle
+    if (-not $process.WaitForExit(300000)) {
+        $process.Kill()
+        throw "$program did not end in 5 minutes"
+    }
+    $process.ExitCode
+}
+
+# The same as the user who is not an administrator. Windows Installer works with full rights
+# also for such a user when the product is installed for the machine.
 function Invoke-InstallerAsStandardUser([string] $name, [string[]] $arguments) {
-    if ($PSVersionTable.PSEdition -eq 'Core') {
-        # The commands of the local accounts are a module of Windows PowerShell.
-        Import-Module Microsoft.PowerShell.LocalAccounts -UseWindowsPowerShell -WarningAction SilentlyContinue
-    }
-    $user = 'alyvix-check-user'
-    $password = ConvertTo-SecureString ([guid]::NewGuid().ToString('N') + 'aA1!') -AsPlainText -Force
-    New-LocalUser -Name $user -Password $password | Out-Null
-    try {
-        # The group of the users: a new account is in no group, and cannot log on without one.
-        Add-LocalGroupMember -SID 'S-1-5-32-545' -Member $user
-        # msiexec writes its log as that user.
-        $folder = Join-Path $work 'standard-user'
-        New-Item -ItemType Directory -Force $folder | Out-Null
-        $rights = Get-Acl $folder
-        $rights.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($user, 'Modify', 'ContainerInherit,ObjectInherit', 'None', 'Allow'))
-        Set-Acl $folder $rights
-        $log = Join-Path $folder "$name.log"
-        $credential = [pscredential]::new("$env:COMPUTERNAME\$user", $password)
-        $process = Start-Process msiexec.exe -ArgumentList ($arguments + '/qn', '/norestart', '/l*v', "`"$log`"") `
-            -Credential $credential -WorkingDirectory $env:SystemRoot -PassThru
-        # Without the handle the exit code of a process of another user cannot be read.
-        $null = $process.Handle
-        if (-not $process.WaitForExit(300000)) {
-            $process.Kill()
-            throw "msiexec $name did not end in 5 minutes"
-        }
-        Copy-Item $log $work -ErrorAction SilentlyContinue
-        Write-Host "msiexec $name ended with $($process.ExitCode)"
-        $process.ExitCode
-    }
-    finally {
-        Remove-LocalUser -Name $user
-    }
+    # msiexec writes its log as that user.
+    $folder = Join-Path $work 'standard-user'
+    New-Item -ItemType Directory -Force $folder | Out-Null
+    $rights = Get-Acl $folder
+    $rights.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($standard_user, 'Modify', 'ContainerInherit,ObjectInherit', 'None', 'Allow'))
+    Set-Acl $folder $rights
+    $log = Join-Path $folder "$name.log"
+    $code = Invoke-AsStandardUser msiexec.exe ($arguments + '/qn', '/norestart', '/l*v', "`"$log`"")
+    Copy-Item $log $work -ErrorAction SilentlyContinue
+    Write-Host "msiexec $name ended with $code"
+    $code
 }
 
 function Assert-NothingInstalled([string] $after) {
@@ -124,7 +125,15 @@ function Get-ServiceProcess([string] $name) { (Get-CimInstance Win32_Service -Fi
 function Read-Config { Get-Content $config -Raw | ConvertFrom-Json }
 function Get-Proposed([string] $name) { (Get-ItemProperty 'HKLM:\SOFTWARE\Alyvix\Server\Setup').$name }
 
+if ($PSVersionTable.PSEdition -eq 'Core') {
+    # The commands of the local accounts are a module of Windows PowerShell.
+    Import-Module Microsoft.PowerShell.LocalAccounts -UseWindowsPowerShell -WarningAction SilentlyContinue
+}
+New-LocalUser -Name $standard_user -Password $standard_password | Out-Null
 try {
+    # The group of the users: a new account is in no group, and cannot log on without one.
+    Add-LocalGroupMember -SID 'S-1-5-32-545' -Member $standard_user
+
     # --- 1. What must not install -------------------------------------------------------------
 
     Log 'a first installation without the role of the database'
@@ -142,6 +151,41 @@ try {
         throw 'the log does not name the wrong value'
     }
     Assert-NothingInstalled 'the undone installation'
+
+    Log 'a program folder that a user who is not an administrator made beforehand'
+    # Every user may make a folder at the root of the disk, and owns what it makes there.
+    $planted = Join-Path $env:SystemDrive 'AlyvixPlanted'
+    $code = Invoke-AsStandardUser cmd.exe @('/c', "mkdir $planted\server && echo planted> $planted\server\version.dll")
+    if ($code -ne 0 -or -not (Test-Path "$planted\server\version.dll")) { throw "the user who is not an administrator could not make $planted ($code)" }
+    $code = Invoke-Installer 'planted' @('/i', "`"$Package`"", "INSTALLFOLDER=`"$planted`"", 'DB_USERNAME=alyvix', 'DB_PASSWORD=not-used')
+    if ($code -ne 1603) { throw "the installation into $planted ended with $code, not 1603" }
+    if (-not (Select-String -Path "$work\planted.log" -Pattern "belongs to .*$standard_user" -Quiet)) {
+        throw 'the log does not say which item of the folder belongs to the other user'
+    }
+    if (Test-Path "$planted\server\alyvix-server.exe") { throw "the refused installation copied the program into $planted" }
+    Assert-NothingInstalled 'the installation into a folder of another user'
+    Remove-Item -Recurse -Force $planted
+
+    Log 'a first installation that fails after the configuration was written'
+    # A file of the program folder that every user may change: --install-service refuses it,
+    # and it runs after --configure.
+    $open = "$home_folder\server\open.txt"
+    New-Item -ItemType Directory -Force (Split-Path $open) | Out-Null
+    Set-Content -Encoding ascii $open 'every user may change this file'
+    icacls $open /grant '*S-1-5-32-545:(M)' | Out-Null
+    $code = Invoke-Installer 'configured-undone' @('/i', "`"$Package`"", 'DB_USERNAME=alyvix', 'DB_PASSWORD=written-then-undone')
+    if ($code -ne 1603) { throw "the installation with a program folder open to every user ended with $code, not 1603" }
+    if (-not (Select-String -Path "$work\configured-undone.log" -SimpleMatch 'can be changed by' -Quiet)) {
+        throw 'the log does not say that --install-service refused the program folder'
+    }
+    if (-not (Select-String -Path "$work\configured-undone.log" -SimpleMatch 'which this installation wrote' -Quiet)) {
+        throw 'the log does not say that the undone installation removed config.json'
+    }
+    Assert-NothingInstalled 'the installation undone after --configure'
+    Remove-Item -Recurse -Force $home_folder
+    if ((Get-ItemProperty 'HKLM:\SOFTWARE\Alyvix\Server' -ErrorAction SilentlyContinue).DataFolderClosed) {
+        throw 'the registry says that the data folder was closed before the orchestrator ever started'
+    }
 
     # --- 2. Installation and first start ------------------------------------------------------
 
@@ -203,6 +247,14 @@ try {
     $database = (Read-Config).server.database
     if (-not $database.encrypted_password -or $database.password) { throw 'config.json does not hold the password encrypted' }
     Ok 'the orchestrator replaced the password with encrypted_password'
+    $holding = Get-ChildItem $data -Recurse -File | Select-String -SimpleMatch $password -List
+    if ($holding) { throw "the password is in clear in $($holding.Path -join ', ')" }
+    Ok 'no file of the data folder holds the password in clear'
+    # The orchestrator prepares its folders before the web server starts.
+    if ((Get-ItemProperty 'HKLM:\SOFTWARE\Alyvix\Server').DataFolderClosed -ne '1') {
+        throw 'the orchestrator did not note in the registry that it closed the data folder'
+    }
+    Ok 'the orchestrator noted in the registry that it closed the data folder'
     if ((Get-Proposed 'SERVER_PORT') -ne '8443' -or (Get-Proposed 'DB_USERNAME') -ne 'alyvix') { throw 'the registry does not hold the values for the next installer' }
     Ok 'the registry holds the values that the installer proposes next time'
 
@@ -274,6 +326,9 @@ try {
     # --- 5. Removal ---------------------------------------------------------------------------
 
     Log 'removal'
+    # A logon task as the orchestrator makes one for an agent.
+    Register-ScheduledTask -TaskName $agent_task -Action (New-ScheduledTaskAction -Execute 'cmd.exe' -Argument '/c exit') `
+        -Trigger (New-ScheduledTaskTrigger -AtLogOn) | Out-Null
     $code = Invoke-Installer 'remove' @('/x', "`"$Upgrade`"")
     if ($code -ne 0) { throw "the removal ended with $code" }
     # The Service Control Manager removes a service when the last handle to it is closed.
@@ -284,6 +339,9 @@ try {
     if (Test-Path "$home_folder\server") { throw "$home_folder\server is still there" }
     if (Get-Process alyvix-server -ErrorAction SilentlyContinue) { throw 'a process of alyvix-server still runs' }
     Ok 'the services and the program are removed'
+    $tasks = @(Get-ScheduledTask -TaskName 'alyvix_client_*' -ErrorAction SilentlyContinue)
+    if ($tasks) { throw "the removal left the logon tasks $($tasks.TaskName -join ', ')" }
+    Ok 'the removal took the logon tasks of the agents away'
     foreach ($kept in $config, "$data\secrets", "$data\certs\alyvix\public.pem") {
         if (-not (Test-Path $kept)) { throw "the removal took $kept away" }
     }
@@ -327,6 +385,8 @@ catch {
     throw
 }
 finally {
+    Remove-LocalUser -Name $standard_user -ErrorAction SilentlyContinue
+    Unregister-ScheduledTask -TaskName $agent_task -Confirm:$false -ErrorAction SilentlyContinue
     if (Test-Path "$work\pg\postmaster.pid") {
         $PSNativeCommandUseErrorActionPreference = $false
         & "$env:PGBIN\pg_ctl.exe" "--pgdata=$work\pg" --mode=fast --wait stop | Out-Null
