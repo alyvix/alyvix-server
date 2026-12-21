@@ -288,7 +288,10 @@ the measures to your monitoring, add a channel:
 - **Runner:** user 10001, no capability, `no-new-privileges`, a read-only root file system, `/tmp`
   in memory, and the system call filter `runner-seccomp.json`. The filter is the default filter of
   Docker plus one rule that lets the browser build its sandbox. Without it the browser starts
-  without its sandbox, and the runner says `browser_sandbox: false`.
+  without its sandbox, and the runner says `browser_sandbox: false`. The rule lets all the code of
+  the container, test cases too, create user and network namespaces: they give no right on the
+  host, but they open parts of the kernel that the default filter hides, so keep the kernel of the
+  host up to date (`docs/containers.md`, "The browser sandbox and the system call filter").
 - **Limits of the runner:** 4 GiB of memory (`RUNNER_MEMORY`) and no swap, 2048 processes and
   threads, a `/tmp` of 2 GiB, for all its slots together. A run that goes over the memory fails
   and the other runs go on. Count about 1 GiB for each slot; `docs/containers.md`, section

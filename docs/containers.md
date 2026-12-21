@@ -568,8 +568,18 @@ So the runner uses its own filter,
 filter of Docker (`profiles/seccomp/default.json` of `github.com/moby/profiles`, commit
 `9ee3204f0d0cfa19ca2c6a7b0fcf5a2b353954ae`) with one rule added at the top, which allows
 `chroot`, `clone`, `setns` and `unshare` without a capability. Everything else is as in the
-default filter. The new namespaces give no power over the host: they are owned by user 10001, and
-`no-new-privileges` still holds.
+default filter. The rule holds for every process of the container, not only for the browser: the
+code of a test case may create user and network namespaces too. Inside its own user namespace a
+process holds every capability, though only over what that namespace owns: it gets no right on
+the files, the processes or the network of the host, and `no-new-privileges` still holds. What is
+given up is kernel surface: in such a namespace the code reaches parts of the kernel (for example
+the configuration of network interfaces, packet filters and mounts of its own) that the default
+filter of Docker keeps away from an unprivileged container, and a fault in one of those parts
+of the kernel can be used to break out of the container. This is accepted because a browser
+without its sandbox is the larger danger: every page that a test case opens is then one fault of
+the browser away from the account of the runner. Keep the kernel of the hosts of the runners up to date; where
+that is not enough, run the runners without the filter (the browser then starts without its
+sandbox) or on a host of their own.
 
 On an Ubuntu host from 23.10 on, AppArmor also restricts unprivileged user namespaces
 (`kernel.apparmor_restrict_unprivileged_userns = 1`) to programs under a profile that allows them.
