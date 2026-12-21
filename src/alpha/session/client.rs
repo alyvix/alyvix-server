@@ -10,7 +10,8 @@ use std::collections::VecDeque;
 
 use serde::Serialize;
 use serde::de::DeserializeOwned;
-use serde_json::{Value, json};
+use serde_json::json;
+use serde_json::value::RawValue;
 use tokio::io::{AsyncBufRead, AsyncWrite};
 
 use super::framing::{self, FramingError};
@@ -19,6 +20,11 @@ use super::framing::{self, FramingError};
 /// sends a few short ones. The other side is not trusted: without a limit, a run that was taken
 /// over fills the memory of the host with events that nobody reads.
 const MAX_WAITING_BYTES: usize = 1024 * 1024;
+/// The largest message that is read from the runtime of a run. The protocol allows more, for
+/// the editor; a run that sends a larger one is ended. What a message carries is kept as
+/// text until it is read as the type that the caller asks for, so a message never takes much
+/// more memory than its bytes.
+const MAX_RUN_MESSAGE_BYTES: u64 = 16 * 1024 * 1024;
 
 #[derive(Debug, thiserror::Error)]
 pub enum SessionError {
@@ -41,17 +47,22 @@ pub enum SessionError {
 }
 
 /// Something the runtime says without being asked.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub struct Event {
     pub method: String,
-    pub params: Value,
+    params: Option<Box<RawValue>>,
 }
 
 impl Event {
     /// The parameters as the type of this event.
     pub fn read<T: DeserializeOwned>(self) -> Result<T, SessionError> {
-        serde_json::from_value(self.params).map_err(SessionError::NotProtocol)
+        read(self.params.as_deref())
     }
+}
+
+/// What an event or an answer carries, as the type that the caller asks for.
+fn read<T: DeserializeOwned>(carried: Option<&RawValue>) -> Result<T, SessionError> {
+    serde_json::from_str(carried.map_or("null", RawValue::get)).map_err(SessionError::NotProtocol)
 }
 
 #[derive(serde::Deserialize)]
@@ -59,9 +70,9 @@ struct Incoming {
     id: Option<u64>,
     method: Option<String>,
     #[serde(default)]
-    params: Value,
+    params: Option<Box<RawValue>>,
     #[serde(default)]
-    result: Value,
+    result: Option<Box<RawValue>>,
     error: Option<ErrorAnswer>,
 }
 
@@ -109,7 +120,7 @@ impl<R: AsyncBufRead + Unpin, W: AsyncWrite + Unpin> Session<R, W> {
 
     /// The next message and the bytes of its body.
     async fn receive(&mut self) -> Result<(Incoming, usize), SessionError> {
-        let body = framing::read_message(&mut self.reader).await?.ok_or(SessionError::Closed)?;
+        let body = framing::read_message_within(&mut self.reader, MAX_RUN_MESSAGE_BYTES).await?.ok_or(SessionError::Closed)?;
         Ok((serde_json::from_slice(&body).map_err(SessionError::NotProtocol)?, body.len()))
     }
 
@@ -137,7 +148,7 @@ impl<R: AsyncBufRead + Unpin, W: AsyncWrite + Unpin> Session<R, W> {
                             code: error.data.map(|data| data.code),
                             message: error.message,
                         }),
-                        None => serde_json::from_value(message.result).map_err(SessionError::NotProtocol),
+                        None => read(message.result.as_deref()),
                     };
                 }
                 _ => return Err(SessionError::UnknownAnswer),
@@ -160,7 +171,7 @@ impl<R: AsyncBufRead + Unpin, W: AsyncWrite + Unpin> Session<R, W> {
 
 #[cfg(test)]
 mod tests {
-    use serde_json::Map;
+    use serde_json::{Map, Value};
     use tokio::io::{AsyncWriteExt, BufReader, DuplexStream, ReadHalf, WriteHalf};
 
     use super::*;
@@ -199,7 +210,7 @@ mod tests {
         assert_eq!(answer["run_id"], "r");
         let ours = runtime.await.unwrap();
         for expected in ["one", "two"] {
-            assert_eq!(session.next_event().await.unwrap().params["message"], expected);
+            assert_eq!(session.next_event().await.unwrap().read::<Value>().unwrap()["message"], expected);
         }
         assert_eq!(session.next_event().await.unwrap().method, "run.finished");
         // The runtime ends: the session says so, it does not wait for ever.

@@ -9,6 +9,7 @@ use std::io;
 use std::path::PathBuf;
 use std::time::Duration;
 
+use serde::de::IgnoredAny;
 use serde_json::{Map, Value, json};
 use tokio::io::{AsyncBufRead, AsyncWrite};
 
@@ -139,7 +140,7 @@ where
     W: AsyncWrite + Unpin,
 {
     let runtime: Initialized = session.call("initialize", Initialize::default()).await?;
-    session.call::<Value>("load", Load { path: TESTCASE_FILE }).await?;
+    session.call::<IgnoredAny>("load", Load { path: TESTCASE_FILE }).await?;
     let started: Started = session.call("run", options).await?;
     let finished: RunFinished = loop {
         let event = session.next_event().await?;
@@ -155,6 +156,6 @@ where
     if finished.run_id != started.run_id {
         return Err(Failure::Report("the runtime ended a run that is not the one it started".to_owned()));
     }
-    session.call::<Value>("shutdown", json!({})).await?;
+    session.call::<IgnoredAny>("shutdown", json!({})).await?;
     Ok((runtime, finished))
 }

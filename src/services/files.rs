@@ -31,6 +31,11 @@ fn is_testcase_file(name: &str) -> bool {
         && !TIMESTAMPED_COPY.as_ref().is_some_and(|copy| copy.is_match(name))
 }
 
+/// Whether `name` is the name of one file, with no folder, drive or `..` in it.
+pub fn is_file_name(name: &str) -> bool {
+    Path::new(name).file_name().is_some_and(|last| last == name)
+}
+
 /// The `.alyvix` files of a folder, without the timestamped copies saved by the editor.
 pub async fn list_testcase_filenames(folder: PathBuf) -> Result<Vec<String>> {
     tokio::task::spawn_blocking(move || {
@@ -52,7 +57,19 @@ pub async fn list_testcase_filenames(folder: PathBuf) -> Result<Vec<String>> {
 
 #[cfg(test)]
 mod tests {
-    use super::is_testcase_file;
+    use super::{is_file_name, is_testcase_file};
+
+    #[test]
+    fn a_file_name_has_no_path() {
+        assert!(is_file_name("login.alyvix"));
+        for path in ["", ".", "..", "../login.alyvix", "sub/login.alyvix", "/etc/login.alyvix", "login.alyvix/"] {
+            assert!(!is_file_name(path), "{path}");
+        }
+        #[cfg(windows)]
+        for path in [r"..\login.alyvix", r"C:\login.alyvix", "C:login.alyvix", r"\\host\share\login.alyvix"] {
+            assert!(!is_file_name(path), "{path}");
+        }
+    }
 
     #[test]
     fn testcase_files() {

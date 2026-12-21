@@ -16,9 +16,11 @@ use super::monitor::{AgentGone, AgentMonitor};
 use super::supervisor::WorkerContext;
 use crate::entities::{agents, settings, testcases, timeperiods};
 use crate::integrations::timeperiods::{TimeperiodVerdict, evaluate_now};
+use crate::platform::peer;
 use crate::repositories;
 use crate::schemas::sessions::Control;
 use crate::secrets::{KeyOwner, SecretKey};
+use crate::services::files;
 
 const IDLE_WAIT: Duration = Duration::from_secs(5);
 const SKIP_WAIT: Duration = Duration::from_secs(2);
@@ -200,6 +202,18 @@ impl AgentWorker {
         }
     }
 
+    /// Whether the port that the agent registered is one that the account of its row listens on.
+    /// The port and the certificate are read from the database, which the web server can write:
+    /// without this, who is inside the web server names a port of its own and is sent the key.
+    async fn agent_listens(&self, agent: &agents::Model) -> bool {
+        let Some(account) = self.context.accounts.resolve(&agent.domain, &agent.username).await else {
+            return false;
+        };
+        let port = self.monitor.connection.port();
+        let owner = tokio::task::spawn_blocking(move || peer::listener_account(port)).await;
+        matches!(owner, Ok(Ok(Some(owner))) if owner == account)
+    }
+
     /// Start `testcase` on the agent; return `true` when the agent was paused meanwhile.
     async fn run_testcase(&mut self, cycle: &Cycle, testcase: &testcases::Model) -> Result<bool, WorkerError> {
         let agent = &cycle.agent;
@@ -247,6 +261,18 @@ impl AgentWorker {
         self.monitor.wait_idle(self.run_generation).await?;
         if self.wait_until_playing().await? {
             return Ok(true);
+        }
+
+        // The agent joins the name to the tenant folder: a name with a path would leave it.
+        if !files::is_file_name(&testcase.filename) {
+            Self::log_error(agent, &format!("the file name is not the name of a file of the tenant folder, {label} is not run"));
+            sleep(SKIP_WAIT).await;
+            return Ok(false);
+        }
+        if !self.agent_listens(agent).await {
+            Self::log_error(agent, &format!("the account of the agent does not listen on the port that was registered for it, {label} is not run"));
+            sleep(SKIP_WAIT).await;
+            return Ok(false);
         }
 
         let payload = json!({

@@ -13,6 +13,7 @@ use tokio::sync::{Notify, broadcast};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
+use super::accounts::AccountCache;
 use super::desktop::DesktopView;
 use super::folders::TenantFolders;
 use super::monitor::AgentMonitor;
@@ -94,6 +95,7 @@ pub struct WorkerContext {
     pub db: DatabaseConnection,
     pub secrets: Secrets,
     pub folders: Arc<TenantFolders>,
+    pub accounts: Arc<AccountCache>,
 }
 
 pub struct AgentSupervisor {

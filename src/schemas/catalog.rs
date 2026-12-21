@@ -161,7 +161,7 @@ pub struct MeasuresQuery {
 pub struct RunsQuery {
     #[param(minimum = 1)]
     pub page: i64,
-    #[param(minimum = 1)]
+    #[param(minimum = 1, maximum = 1000)]
     pub pagelen: i64,
     #[serde(default = "super::sessions::default_false")]
     pub failures_only: String,

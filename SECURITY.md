@@ -340,6 +340,16 @@ other's certificate.*
   agent registered. A process that takes the port after the agent died has another certificate
   and gets nothing.
 - **Test case key**: `run_api` carries only the key of the agent's tenant (or the generic key).
+  The port and the certificate of an agent are read from the database, which the web server
+  writes, so they are not enough: before each `run_api` the orchestrator asks the operating
+  system who listens on the port, and sends nothing unless it is the account that the row of
+  the agent names, and only that account.
+- **The account of an agent is a user.** A row that names a group, a service of the system
+  (the web server is one) or, on Linux, root, is not the row of an agent: it gets no tenant
+  folder, no key, no logon entry and no request on the internal endpoint, and the API refuses
+  to create it.
+- **What an agent answers** is read up to 1 MiB (64 MiB for a screenshot): an agent runs the
+  test cases of a tenant and is treated as a process that can be taken over.
 - **Proof of the account (Windows)**: the agent reads the file that the orchestrator names in its
   first answer and sends its content with every request ([section 5](#5-the-orchestrators-internal-endpoint)).
   The library of the old test cases sends the measures itself, so the agent gives it the address
@@ -601,7 +611,8 @@ can list `test_case_path` or `tenants`.*
   arguments, the values, the attributes of a span that are text, the screenshots and the artifacts
   never do (`docs/alpha.md`, "Publication of a stored run").
 - **Scheduling**: an agent runs only the test cases of its own tenant, from its tenant folder; test
-  cases left at the root of `test_case_path` are no longer used.
+  cases left at the root of `test_case_path` are no longer used. The file of a test case is a
+  name without a path: the API refuses another one, and the orchestrator does not start it.
 - **The web server cannot read the tenant folders**: it asks the orchestrator for the file names.
 
 ## 11. File and folder permissions
@@ -840,9 +851,11 @@ The images, `compose.yaml` and the Helm chart are described in
   The same holds for the codes and the messages inside a report file, of the run and of each
   of its steps, whether a runner sent it or a client uploaded it.
   The session of a run comes from the process of the run, which a runner passes on as it is:
-  the events that arrive in place of the answer to a command may take 1 MiB in one session,
-  then the run ends as failed, so the code of a test case cannot fill the memory of the
-  orchestrator. A zero character in a text of a report is replaced before the database, which
+  one message is read up to 16 MiB and what it carries stays text until the few fields that
+  the server needs are read from it, and the events that arrive in place of the answer to a
+  command may take 1 MiB in one session; then the run ends as failed, so the code of a test
+  case cannot fill the memory of the orchestrator. A report that a runner stops sending, or
+  that is not waited for any more, leaves no file in the spool. A zero character in a text of a report is replaced before the database, which
   does not store it, refuses the whole run.
 - **A process that the server starts at the same moment as a run** (on Windows) can inherit, for
   the few milliseconds of the start, the ends of the pipes of that run: Windows gives the handles
@@ -957,7 +970,9 @@ volume is protected and backed up like the master key it holds.
 - **An attacker inside the web server** can do what the API lets an admin do while the attacker is
   there (it holds the database password in memory), and can stop or screenshot agents. It cannot
   read RDP passwords, test case keys, NATS keys or OpenTelemetry credentials, start test cases, or
-  read tenant folders.
+  read tenant folders. It can write the table of the agents, and that alone gives it none of
+  these: a key goes only to a port that the account of the row listens on, and the account of
+  the web server is never taken as the account of an agent (section 6).
 - **Audit of the accesses to the secrets store** (SACL and Security log events on Windows, an audit
   rule and the netlink audit socket on Linux, `AUDIT` rows and a webhook): planned, not implemented
   yet.

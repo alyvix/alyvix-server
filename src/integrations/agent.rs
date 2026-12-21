@@ -18,6 +18,11 @@ use crate::pyjson::truthy;
 
 const RUN_TIMEOUT: Duration = Duration::from_secs(60);
 const SCREEN_TIMEOUT: Duration = Duration::from_secs(60);
+/// The largest answer of an agent that is read. An agent runs the test cases of a tenant and
+/// is treated as a process that can be taken over; its largest answer is a screenshot.
+const ANSWER_MAX_BYTES: usize = 64 * 1024 * 1024;
+/// The largest answer to the routes that say a few words.
+const SHORT_ANSWER_MAX_BYTES: usize = 1024 * 1024;
 
 /// The agent could not be reached or answered with something unexpected.
 #[derive(Debug, thiserror::Error)]
@@ -85,19 +90,30 @@ impl AgentConnection {
             .timeout(timeout)
     }
 
-    async fn json(&self, request: reqwest::RequestBuilder, path: &str) -> Result<Value, AgentError> {
-        let response = request.send().await?;
+    /// The port the agent registered.
+    pub const fn port(&self) -> u16 {
+        self.port
+    }
+
+    async fn json(&self, request: reqwest::RequestBuilder, path: &str, max_bytes: usize) -> Result<Value, AgentError> {
+        let mut response = request.send().await?;
         if !response.status().is_success() {
             return Err(AgentError::Failed(format!("{path} answered {}", response.status())));
         }
-        let body = response.bytes().await?;
+        let mut body = Vec::new();
+        while let Some(chunk) = response.chunk().await? {
+            if body.len() + chunk.len() > max_bytes {
+                return Err(AgentError::Failed(format!("{path} answered with more than {max_bytes} bytes")));
+            }
+            body.extend_from_slice(&chunk);
+        }
         serde_json::from_slice(&body)
             .map_err(|_| AgentError::Failed(format!("invalid response from {path}")))
     }
 
     pub async fn is_busy(&self) -> Result<AgentStatus, AgentError> {
         let path = "is_busy_api";
-        let data = self.json(self.request(Method::GET, path, self.timeout), path).await?;
+        let data = self.json(self.request(Method::GET, path, self.timeout), path, SHORT_ANSWER_MAX_BYTES).await?;
         let is_busy = data
             .get("is_busy")
             .ok_or_else(|| AgentError::Failed(format!("invalid response from {path}")))?;
@@ -110,7 +126,7 @@ impl AgentConnection {
 
     pub async fn run(&self, payload: &Value) -> Result<(), AgentError> {
         let path = "run_api";
-        self.json(self.request(Method::POST, path, RUN_TIMEOUT).json(payload), path).await?;
+        self.json(self.request(Method::POST, path, RUN_TIMEOUT).json(payload), path, SHORT_ANSWER_MAX_BYTES).await?;
         Ok(())
     }
 
@@ -127,6 +143,6 @@ impl AgentConnection {
     pub async fn take_screen(&self, params: &[(&str, String)]) -> Result<Value, AgentError> {
         let path = "take_screen_api";
         let request = self.request(Method::GET, path, SCREEN_TIMEOUT).query(params);
-        self.json(request, path).await
+        self.json(request, path, ANSWER_MAX_BYTES).await
     }
 }

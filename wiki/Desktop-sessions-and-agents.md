@@ -111,6 +111,8 @@ Rules:
 
 - One account for one agent. An account used by agents of **two tenants** gets no tenant folder,
   and its test cases do not run.
+- The account is a user. A group, a service account of the system or, on Linux, `root` is
+  refused when the agent is created (422), and the orchestrator never starts test cases for it.
 - On Windows give the domain of the account (`COMPUTERNAME` for a local account, or the domain).
   On Linux leave the domain empty; a directory account may be found as `user@domain`.
 - When you change the password of the account in the system, change it in the agent too

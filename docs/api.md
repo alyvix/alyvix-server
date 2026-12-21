@@ -69,6 +69,10 @@ When a settings PUT changes one of the three retention periods, the orchestrator
 
 `/v6/{tenant_name}/sessions`. List, read, create (admin), update, delete (admin), screenshot.
 
+The create answers 422 when the account exists and is not the account of a user (a group, a
+service of the system, root): the orchestrator never serves such an account. An account that
+the system does not know yet is accepted.
+
 The update can change session fields, the list of enabled test cases (`test_case_list`), and `control`. Domain, username, and tenant cannot be changed. The password only when the caller is an admin. Control details: [scheduler](scheduler.md#the-four-control-values).
 
 The screenshot (`screenshot-grab`) forwards the query to `take_screen_api` on the agent, over mutual TLS with the web server's client certificate and the certificate the agent registered. It refuses when the session has no registered agent.
@@ -78,7 +82,8 @@ The screenshot (`screenshot-grab`) forwards the query to `take_screen_api` on th
 `/v6/{tenant_name}/testcases` and:
 
 - `.../measures` and `.../measures/{runcode}` — read measures, capped by `webapi_payload_MB` (default 10, in bytes × 1_000_000).
-- `.../runs` — a page of executions.
+- `.../runs` — a page of executions; `pagelen` is at most 1000 (422 above it).
+- `filename` of a test case is the name of one file of the tenant folder: a name with a path is 422.
 - `/v6/{tenant_name}/testcase-filenames` — `.alyvix` files in the tenant folder, listed by the orchestrator (the web server cannot read tenant folders). Timestamped copies in the name (`name_YYYYMMDD_HHMMSS_UTC+N.alyvix`) are excluded.
 
 ### `src/api/catalog.rs`

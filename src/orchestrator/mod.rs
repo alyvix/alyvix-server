@@ -30,6 +30,7 @@ use crate::alpha::capabilities::{Detected, Host};
 use crate::alpha::ingest;
 use crate::alpha::runs::endpoint::{Endpoint, Places};
 use crate::alpha::runs::pool::RunnerPool;
+use crate::alpha::runs::remote;
 use crate::alpha::runs::run::REPORT_MAX_BYTES;
 use crate::alpha::scheduler::{self, Scheduler};
 use crate::config::{self, Overrides, Settings};
@@ -77,7 +78,7 @@ pub struct Orchestrator {
     /// What a caller shows besides being the account that the system names.
     #[cfg(windows)]
     proofs: proof::Proofs,
-    pub accounts: AccountCache,
+    pub accounts: Arc<AccountCache>,
     pub folders: Arc<TenantFolders>,
     pub license: Arc<LicenseService>,
     pub supervisor: SupervisorHandle,
@@ -323,7 +324,9 @@ pub async fn run(overrides: Overrides, on_ready: Option<Box<dyn FnOnce() + Send>
             let spool = spool.clone();
             tokio::task::spawn_blocking(move || {
                 std::fs::create_dir_all(&spool).with_context(|| format!("create {}", spool.display()))?;
-                platform::acl::private(&spool)
+                platform::acl::private(&spool)?;
+                // What a runner was sending when the server stopped.
+                remote::remove_partial_reports(&spool).with_context(|| format!("clean {}", spool.display()))
             })
             .await??;
         }
@@ -376,7 +379,7 @@ pub async fn run(overrides: Overrides, on_ready: Option<Box<dyn FnOnce() + Send>
         verified_web: std::sync::Mutex::default(),
         #[cfg(windows)]
         proofs,
-        accounts: AccountCache::default(),
+        accounts: Arc::new(AccountCache::default()),
         folders: Arc::clone(&folders),
         license: Arc::clone(&license),
         supervisor: SupervisorHandle::new(),
@@ -419,7 +422,7 @@ pub async fn run(overrides: Overrides, on_ready: Option<Box<dyn FnOnce() + Send>
     let supervisor_task = tokio::spawn(
         AgentSupervisor::new(
             state.supervisor.clone(),
-            WorkerContext { db: db.clone(), secrets: secrets.clone(), folders: Arc::clone(&folders) },
+            WorkerContext { db: db.clone(), secrets: secrets.clone(), folders: Arc::clone(&folders), accounts: Arc::clone(&state.accounts) },
             AgentClient::new(orchestrator_identity, state.settings.agent_timeout()),
             Arc::clone(&license),
             view,

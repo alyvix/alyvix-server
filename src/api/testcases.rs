@@ -195,6 +195,21 @@ pub async fn measures_of_run(
     Ok(Json(result))
 }
 
+/// The most runs that one page holds.
+const RUNS_PAGE_MAX: i64 = 1000;
+
+fn at_most(name: &'static str, value: i64, most: i64) -> Option<ValidationDetail> {
+    (value > most).then(|| {
+        ValidationDetail::new(
+            "less_than_equal",
+            vec![json!("query"), json!(name)],
+            format!("Input should be less than or equal to {most}"),
+            json!(value.to_string()),
+        )
+        .with_ctx(json!({"le": most}))
+    })
+}
+
 fn at_least_one(name: &'static str, value: i64) -> Option<ValidationDetail> {
     (value < 1).then(|| {
         ValidationDetail::new(
@@ -223,7 +238,7 @@ pub async fn runs(
     ValidQuery(query): ValidQuery<RunsQuery>,
     State(state): State<AppState>,
 ) -> AppResult<Json<RunsPage>> {
-    let details: Vec<ValidationDetail> = [at_least_one("page", query.page), at_least_one("pagelen", query.pagelen)]
+    let details: Vec<ValidationDetail> = [at_least_one("page", query.page), at_least_one("pagelen", query.pagelen), at_most("pagelen", query.pagelen, RUNS_PAGE_MAX)]
         .into_iter()
         .flatten()
         .collect();

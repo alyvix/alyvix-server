@@ -553,7 +553,7 @@ pub async fn runs_page(
 
     let mut params = Params::default();
     let limit = params.bind(pagelen);
-    let offset = params.bind((page - 1).max(0) * pagelen);
+    let offset = params.bind((page - 1).max(0).saturating_mul(pagelen));
     let filters = run_filters("m", filter, &mut params);
     let page_sql = format!(
         r"SELECT DISTINCT

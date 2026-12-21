@@ -37,6 +37,7 @@ pub fn connection_owner(client_port: u16, server_port: u16) -> Result<Peer> {
 }
 
 /// The account owning the socket that listens on `port` (127.0.0.1 or every address), if any.
+/// None also when two accounts listen on it: nobody can tell which of them a connection reaches.
 pub fn listener_account(port: u16) -> Result<Option<AccountId>> {
     imp::listener_account(port)
 }
@@ -193,13 +194,18 @@ mod imp {
     }
 
     pub fn listener_account(listen_port: u16) -> Result<Option<AccountId>> {
-        let Some(row) = tcp_rows(TCP_TABLE_OWNER_PID_LISTENER)?
-            .into_iter()
-            .find(|row| port(row.dwLocalPort) == listen_port && (row.dwLocalAddr == LOOPBACK || row.dwLocalAddr == 0))
-        else {
-            return Ok(None);
-        };
-        Ok(Some(describe(row.dwOwningPid)?.account))
+        let mut owner = None;
+        for row in tcp_rows(TCP_TABLE_OWNER_PID_LISTENER)? {
+            if port(row.dwLocalPort) != listen_port || (row.dwLocalAddr != LOOPBACK && row.dwLocalAddr != 0) {
+                continue;
+            }
+            let account = describe(row.dwOwningPid)?.account;
+            if owner.as_ref().is_some_and(|first| *first != account) {
+                return Ok(None);
+            }
+            owner = Some(account);
+        }
+        Ok(owner)
     }
 }
 
@@ -324,12 +330,14 @@ mod imp {
     }
 
     pub fn listener_account(listen_port: u16) -> Result<Option<AccountId>> {
-        Ok(rows()
+        let mut uids = rows()
             .into_iter()
-            .find(|row| {
+            .filter(|row| {
                 row.state == LISTEN && row.local.1 == listen_port && (is_loopback(&row.local.0) || is_any(&row.local.0))
             })
-            .map(|row| AccountId(row.uid)))
+            .map(|row| row.uid);
+        let first = uids.next();
+        Ok(first.filter(|first| uids.all(|uid| uid == *first)).map(AccountId))
     }
 
     pub(super) fn listener_uids(rows: &[Row], address: std::net::Ipv4Addr, port: u16) -> Vec<u32> {

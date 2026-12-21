@@ -117,6 +117,8 @@ fn ensure_entry(account: &Account, entry: &str, update_existing: bool) -> Result
     let user = User::from_name(&account.username)
         .context("cannot look up the user")?
         .context("the user does not exist")?;
+    // An agent runs the test cases of a tenant: never as root.
+    anyhow::ensure!(!user.uid.is_root(), "an agent cannot run as root");
     write_entry(&user, entry, update_existing).with_context(|| format!("cannot write {}", entry_path(&user.dir).display()))
 }
 

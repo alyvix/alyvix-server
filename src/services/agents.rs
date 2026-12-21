@@ -19,9 +19,10 @@ use serde_json::{Map, Value, json};
 
 use crate::auth::{Principal, Role};
 use crate::entities::{agents, tenants};
-use crate::error::{AppError, AppResult};
+use crate::error::{AppError, AppResult, ValidationDetail};
 use crate::integrations::agent::{AgentClient, AgentConnection};
 use crate::internal_api::PresenceKind;
+use crate::platform::identity::{self, NotForAgents};
 use crate::repositories::{self, Changes, optional};
 use crate::schemas::catalog::TestcaseOut;
 use crate::schemas::common::masked;
@@ -119,6 +120,20 @@ pub async fn create(
     tenant: &tenants::Model,
     payload: SessionCreate,
 ) -> AppResult<i32> {
+    // The orchestrator never serves such an account: the session would stay disconnected
+    // without a word. An account that the system does not know yet is accepted.
+    if let Some(username) = payload.username.clone() {
+        let (domain, name) = (payload.domain.clone().unwrap_or_default(), username.clone());
+        let refused = tokio::task::spawn_blocking(move || identity::agent_account(&domain, &name).is_err_and(|err| err.is::<NotForAgents>()));
+        if refused.await.unwrap_or(false) {
+            return Err(AppError::unprocessable(vec![ValidationDetail::new(
+                "value_error",
+                vec![json!("body"), json!("username")],
+                "This account cannot be used for a session: it must be the account of a user, not a group, a service or the system",
+                json!(username),
+            )]));
+        }
+    }
     let row = agents::ActiveModel {
         domain: optional(payload.domain),
         username: optional(payload.username),

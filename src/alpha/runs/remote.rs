@@ -5,7 +5,7 @@
 //! run go to the runner, the session is spoken on the connection as on a pipe, and the report
 //! comes back into the spool. Everything that the runner sends is untrusted input.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use tokio::fs::OpenOptions;
@@ -22,6 +22,31 @@ use crate::alpha::session::framing::FramingError;
 const SECOND_TIMER_MARGIN: Duration = Duration::from_secs(30);
 /// How long what a runner sent before its connection broke is read for.
 const LAST_WORDS_WAIT: Duration = Duration::from_secs(2);
+
+/// The extension of a report file while it arrives.
+const PARTIAL_EXTENSION: &str = "part";
+
+/// The file of a report while it arrives. It is deleted when this is dropped, so a runner that
+/// stops in the middle, or a wait that is given up, leaves nothing in the spool.
+struct Partial(PathBuf);
+
+impl Drop for Partial {
+    fn drop(&mut self) {
+        // A report that arrived whole was renamed: there is nothing to delete then.
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// Deletes the partial report files that a server left when it was stopped. Blocking.
+pub fn remove_partial_reports(spool: &Path) -> std::io::Result<()> {
+    for entry in std::fs::read_dir(spool)? {
+        let path = entry?.path();
+        if path.extension().is_some_and(|extension| extension == PARTIAL_EXTENSION) {
+            std::fs::remove_file(path)?;
+        }
+    }
+    Ok(())
+}
 
 /// Executes one run on the connection of a runner. The connection is used up by it.
 pub async fn execute<R, W>(reader: R, writer: W, request: Request, spool: &Path, report_max_bytes: u64) -> Result<Executed, Failure>
@@ -88,16 +113,17 @@ where
         Some(size) => {
             wire::send(&mut writer, &FromOrchestrator::SendReport).await.map_err(|_| Failure::RunnerLost)?;
             let target = spool.join(format!("{}.alyvix-report", finished.run_id.simple()));
+            let partial = Partial(target.with_extension(PARTIAL_EXTENSION));
             let received = async {
-                let mut spooled = OpenOptions::new().write(true).create_new(true).open(&target).await?;
+                let mut spooled = OpenOptions::new().write(true).create_new(true).open(&partial.0).await?;
                 let copied = tokio::io::copy(&mut (&mut reader).take(size), &mut spooled).await?;
                 spooled.flush().await?;
                 Ok::<u64, std::io::Error>(copied)
             };
             if !matches!(received.await, Ok(copied) if copied == size) {
-                let _ = tokio::fs::remove_file(&target).await;
                 return Err(Failure::RunnerLost);
             }
+            tokio::fs::rename(&partial.0, &target).await.map_err(|_| Failure::Report("the report file could not be kept".to_owned()))?;
             Some(target)
         }
     };
@@ -334,6 +360,26 @@ mod tests {
         });
         assert_eq!(short.await.unwrap_err().code(), "runner_lost");
         assert_eq!(std::fs::read_dir(&spool).unwrap().count(), 0);
+
+        // The runner stops in the middle of its report and the wait is given up: nothing either.
+        let stalled = with_runner(&spool, 100, |mut reader, mut writer| async move {
+            started(&mut reader, &mut writer).await;
+            session(&mut reader, &mut writer).await;
+            ended(&mut writer, false, Some(6)).await;
+            let _: FromOrchestrator = wire::receive(&mut reader).await.unwrap();
+            writer.write_all(b"rep").await.unwrap();
+            std::future::pending::<()>().await;
+        });
+        assert!(tokio::time::timeout(Duration::from_secs(1), stalled).await.is_err());
+        assert_eq!(std::fs::read_dir(&spool).unwrap().count(), 0);
+
+        // What a server that was stopped left is deleted at the next start, a whole report is not.
+        for name in ["a.part", "b.alyvix-report"] {
+            std::fs::write(spool.join(name), b"report").unwrap();
+        }
+        remove_partial_reports(&spool).unwrap();
+        let left: Vec<_> = std::fs::read_dir(&spool).unwrap().map(|entry| entry.unwrap().file_name()).collect();
+        assert_eq!(left, ["b.alyvix-report"]);
         std::fs::remove_dir_all(spool).unwrap();
     }
 }

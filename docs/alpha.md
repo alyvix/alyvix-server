@@ -1393,7 +1393,9 @@ covered by this test.
 A run is a process of the runtime, `python -m alyvix session --stdio`, and the server is its host.
 They speak the session protocol of the runtime: JSON-RPC 2.0 messages, each after a
 `Content-Length` header. The protocol goes over a reader and a writer, whatever they are: the pipe
-of a child on this machine, or the connection of a runner.
+of a child on this machine, or the connection of a runner. The server reads a message of a run
+up to 16 MiB (the protocol allows 64 MiB, for the editor): a run that sends a larger one ends as
+failed.
 
 ```mermaid
 sequenceDiagram

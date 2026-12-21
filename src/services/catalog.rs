@@ -20,6 +20,20 @@ use crate::schemas::catalog::{
 use crate::schemas::lax::Patch;
 use crate::webserver::orchestrator::OrchestratorClient;
 
+/// A test case names one file of its tenant folder, never a path: an agent would follow it
+/// out of the folder.
+fn check_filename(filename: Option<&str>) -> AppResult<()> {
+    match filename {
+        Some(name) if !name.is_empty() && !super::files::is_file_name(name) => Err(AppError::unprocessable(vec![ValidationDetail::new(
+            "value_error",
+            vec![json!("body"), json!("filename")],
+            "The file name must be the name of one file of the tenant folder, without a path",
+            json!(name),
+        )])),
+        _ => Ok(()),
+    }
+}
+
 // --- test cases ---------------------------------------------------------------------------------
 
 pub async fn list_testcases(
@@ -35,6 +49,7 @@ pub async fn create_testcase(
     tenant: &tenants::Model,
     payload: TestcaseCreate,
 ) -> AppResult<i32> {
+    check_filename(payload.filename.as_deref())?;
     let row = testcases::ActiveModel {
         name: optional(payload.name),
         filename: optional(payload.filename),
@@ -82,6 +97,7 @@ pub async fn update_testcase(
     testcase_id: i32,
     payload: TestcaseUpdate,
 ) -> AppResult<()> {
+    check_filename(payload.filename.as_ref().into_option().map(String::as_str))?;
     let changes = Changes::<testcases::Entity>::default()
         .patch(testcases::Column::Filename, payload.filename)
         .patch(testcases::Column::Arguments, payload.arguments)

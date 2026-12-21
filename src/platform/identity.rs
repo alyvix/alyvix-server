@@ -62,10 +62,15 @@ pub fn hex(bytes: &[u8]) -> String {
 #[cfg(windows)]
 pub use windows_impl::{
     ADMINISTRATORS_SID, SYSTEM_SID, TRUSTED_INSTALLER_SID, USERS_SID, account_name, current_process_is_admin,
-    is_full_administrator, resolve_account, runner_service_account, web_server_account,
+    agent_account, is_full_administrator, runner_service_account, web_server_account,
 };
 #[cfg(unix)]
-pub use unix_impl::{current_process_is_admin, resolve_account, web_server_account};
+pub use unix_impl::{agent_account, current_process_is_admin, web_server_account};
+
+/// The account exists, but no agent may use it.
+#[derive(Debug, thiserror::Error)]
+#[error("it is not the account of a user, or it is an account of the system: an agent cannot use it")]
+pub struct NotForAgents;
 
 #[cfg(windows)]
 mod windows_impl {
@@ -78,11 +83,12 @@ mod windows_impl {
         AuthzInitializeResourceManager, ConvertSidToStringSidW, ConvertStringSidToSidW,
     };
     use windows::Win32::Security::{
-        CheckTokenMembership, EqualSid, LookupAccountNameW, LookupAccountSidW, PSID, SID_NAME_USE, TOKEN_GROUPS,
+        CheckTokenMembership, EqualSid, LookupAccountNameW, LookupAccountSidW, PSID, SID_NAME_USE, SidTypeUser,
+        TOKEN_GROUPS,
     };
     use windows::core::{HSTRING, PCWSTR, PWSTR};
 
-    use super::{AccountId, RUNNER_SERVICE_NAME, WEB_SERVICE_NAME};
+    use super::{AccountId, NotForAgents, RUNNER_SERVICE_NAME, WEB_SERVICE_NAME};
 
     pub const SYSTEM_SID: &str = "S-1-5-18";
     pub const ADMINISTRATORS_SID: &str = "S-1-5-32-544";
@@ -132,9 +138,23 @@ mod windows_impl {
         }
     }
 
-    /// `domain\username` (or `username`) to its SID. Works for local and domain accounts; a domain
-    /// account needs the domain controller or a cached logon.
-    pub fn resolve_account(domain: &str, username: &str) -> Result<AccountId> {
+    /// The account of an agent: a user of this machine or of its domain.
+    ///
+    /// The account of an agent is let into the folder of its tenant and is sent the key of its
+    /// test cases. A group would let in every member, and a service of the system must get
+    /// neither: the web server is one, and it can write the row of an agent.
+    pub fn agent_account(domain: &str, username: &str) -> Result<AccountId> {
+        let (account, kind) = lookup_account(domain, username)?;
+        if kind != SidTypeUser {
+            bail!(NotForAgents);
+        }
+        Ok(account)
+    }
+
+    /// `domain\username` (or `username`) to its SID and to what it names (a user, a group, ...).
+    /// Works for local and domain accounts; a domain account needs the domain controller or a
+    /// cached logon.
+    fn lookup_account(domain: &str, username: &str) -> Result<(AccountId, SID_NAME_USE)> {
         let name = if domain.is_empty() || domain == "." {
             username.to_owned()
         } else {
@@ -177,7 +197,7 @@ mod windows_impl {
         }
         .with_context(|| format!("unknown account {name}"))?;
         // SAFETY: the buffer holds the SID written by LookupAccountNameW.
-        Ok(AccountId(unsafe { sid_to_string(PSID(sid.as_mut_ptr().cast()))? }))
+        Ok((AccountId(unsafe { sid_to_string(PSID(sid.as_mut_ptr().cast()))? }), use_kind))
     }
 
     /// `DOMAIN\name` of a SID, for messages. Falls back to the SID itself.
@@ -315,7 +335,23 @@ mod windows_impl {
 
     #[cfg(test)]
     mod tests {
-        use super::{AccountId, is_full_administrator, member_of_administrators, runner_service_account, virtual_account_sid};
+        use super::{
+            AccountId, NotForAgents, SYSTEM_SID, TRUSTED_INSTALLER_SID, USERS_SID, account_name, agent_account,
+            is_full_administrator, member_of_administrators, runner_service_account, virtual_account_sid,
+        };
+
+        #[test]
+        fn only_a_user_is_the_account_of_an_agent() {
+            // The system, a service and a group, under the names that this Windows gives them.
+            for sid in [SYSTEM_SID, TRUSTED_INSTALLER_SID, USERS_SID] {
+                let name = account_name(&AccountId(sid.to_owned()));
+                let (domain, username) = name.split_once('\\').unwrap_or(("", &name));
+                assert!(agent_account(domain, username).unwrap_err().is::<NotForAgents>(), "{name}");
+            }
+            // The user who runs the tests.
+            let me = std::env::var("USERNAME").unwrap();
+            assert!(agent_account("", &me).unwrap().0.starts_with("S-1-5-21-"), "{me}");
+        }
 
         #[test]
         fn the_members_of_the_administrators_are_found_and_nobody_else() {
@@ -357,11 +393,24 @@ mod unix_impl {
     use anyhow::{Context, Result};
     use nix::unistd::{Uid, User};
 
-    use super::{AccountId, WEB_SERVER_USER};
+    use super::{AccountId, NotForAgents, WEB_SERVER_USER};
+
+    /// The account of an agent: a user, never root nor the account of the web server.
+    ///
+    /// The account of an agent is let into the folder of its tenant and is sent the key of its
+    /// test cases, which then run as that account. The web server must get neither, and it can
+    /// write the row of an agent.
+    pub fn agent_account(domain: &str, username: &str) -> Result<AccountId> {
+        let account = resolve_account(domain, username)?;
+        if account.0 == 0 || web_server_account().is_ok_and(|web| web == account) {
+            anyhow::bail!(NotForAgents);
+        }
+        Ok(account)
+    }
 
     /// The uid of a user. Linux accounts have no domain; for a directory account (SSSD) the name
     /// may also be `username@domain`, which is tried second.
-    pub fn resolve_account(domain: &str, username: &str) -> Result<AccountId> {
+    fn resolve_account(domain: &str, username: &str) -> Result<AccountId> {
         let mut names = vec![username.to_owned()];
         if !domain.is_empty() && domain != "." {
             names.push(format!("{username}@{domain}"));
@@ -387,6 +436,16 @@ mod unix_impl {
         match User::from_uid(Uid::from_raw(account.0)) {
             Ok(Some(user)) => user.name,
             _ => format!("uid {}", account.0),
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::{NotForAgents, agent_account};
+
+        #[test]
+        fn root_is_not_the_account_of_an_agent() {
+            assert!(agent_account("", "root").unwrap_err().is::<NotForAgents>());
         }
     }
 }

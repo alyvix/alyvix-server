@@ -3,7 +3,8 @@
 
 //! `domain\username` of the agents resolved to OS accounts (SID / uid), with a short cache: a
 //! domain lookup can take a while, and the same accounts are resolved by every agent request and
-//! every folder sync.
+//! every folder sync. An account that no agent may use (a group, a service, root) is not
+//! resolved: its row gets no tenant folder, no key and no request.
 
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
@@ -35,7 +36,7 @@ impl AccountCache {
             return account;
         }
         let (lookup_domain, lookup_user) = (domain.to_owned(), username.to_owned());
-        let resolved = match tokio::task::spawn_blocking(move || identity::resolve_account(&lookup_domain, &lookup_user)).await {
+        let resolved = match tokio::task::spawn_blocking(move || identity::agent_account(&lookup_domain, &lookup_user)).await {
             Ok(Ok(account)) => Some(account),
             Ok(Err(err)) => {
                 tracing::error!(domain, username, class_name = "AccountCache", "Unable to resolve the agent account: {err:#}");
