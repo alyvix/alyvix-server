@@ -43,9 +43,12 @@ use crate::secrets::Secrets;
 
 /// The schedules that one pass takes. The others are taken by the next pass.
 const DUE_BATCH: u64 = 200;
-/// The most runs that wait at the same time. A schedule has one at most, so only "run now" can
-/// fill the queue.
+/// The most runs that wait at the same time. A schedule has one at most, so only "run now" and
+/// very many schedules can fill the queue.
 const WAITING_MAX: usize = 1000;
+/// The most runs of one tenant that wait at the same time: half of the queue, so no tenant
+/// alone can keep the schedules of the others out.
+const TENANT_WAITING_MAX: usize = WAITING_MAX / 2;
 /// A run that waited longer than this for a seat or a slot is written in the log.
 const LONG_WAIT: chrono::Duration = chrono::Duration::seconds(60);
 /// The ended runs that may wait for the code that stores them.
@@ -222,9 +225,11 @@ impl Queue {
         run.schedule_id.filter(|_| run.trigger == Trigger::Schedule)
     }
 
-    /// `false`: the run is not taken, because its schedule has a run already or the queue is full.
+    /// `false`: the run is not taken, because its schedule has a run already, the queue is full,
+    /// or its tenant has its share of the queue already.
     fn push(&mut self, run: Wanted) -> bool {
-        if self.waiting.len() >= WAITING_MAX || Self::blocked_by(&run).is_some_and(|schedule| !self.schedules.insert(schedule)) {
+        let of_tenant = self.waiting.iter().filter(|(_, waiting)| waiting.tenant_id == run.tenant_id).count();
+        if self.waiting.len() >= WAITING_MAX || of_tenant >= TENANT_WAITING_MAX || Self::blocked_by(&run).is_some_and(|schedule| !self.schedules.insert(schedule)) {
             return false;
         }
         self.last += 1;
@@ -509,7 +514,11 @@ impl Scheduler {
             queued_at: now,
             request: None,
         };
-        self.admit(run, requirements.as_deref(), &parameters).await
+        let queued = self.admit(run, requirements.as_deref(), &parameters).await?;
+        if !queued {
+            tracing::warn!("The schedule {} was skipped: too many runs wait already", schedule.id);
+        }
+        Ok(queued)
     }
 
     /// The seats of the headless runs now. The log says once when they are fewer than the slots.
@@ -744,10 +753,15 @@ mod tests {
     }
 
     #[test]
-    fn the_queue_has_an_end() {
+    fn the_queue_has_an_end_and_one_tenant_fills_half_of_it_at_most() {
         let mut queue = Queue::default();
-        assert!((0..WAITING_MAX).all(|_| queue.push(run(1, None, Trigger::Manual))));
+        assert!((0..TENANT_WAITING_MAX).all(|_| queue.push(run(1, None, Trigger::Manual))));
         assert!(!queue.push(run(1, None, Trigger::Manual)));
+        // The schedules of another tenant still find room.
+        assert!(queue.push(run(2, Some(20), Trigger::Schedule)));
+        assert!((1..TENANT_WAITING_MAX).all(|_| queue.push(run(2, None, Trigger::Manual))));
+        assert_eq!(queue.waiting.len(), WAITING_MAX);
+        assert!(!queue.push(run(3, None, Trigger::Manual)));
     }
 
     /// A scheduler on a new database, with the runs that leave it.
