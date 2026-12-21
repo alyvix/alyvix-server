@@ -17,9 +17,13 @@ before the run, and only the packages of the allow list of its tenant, each file
 SHA-256 (see [When the packages are installed](#when-the-packages-are-installed)). The list is
 two things at the same time:
 
-- **A permission.** The author of a test case cannot bring any code from the internet to a runner.
-  A runner holds the secrets of the runs of its tenant and reaches the systems under test, so the
-  code that it runs is chosen by an administrator.
+- **A permission.** `pip` installs on a runner only the packages of the allow list, so the author
+  of a test case cannot have any other package of the index installed there. A runner holds the
+  secrets of the runs of its tenant and reaches the systems under test, so the packages that it
+  installs are chosen by an administrator. The list limits what `pip` installs, not what the code
+  does: a code node runs with the network of the runner, and can download and run code from
+  wherever that network reaches. To limit that, limit the network of the runner (see
+  [docs/containers.md](containers.md#the-network-of-the-runners)).
 - **A supply-chain check.** A package file that changed on the package index after the list was
   made has another hash, and the runner refuses it.
 
