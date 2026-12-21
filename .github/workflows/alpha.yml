@@ -126,6 +126,27 @@ jobs:
         env:
           ALYVIX_TEST_DATABASE_URL: postgres://postgres@127.0.0.1:54329/postgres
         run: cargo test --locked -- --ignored "alpha::"
+      # The release of NATS, checked against the hash that its authors publish with it.
+      - name: Get a NATS server
+        env:
+          NATS: nats-server-v2.15.4-${{ runner.os == 'Windows' && 'windows-amd64.zip' || 'linux-amd64.tar.gz' }}
+          NATS_SHA256: ${{ runner.os == 'Windows' && '77775b4a249eaceb3c582c3332cd8861ad0588fbdfaef07107cacb8ab601530e' || 'f18e89a0646174fef4eae3ba9f6e8bec96f277657f089f1c2e6b51d3f37b9d85' }}
+        run: |
+          cd "$RUNNER_TEMP"
+          curl --silent --show-error --fail --location --max-time 120 --output "$NATS" "https://github.com/nats-io/nats-server/releases/download/v2.15.4/$NATS"
+          echo "$NATS_SHA256  $NATS" | sha256sum --check -
+          case "$NATS" in
+            *.zip) unzip -q "$NATS" ;;
+            *) tar --extract --gzip --file "$NATS" ;;
+          esac
+          folder="$PWD/nats-server-v2.15.4-${{ runner.os == 'Windows' && 'windows' || 'linux' }}-amd64"
+          "$folder/nats-server" --version
+          # The path of the job is read by Windows, not by this shell.
+          if command -v cygpath > /dev/null; then folder=$(cygpath --windows "$folder"); fi
+          echo "$folder" >> "$GITHUB_PATH"
+      - name: Test the NATS channel with the NATS server
+        working-directory: alyvix-server
+        run: cargo test --locked -- --ignored "integrations::nats::"
 
   # The runner as a service of a host, with the server on the same machine, both installed by hand
   # as the wiki says: PostgreSQL with TLS, the orchestrator and the web server as services, the

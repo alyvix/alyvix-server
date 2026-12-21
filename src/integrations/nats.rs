@@ -345,9 +345,110 @@ async fn close(connection: Option<(String, async_nats::Client)>) {
 
 #[cfg(test)]
 mod tests {
+    use std::net::TcpListener;
+    use std::process::{Child, Command, Stdio};
+
+    use futures_util::StreamExt;
     use serde_json::json;
 
     use super::*;
+    use crate::pki::InternalCa;
+    use crate::secrets::SecretString;
+    use crate::secrets::testing::TempStore;
+
+    /// A NATS server of a test, ended when it is dropped.
+    struct NatsServer(Child);
+
+    impl Drop for NatsServer {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    /// Both versions of the line protocol through a real NATS server that takes only the clients
+    /// with a certificate of its authority. It needs the program `nats-server` on the path, so
+    /// it runs where the workflow installs it.
+    #[tokio::test]
+    #[ignore = "needs the program nats-server on the path"]
+    async fn the_lines_of_both_versions_reach_a_nats_server_that_asks_for_a_certificate() {
+        let authority = InternalCa::for_tests();
+        let (server, client) = (authority.issue_server().unwrap(), authority.issue_client("alyvix-server").unwrap());
+        let (folder, store) = TempStore::new();
+        let file = |name: &str, text: &str| {
+            std::fs::write(folder.0.join(name), text).unwrap();
+            // The configuration of NATS takes a slash on Windows too.
+            folder.0.join(name).display().to_string().replace('\\', "/")
+        };
+        // A port that is free now.
+        let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let settings = format!(
+            "host: 127.0.0.1\nport: {port}\ntls {{\n  cert_file: \"{}\"\n  key_file: \"{}\"\n  ca_file: \"{}\"\n  verify: true\n}}\n",
+            file("server.crt", &server.certificate_pem),
+            file("server.key", server.key_pem.expose()),
+            file("ca.crt", authority.certificate_pem()),
+        );
+        let settings = file("nats.conf", &settings);
+        let _server = NatsServer(Command::new("nats-server").args(["--config", &settings]).stdout(Stdio::null()).stderr(Stdio::null()).spawn().expect("the program nats-server starts"));
+
+        let secrets = Secrets::new(store);
+        for (key, value) in [(SecretKey::NatsCa(1), authority.certificate_pem()), (SecretKey::NatsCertificate(1), client.certificate_pem.as_str()), (SecretKey::NatsKey(1), client.key_pem.expose())] {
+            secrets.put(key, SecretString::new(value)).await.unwrap();
+        }
+        let address = format!("127.0.0.1:{port}");
+        let connect = |certificate: Option<(&str, &str)>| {
+            let tls = pki::client_config_from_pem(authority.certificate_pem(), certificate).unwrap();
+            async_nats::ConnectOptions::new().tls_client_config(tls).require_tls(true).connection_timeout(CONNECT_TIMEOUT).connect(format!("tls://{address}"))
+        };
+        // The server needs a moment to listen.
+        let mut reader = None;
+        for _ in 0..50 {
+            match connect(Some((&client.certificate_pem, client.key_pem.expose()))).await {
+                Ok(connected) => {
+                    reader = Some(connected);
+                    break;
+                }
+                Err(_) => tokio::time::sleep(Duration::from_millis(200)).await,
+            }
+        }
+        let reader = reader.expect("a client with the certificate connects");
+        assert!(connect(None).await.is_err(), "a client without a certificate must be refused");
+
+        let channel = NatsChannel { id: 1, nats_ip_port: address, nats_subject_name: "alyvix.measures".to_owned(), nats_influxdb_version: 1 };
+        let mut arrived = reader.subscribe("alyvix.measures.>".to_owned()).await.unwrap();
+        let mut old = reader.subscribe("alyvix.measures".to_owned()).await.unwrap();
+        reader.flush().await.unwrap();
+
+        let performances = vec![
+            perf(json!({
+                "test_case_alias": "my test", "domain": "DOM", "username": "user", "hostname": "host1", "transaction_name": "step one",
+                "transaction_exit": "ok", "transaction_timeout_ms": 5000, "transaction_performance_ms": 1234, "transaction_state": 0,
+                "test_case_execution_code": "RC1", "timestamp_epoch": 1700000000000000000_i64
+            })),
+            perf(json!({
+                "test_case_alias": "my test", "domain": "DOM", "username": "user", "hostname": "host1", "transaction_name": "step two",
+                "transaction_exit": "fail", "transaction_timeout_ms": 5000, "transaction_performance_ms": -1, "transaction_state": 2,
+                "test_case_execution_code": "RC1", "timestamp_epoch": 1700000000500000000_i64
+            })),
+        ];
+        let publisher = NatsPublisher::new(secrets);
+        publisher.publish(&channel, &performances).await;
+        // The second publication goes through the connection that the first one opened.
+        let new = "alyvix_measure,measure=open_login duration_us=1200i,run_id=\"r1\" 1700000000000000000".to_owned();
+        publisher.publish_v2(&channel, vec![new.clone()]).await;
+
+        /// The subject and the text of the next message.
+        async fn next(subscriber: &mut async_nats::Subscriber) -> Option<(String, String)> {
+            let message = tokio::time::timeout(CONNECT_TIMEOUT, subscriber.next()).await.expect("a message arrives in time");
+            message.map(|message| (message.subject.to_string(), String::from_utf8(message.payload.to_vec()).unwrap()))
+        }
+        let expected = build_line_protocol_v1(&performances, 0).unwrap();
+        for line in &expected {
+            assert_eq!(next(&mut old).await, Some(("alyvix.measures".to_owned(), line.clone())));
+        }
+        assert_eq!(next(&mut arrived).await, Some(("alyvix.measures.v2".to_owned(), new)));
+        publisher.close_all().await;
+    }
 
     fn perf(value: Value) -> Map<String, Value> {
         value.as_object().cloned().unwrap()
