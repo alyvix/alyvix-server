@@ -1028,6 +1028,10 @@ volume is protected and backed up like the master key it holds.
   read tenant folders. It can write the table of the agents, and that alone gives it none of
   these: a key goes only to a port that the account of the row listens on, and the account of
   the web server is never taken as the account of an agent (section 6).
+  For the test cases that run on runners this does not hold: the API lets an administrator
+  enrol a runner for a tenant, so who is inside the web server can enrol one of its own and
+  is then given the runs of that tenant, with their secrets. Every runner is in the table of
+  the runners with its tenant, and every enrolment in the log with the address it came from.
 - **Audit of the accesses to the secrets store** (SACL and Security log events on Windows, an audit
   rule and the netlink audit socket on Linux, `AUDIT` rows and a webhook): planned, not implemented
   yet.

@@ -388,6 +388,7 @@ mod own_process_tests {
     use std::net::{Ipv4Addr, TcpListener, TcpStream};
 
     use super::*;
+    use crate::platform::identity;
 
     /// A connection of this very process to itself: the owner must be this process, and the
     /// listening socket must belong to this account.
@@ -409,6 +410,17 @@ mod own_process_tests {
         assert!(peer.started > 0);
         assert_eq!(listener_account(server_port).unwrap(), Some(peer.account.clone()));
         assert!(connection_owner(client_port, server_port.wrapping_add(1)).is_err());
+
+        // The same account under its name, as the row of an agent gives it: this is how the
+        // worker knows that an agent listens on the port that was registered for it.
+        #[cfg(windows)]
+        let named = identity::agent_account(&std::env::var("USERDOMAIN").unwrap(), &std::env::var("USERNAME").unwrap());
+        #[cfg(unix)]
+        let named = identity::agent_account("", &identity::account_name(&peer.account));
+        // Root is the account of no agent.
+        if cfg!(windows) || !peer.is_admin {
+            assert_eq!(named.unwrap(), peer.account);
+        }
     }
 }
 
