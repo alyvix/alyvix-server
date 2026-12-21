@@ -342,6 +342,13 @@ async fn dispatch(cli: Cli) -> Result<()> {
 
 async fn runner() -> Result<()> {
     logging::init_console();
+    // The code of the test cases runs as the account of the runner.
+    #[cfg(unix)]
+    if platform::identity::current_process_is_admin() {
+        anyhow::bail!(
+            "The runner does not start as root: the code of every test case would run as root too. Start it as the account of the runner, for example: runuser -u alyvix-runner -- alyvix-server --runner (the service alyvix-runner and the runner container do so by themselves)."
+        );
+    }
     #[cfg(any(windows, target_os = "linux"))]
     {
         let file = platform::Paths::resolve()?.runner_settings_file();

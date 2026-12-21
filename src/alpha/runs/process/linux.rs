@@ -1,12 +1,15 @@
 // SPDX-FileCopyrightText: 2026 Alan Pipitone
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-//! The process of a run on Linux: a child with three pipes that leads a process group of its own.
+//! The process of a run on Linux: a child with three pipes that leads a session and a process
+//! group of its own.
 //!
 //! - its environment is the one given here, with nothing of the server's;
 //! - it inherits the three ends of its pipes and no other file of the server: every file that
 //!   the server opens is closed in a new program ("close on exec"), as the standard library and
 //!   the async runtime open them;
+//! - it has no terminal: a runner that somebody started in a terminal does not lend it to the
+//!   code of a test case, which could otherwise read what is typed there or write into it;
 //! - the end of the run kills the whole group, so what the program started ends with it.
 //!
 //! shortcut: a process that leaves the group on purpose (a new session) is not killed here, and
@@ -90,10 +93,15 @@ impl Process {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
-            // The program leads a new group: the kill of the group reaches nothing of the server.
-            .process_group(0)
             // For a failure between here and the end of this function.
             .kill_on_drop(true);
+        // The program leads a new session, and with it a new group that has its id: the kill of
+        // the group reaches nothing of the server, and the program has no terminal.
+        // SAFETY: the closure runs in the child between fork and exec and calls only `setsid`,
+        // which is async-signal-safe and allocates nothing.
+        unsafe {
+            command.pre_exec(|| nix::unistd::setsid().map(drop).map_err(io::Error::from));
+        }
         let mut child = command.spawn()?;
         let (Some(id), Some(stdin), Some(stdout), Some(stderr)) = (child.id(), child.stdin.take(), child.stdout.take(), child.stderr.take()) else {
             return Err(io::Error::other("the program of the run started without its pipes"));
@@ -185,6 +193,16 @@ mod tests {
         assert_eq!(PathBuf::from(last).canonicalize().unwrap(), folder);
         let ended = process.end(Duration::from_secs(10)).await.unwrap();
         assert_eq!(ended.exit_code, Some(0));
+    }
+
+    #[tokio::test]
+    async fn the_program_leads_a_session_of_its_own() {
+        // The sixth field of the stat file of a process is its session.
+        let (process, mut pipes) = Process::spawn(sh("echo $$ $(cut -d ' ' -f 5,6 /proc/$$/stat)")).await.unwrap();
+        let text = output(&mut pipes).await;
+        let ids: Vec<&str> = text.split_whitespace().collect();
+        assert_eq!((ids.len(), ids[0] == ids[1], ids[0] == ids[2]), (3, true, true), "program, group, session: {text}");
+        process.end(Duration::from_secs(10)).await.unwrap();
     }
 
     #[tokio::test]

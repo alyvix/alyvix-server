@@ -26,7 +26,7 @@ The options with two words that earlier versions had also take an underscore, as
 | --- | --- |
 | `--orchestrator` | Runs the orchestrator in this terminal; Ctrl+C stops it. Needs administrator or root. The Linux unit uses it |
 | `--webserver` | Runs the web server in this terminal. From an elevated prompt or root, or as `alyvix-web` on Linux (the unit). The orchestrator must be running |
-| `--runner` | Runs a runner in this terminal, with `runner.json` of the configuration folder. Run it as the account of the runner, never as an administrator |
+| `--runner` | Runs a runner in this terminal, with `runner.json` of the configuration folder. Run it as the account of the runner, never as an administrator: on Linux it refuses to start as root, because the code of every test case would run as root too |
 
 ## Configuration
 

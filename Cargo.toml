@@ -115,7 +115,7 @@ windows = { version = "0.62.2", features = [
 
 [target.'cfg(unix)'.dependencies]
 dns-lookup = "4"
-nix = { version = "0.31", features = ["fs", "signal", "user"] }
+nix = { version = "0.31", features = ["fs", "process", "signal", "user"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 # POSIX ACLs of the tenant folders.

@@ -93,6 +93,11 @@ mod system {
     pub fn is_link(metadata: &Metadata) -> bool {
         metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0
     }
+
+    /// Makes the folder of a run. It takes the permissions of the work folder it is made in.
+    pub async fn create_private(folder: &std::path::Path) -> io::Result<()> {
+        tokio::fs::create_dir(folder).await
+    }
 }
 
 /// What Linux asks of a run: the name of Python, the variables that a program needs to start,
@@ -126,6 +131,12 @@ mod system {
     pub fn is_link(metadata: &Metadata) -> bool {
         metadata.file_type().is_symlink()
     }
+
+    /// Makes the folder of a run for the account of the runner only, whatever the work folder
+    /// and the mask of the process allow: it holds the files of the tenant.
+    pub async fn create_private(folder: &std::path::Path) -> io::Result<()> {
+        tokio::fs::DirBuilder::new().mode(0o700).create(folder).await
+    }
 }
 
 /// The environment of a run: what Python, the browser library and the browser need to start, and
@@ -144,7 +155,8 @@ pub fn environment(place: &Place, folder: &Path) -> io::Result<Vec<(String, Stri
 /// and starts the runtime there. The caller removes the folder with [`remove_folder`], also when
 /// this fails.
 pub async fn start(place: &Place, folder: &Path, archive: &[u8], files: &[RunFile]) -> io::Result<(Process, Pipes)> {
-    for made in [folder, &folder.join(REPORT_FOLDER), &folder.join("tmp"), &folder.join("home")] {
+    system::create_private(folder).await?;
+    for made in [&folder.join(REPORT_FOLDER), &folder.join("tmp"), &folder.join("home")] {
         tokio::fs::create_dir(made).await?;
     }
     tokio::fs::write(folder.join(TESTCASE_FILE), archive).await?;
@@ -171,7 +183,10 @@ pub async fn start(place: &Place, folder: &Path, archive: &[u8], files: &[RunFil
 /// Opens the only file of the report folder of a run, and says its size. `None`: the run wrote
 /// no report. The folder and the file were in the hands of the run, which is not trusted: a link
 /// is never followed, and nothing but a plain file of a sane size is opened. It is called when
-/// every process of the run is dead, so what is checked here cannot change before it is used.
+/// the processes of the run are dead, so what is checked here does not change before it is used.
+/// On Linux a process that left the group of the run may still live and change the folder
+/// between the checks: it runs as the account of the runner, which reads the file, so it gains
+/// nothing that it could not read itself.
 pub fn open_report(folder: &Path, max_bytes: u64) -> Result<Option<(File, u64)>, Failure> {
     let broken = |what: &str| Failure::Report(what.to_owned());
     let report_dir = folder.join(REPORT_FOLDER);
