@@ -675,7 +675,9 @@ and `logs\runner` may belong to the account of their service. The message names 
 owner and the command that gives the folder to the Administrators. The first start that protects
 every item of the table above gives everything to the Administrators and writes the registry
 value `DataFolderClosed` under `HKLM\SOFTWARE\Alyvix\Server`, which only the administrators can
-change; from then on only the data folders themselves are checked. A server that ran an older
+change; from then on only the data folders themselves are checked. The value is the identifier
+of this installation of Windows (`MachineGuid`): a backup of the registry that is restored on
+another machine does not carry the mark, and the first start there reads the folders whole. A server that ran an older
 version has no such value: its first start with this version reads the folders whole once, and
 finds there only what the system and the Administrators wrote and the log files of its services.
 A command that creates the data folder (`--configure`, `--setup`, `--db-tls-init`, the license

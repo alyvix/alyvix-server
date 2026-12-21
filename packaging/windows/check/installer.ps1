@@ -251,7 +251,9 @@ try {
     if ($holding) { throw "the password is in clear in $($holding.Path -join ', ')" }
     Ok 'no file of the data folder holds the password in clear'
     # The orchestrator prepares its folders before the web server starts.
-    if ((Get-ItemProperty 'HKLM:\SOFTWARE\Alyvix\Server').DataFolderClosed -ne '1') {
+    # The mark is the identifier of this machine, so that a restored copy of the registry does not carry it.
+    $machine = (Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Cryptography').MachineGuid
+    if ((Get-ItemProperty 'HKLM:\SOFTWARE\Alyvix\Server').DataFolderClosed -ne $machine) {
         throw 'the orchestrator did not note in the registry that it closed the data folder'
     }
     Ok 'the orchestrator noted in the registry that it closed the data folder'

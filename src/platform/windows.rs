@@ -106,19 +106,26 @@ pub fn write_installer_values(values: &[(&str, String)]) -> Result<()> {
 
 /// The mark that the orchestrator has closed the data folders once (see
 /// `orchestrator::permissions::refuse_foreign_items`). Only an administrator can write under
-/// `HKLM\SOFTWARE`, and who wipes a machine deletes this key with the data folder.
+/// `HKLM\SOFTWARE`, and who wipes a machine deletes this key with the data folder. The mark
+/// is the identifier of this installation of Windows: a copy of the registry that is restored
+/// on another machine counts for nothing there, and the folders are read whole again.
 const SERVER_KEY: &str = r"SOFTWARE\Alyvix\Server";
 const CLOSED_VALUE: &str = "DataFolderClosed";
+
+fn machine_id() -> Option<String> {
+    super::detect::registry_text(r"SOFTWARE\Microsoft\Cryptography", "MachineGuid")
+}
 
 /// Whether the orchestrator has closed the data folders once and given what they hold to the
 /// Administrators.
 pub fn data_folder_closed() -> bool {
-    super::detect::registry_text(SERVER_KEY, CLOSED_VALUE).is_some_and(|value| value == "1")
+    machine_id().is_some_and(|machine| super::detect::registry_text(SERVER_KEY, CLOSED_VALUE).is_some_and(|value| value == machine))
 }
 
 /// Leaves the mark of [`data_folder_closed`].
 pub fn mark_data_folder_closed() -> Result<()> {
-    create_key(SERVER_KEY)?.set_text(SERVER_KEY, CLOSED_VALUE, "1")
+    let machine = machine_id().context("the identifier of this machine (MachineGuid) cannot be read from the registry")?;
+    create_key(SERVER_KEY)?.set_text(SERVER_KEY, CLOSED_VALUE, &machine)
 }
 
 /// A key of `HKLM` opened by this module, closed when dropped.
