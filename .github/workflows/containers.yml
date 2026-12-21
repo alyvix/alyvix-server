@@ -335,6 +335,10 @@ jobs:
         working-directory: alyvix-studio
         run: npx electron --version
 
+      # Studio here and the runner in its container open the page of the site at the same address.
+      - name: The name site is this machine
+        run: echo "127.0.0.1 site" | sudo tee --append /etc/hosts
+      # Only now, after the packages of Studio are installed and built: the license holds a key.
       - name: Get the license of the check
         env:
           LICENSE_BUNDLE: ${{ secrets.ALYVIX_CHECK_LICENSE_BUNDLE }}
@@ -345,9 +349,6 @@ jobs:
           fi
           (umask 0077 && base64 --decode <<< "$LICENSE_BUNDLE" > "$RUNNER_TEMP/license.tar.gz")
           echo "ALYVIX_CHECK_LICENSE_BUNDLE=$RUNNER_TEMP/license.tar.gz" >> "$GITHUB_ENV"
-      # Studio here and the runner in its container open the page of the site at the same address.
-      - name: The name site is this machine
-        run: echo "127.0.0.1 site" | sudo tee --append /etc/hosts
       - name: Start the deployment, prepared as an administrator does
         working-directory: alyvix-server
         run: |

@@ -479,7 +479,8 @@ mkdir "$work/allow-list"
     cd "$work/allow-list"
     echo 'msgpack==1.1.2' > requirements.in
     python3 -m venv allow-list-tools
-    allow-list-tools/bin/python -m pip install pip-tools uv
+    # A fixed version: the license of the check is on this machine while the tool runs.
+    allow-list-tools/bin/python -m pip install uv==0.14.0
     allow-list-tools/bin/uv pip compile --python-version 3.12 requirements.in -o requirements.txt
     allow-list-tools/bin/uv pip compile --generate-hashes --python-version 3.12 requirements.txt -o allow-list.txt
 )
