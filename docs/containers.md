@@ -489,16 +489,19 @@ flowchart LR
     end
     apps["Applications under test,<br/>the database if not blocked"]
     blocked["runnerBlockedRanges<br/>default 169.254.0.0/16, fd00:ec2::/32"]
-    runners -->|"TCP 7444"| server
+    runners -->|"TCP 7444, Service release-server-runners"| server
     runners -->|"port 53"| dns
     runners -->|"any other address"| apps
     runners -. "refused by the NetworkPolicy" .-> blocked
-    other -->|"TCP 8443 only"| server
-    other -. "refused: 7444 and every port of a runner" .-> runners
+    other -->|"TCP 8443, Service release-server"| server
+    other -. "refused: TCP 7444" .-> server
+    other -. "refused: every port" .-> runners
 ```
 
 _The Helm chart, with `networkPolicy.enabled` (the default). The server takes HTTPS from
-anywhere and the runner endpoint only from the runner pods of the release; its own traffic out
+anywhere and the runner endpoint only from the runner pods of the release. The runner endpoint
+has a Service of its own, always `ClusterIP`, so a `LoadBalancer` or a `NodePort` for HTTPS
+(`server.service.type`) does not publish it outside the cluster. The server's own traffic out
 (database, NATS, OpenTelemetry, identity provider) is not limited. A runner pod takes nothing
 in, and goes out to DNS, to the runner endpoint and to every address but the blocked ranges.
 The check of the workflow tries, from a pod that is not a runner, that HTTPS answers and the
@@ -705,6 +708,7 @@ tried.
 | Docker secrets other than a file of the host (Swarm, external secrets) | **Not tried** |
 | The Helm chart in a cluster of one node made with kind, with the commands of the wiki: password Secret `0400` with no `fsGroup`, the init container that copies `mapping.json` and the key, `--license-request` and `--import-license` in the server pod, the runner with the filter on the node enrols, connects and runs a test case with the browser | Tried |
 | The NetworkPolicies of the chart in kind: a pod that is not a runner reaches HTTPS of the server, and not its runner endpoint (through the Service and at the address of the pod) | Tried |
+| The Service of HTTPS has port 8443 only; the runner endpoint has a `ClusterIP` Service of its own, which the runners dial | Tried |
 | The egress rules of the runner pods: the blocked ranges are refused | **Not tried**: a cluster of kind has no metadata service; the runner reaches its server and the page of the test case through these rules |
 | The Helm chart in other distributions of Kubernetes, with other storage classes or more than one node | **Not tried** |
 | The sandbox of the browser in a runner pod under the AppArmor profile of the container runtime of a node with `kernel.apparmor_restrict_unprivileged_userns = 1` | **Not tried**: the pods of kind run without AppArmor, so the check sets the kernel setting to 0 |

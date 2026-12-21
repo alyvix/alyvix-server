@@ -307,10 +307,16 @@ kubectl --namespace alyvix rollout status deployment/site --timeout 300s
 # The NetworkPolicies of the chart, from the site pod, which is not a runner. kind (v0.24 and
 # later) enforces NetworkPolicies with kube-network-policies, next to its network plugin kindnet.
 site_connects() { kubectl --namespace alyvix exec deployment/site -- python3 -I -c "$connect_probe" "$1" "$2"; }
+# The Service of HTTPS has no runner endpoint; that one has a ClusterIP Service of its own.
+services=$(kubectl --namespace alyvix get service alyvix-server alyvix-server-runners \
+    --output jsonpath='{range .items[*]}{.metadata.name} {.spec.type} {.spec.ports[*].port};{end}')
+[ "$services" = "alyvix-server ClusterIP 8443;alyvix-server-runners ClusterIP 7444;" ] ||
+    fail "the Services of the server are \"$services\", not alyvix-server with 8443 only and alyvix-server-runners (ClusterIP) with 7444 only"
+ok "the runner endpoint has a ClusterIP Service of its own; the Service of HTTPS has port 8443 only"
 site_connects alyvix-server 8443 || fail "a pod that is not a runner cannot open a connection to alyvix-server:8443, so the probe below would prove nothing"
 server_address=$(kubectl --namespace alyvix get pod -l app.kubernetes.io/instance=alyvix,app.kubernetes.io/component=server \
     --output jsonpath='{.items[0].status.podIP}')
-for target in alyvix-server "$server_address"; do
+for target in alyvix-server-runners "$server_address"; do
     reached=0
     site_connects "$target" 7444 || reached=$?
     [ "$reached" = 3 ] ||

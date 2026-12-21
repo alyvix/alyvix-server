@@ -366,7 +366,9 @@ are `runner.resources` (by default 4 GiB of memory and 4 CPUs); its number of pr
 
 It makes one server Deployment with one replica (strategy `Recreate`), its two volumes, a Service
 `<release>-server` (`<release>-alyvix-server` when the name of the release does not contain
-`alyvix`) with port 8443 (HTTPS) and port 7444 (runners), and one Deployment with one
+`alyvix`) with port 8443 (HTTPS) of the type `server.service.type`, a Service
+`<release>-server-runners` with port 7444 (runners) that is always `ClusterIP`, so it never
+leaves the cluster, and one Deployment with one
 replica and one volume for **each runner** of the list `runners`. PostgreSQL is not part of the
 chart: bring your own, with TLS and a certificate that names `server.database.host`.
 

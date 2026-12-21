@@ -81,7 +81,7 @@ spec:
               drop: [ALL]
           env:
             - name: ALYVIX_RUNNER_ORCHESTRATOR
-              value: {{ printf "%s-server:7444" $fullname | quote }}
+              value: {{ printf "%s-server-runners:7444" $fullname | quote }}
           {{- with $runner.resources }}
           resources:
             {{- toYaml . | nindent 12 }}

@@ -19,7 +19,10 @@ other storage classes and more than one node are not tried.
 - One server Deployment with **one replica** and the strategy `Recreate`: two orchestrators must
   never use the same volumes, not even for a moment during an update. Its two volumes are
   `/etc/alyvix` (configuration) and `/var/lib/alyvix` (state).
-- One Service for the server, with port 8443 (HTTPS) and port 7444 (the runner endpoint).
+- Two Services for the server: `<fullname>-server` with port 8443 (HTTPS), of the type
+  `server.service.type`, and `<fullname>-server-runners` with port 7444 (the runner endpoint),
+  always `ClusterIP`, so that a `LoadBalancer` or a `NodePort` for HTTPS never publishes the
+  runner endpoint.
 - For **each entry of `runners`**: one Deployment with **one replica** and its own volume.
 - Two NetworkPolicies, unless `networkPolicy.enabled` is `false` (see "The network" below).
 
