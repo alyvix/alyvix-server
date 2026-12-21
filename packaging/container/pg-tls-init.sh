@@ -16,11 +16,13 @@ fi
 chmod 0600 /pgtls/server.key
 chown 999:999 /pgtls/server.key /pgtls/server.crt
 cat > /pgtls/pg_hba.conf <<'HBA'
-# The socket inside the database container, for its own start scripts.
-local     all  all                 trust
-# The networks of the database container (the Compose network), with TLS only.
-hostssl   all  all  samenet        scram-sha-256
-hostnossl all  all  0.0.0.0/0      reject
-hostnossl all  all  ::/0           reject
+# The socket inside the database container, for its own start scripts and for an administrator
+# with `docker compose exec postgres psql`.
+local     all                     all     trust
+# The network of the database container, with TLS only: the role of the server, to its database
+# and to postgres, where the orchestrator looks whether its database exists. Nobody else.
+hostssl   alyvix_server,postgres  alyvix  samenet    scram-sha-256
+hostnossl all                     all     0.0.0.0/0  reject
+hostnossl all                     all     ::/0       reject
 HBA
 chmod 0644 /pgtls/pg_hba.conf /pgtls/root.crt

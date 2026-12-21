@@ -30,8 +30,9 @@ services:
       pg-tls-init:
         condition: service_completed_successfully
     environment:
-      POSTGRES_USER: alyvix
-      # The official image reads the file as root at its start.
+      # The official image reads the file as root at its start, and makes a new cluster only with
+      # a password. pg-init-role.sh gives it to the role alyvix of the server, which is no
+      # superuser, and takes it away from the bootstrap superuser postgres.
       POSTGRES_PASSWORD_FILE: /run/secrets/alyvix_db_password
     secrets:
       - alyvix_db_password
@@ -49,8 +50,12 @@ services:
     volumes:
       - pgtls:/pgtls:ro
       - pgdata:/var/lib/postgresql
+      # Run once, when the volume pgdata is new.
+      - ./pg-init-role.sh:/docker-entrypoint-initdb.d/alyvix-role.sh:ro
     healthcheck:
-      test: [CMD, pg_isready, --username, alyvix]
+      # Over TCP: while the image makes a new cluster, its server listens on the socket only.
+      # A refusal of the access file still counts as an answer.
+      test: [CMD, pg_isready, --host, 127.0.0.1, --username, alyvix]
       interval: 2s
       retries: 60
 

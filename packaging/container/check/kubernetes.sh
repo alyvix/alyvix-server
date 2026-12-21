@@ -115,11 +115,13 @@ kubectl create namespace alyvix
 mkdir pgtls
 docker run --rm --network none --hostname postgres --user "$(id -u):$(id -g)" --volume "$work/pgtls:/pgtls" \
     --entrypoint /usr/lib/alyvix/server/alyvix-server "$server_image" --db-tls-init /pgtls > /dev/null
-# The server pod is not in the network of the database pod: TLS from any address.
-printf '%s\n' 'local     all  all                 trust' 'hostssl   all  all  all            scram-sha-256' \
-    'hostnossl all  all  0.0.0.0/0      reject' 'hostnossl all  all  ::/0           reject' > pgtls/pg_hba.conf
+# The server pod is not in the network of the database pod: TLS from any address, for the role of
+# the server only. The role and its database are made by pg-init-role.sh, as in Compose.
+printf '%s\n' 'local     all                     all     trust' 'hostssl   alyvix_server,postgres  alyvix  all        scram-sha-256' \
+    'hostnossl all                     all     0.0.0.0/0  reject' 'hostnossl all                     all     ::/0       reject' > pgtls/pg_hba.conf
 kubectl --namespace alyvix create secret generic postgres-tls \
     --from-file=server.crt=pgtls/server.crt --from-file=server.key=pgtls/server.key --from-file=pg_hba.conf=pgtls/pg_hba.conf
+kubectl --namespace alyvix create configmap postgres-init --from-file=alyvix-role.sh="$here/pg-init-role.sh"
 (umask 0077 && random > db-password)
 cp pgtls/root.crt root.crt
 kubectl --namespace alyvix create secret generic alyvix-db --from-file=password=./db-password
@@ -159,14 +161,13 @@ spec:
           image: postgres:18.7
           args: [-c, ssl=on, -c, ssl_cert_file=/pgtls/server.crt, -c, ssl_key_file=/pgtls/server.key, -c, hba_file=/pgtls/pg_hba.conf]
           env:
-            - name: POSTGRES_USER
-              value: alyvix
             # The official image reads the file as root at its start.
             - name: POSTGRES_PASSWORD_FILE
               value: /db/password
+          # Over TCP: while the image makes a new cluster, its server listens on the socket only.
           readinessProbe:
             exec:
-              command: [pg_isready, --username, alyvix]
+              command: [pg_isready, --host, 127.0.0.1, --username, alyvix]
             periodSeconds: 2
           volumeMounts:
             - name: pgtls
@@ -177,6 +178,9 @@ spec:
               readOnly: true
             - name: data
               mountPath: /var/lib/postgresql
+            - name: init
+              mountPath: /docker-entrypoint-initdb.d
+              readOnly: true
       volumes:
         - name: pgtls
           secret:
@@ -188,9 +192,16 @@ spec:
             defaultMode: 0440
         - name: data
           emptyDir: {}
+        - name: init
+          configMap:
+            name: postgres-init
 YAML
 kubectl --namespace alyvix rollout status deployment/postgres --timeout 300s
 ok "PostgreSQL 18 runs with TLS"
+role=$(kubectl --namespace alyvix exec deployment/postgres -- psql --username postgres --dbname postgres --no-psqlrc --tuples-only \
+    --no-align --field-separator ' ' --command "SELECT rolsuper, rolcreatedb FROM pg_roles WHERE rolname = 'alyvix'")
+[ "$role" = "f f" ] || fail "the role alyvix of the server is a superuser or creates databases (superuser, create databases): $role"
+ok "the chart is checked with a role of the server that is no superuser"
 
 # --- 3. The chart without runners (step 1 of the wiki) -------------------------------------
 

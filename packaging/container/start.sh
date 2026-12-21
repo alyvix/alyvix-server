@@ -81,6 +81,13 @@ ENV
 
 echo "== starting PostgreSQL"
 compose up --detach --wait --wait-timeout 180 postgres
+# A database made by an earlier compose.yaml has the role of the server as its superuser. The
+# question goes over the socket inside the container, which trusts its own users.
+superuser=$(compose exec -T postgres psql --username alyvix --dbname postgres --no-psqlrc --tuples-only --no-align \
+    --command "SELECT rolsuper FROM pg_roles WHERE rolname = 'alyvix'" < /dev/null) ||
+    fail "PostgreSQL could not be asked whether the role alyvix is a superuser. See why with: cd $here && docker compose logs postgres"
+[ "$superuser" = f ] ||
+    fail "The database was made by an earlier compose.yaml, in which the role alyvix of the server is the superuser of PostgreSQL. Move the data to a database of the current files, as docs/containers.md says in \"A database made by an earlier compose.yaml\" (the runs and the settings are kept), then run this script again."
 
 echo "== putting mapping.json and the key of the signed tokens into the configuration volume"
 seed=$(mktemp -d)

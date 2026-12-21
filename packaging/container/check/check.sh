@@ -5,8 +5,9 @@
 # End-to-end check of the container deployment (compose.yaml with check/compose.check.yaml and
 # check/compose.nats.yaml):
 #
-#  1. PostgreSQL with TLS and the server start; the server runs as compose.yaml says (users,
-#     capabilities, files).
+#  1. PostgreSQL with TLS and the server start; the role of the server is no superuser and owns
+#     its database, and the superuser cannot log in over the network; the server runs as
+#     compose.yaml says (users, capabilities, files).
 #  2. An administrator creates a tenant, its OpenTelemetry channel, its NATS channel, a secret, a
 #     test case and a runner in the API, and gives the enrolment token to the runner container.
 #     The allow list of the Python packages of the tenant is sent and read back in the text
@@ -185,6 +186,20 @@ make_nats_files
 
 log "database"
 start_database
+# The role of the server, asked as the superuser on the socket inside the database container.
+role=$(compose exec -T postgres psql --username postgres --dbname postgres --no-psqlrc --tuples-only --no-align --field-separator ' ' \
+    --command "SELECT r.rolsuper, r.rolcreatedb, r.rolcreaterole, pg_get_userbyid(d.datdba) FROM pg_roles r, pg_database d
+               WHERE r.rolname = 'alyvix' AND d.datname = 'alyvix_server'" < /dev/null) || fail "PostgreSQL could not be asked about the role alyvix"
+[ "$role" = "f f f alyvix" ] ||
+    fail "the role alyvix must not be a superuser nor create databases or roles, and must own alyvix_server (superuser, create databases, create roles, owner): $role"
+ok "the role alyvix of the server is no superuser, creates no database and no role, and owns alyvix_server"
+if compose exec -T postgres psql 'host=postgres dbname=postgres user=postgres sslmode=require' --no-password --command 'SELECT 1' \
+    < /dev/null > "$work/superuser" 2>&1; then
+    fail "the superuser postgres logged in over the network"
+fi
+grep --quiet --fixed-strings 'no pg_hba.conf entry' "$work/superuser" ||
+    fail "the superuser postgres was refused over the network, but not by the access file: $(cat "$work/superuser")"
+ok "the access file refuses the superuser postgres over the network"
 
 log "server"
 start_server

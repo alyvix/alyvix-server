@@ -125,7 +125,9 @@ Windows folder shared with Docker Desktop does not keep. That is why there is no
    with mode `0400`.
 3. It writes `.env` next to `compose.yaml`, so every `docker compose` command run in that folder
    finds the same files and images.
-4. It starts PostgreSQL, puts `mapping.json` and the key into the configuration volume with a
+4. It starts PostgreSQL, and stops when the database was made by an earlier `compose.yaml`
+   (see [A database made by an earlier compose.yaml](#a-database-made-by-an-earlier-composeyaml)).
+   It puts `mapping.json` and the key into the configuration volume with a
    one-time container, starts (or replaces) the server container and waits for HTTPS on
    `127.0.0.1:8443`. A replaced container keeps its license: the host name and the volumes stay.
 5. It copies the certificate of the internal authority into `authority.crt`.
@@ -185,7 +187,40 @@ lines are mounts._
 
 The service `pg-tls-init` runs once before PostgreSQL: it makes the certificates of the database
 with `alyvix-server --db-tls-init`, under the host name `postgres`, and an access file that allows
-TLS connections only (`hostssl ... scram-sha-256`, `hostnossl ... reject`).
+over the network only the role `alyvix`, only to the databases `alyvix_server` and `postgres`, and
+only with TLS (`hostssl alyvix_server,postgres alyvix ... scram-sha-256`, `hostnossl ... reject`).
+
+When the volume `pgdata` is new, the image of PostgreSQL makes the cluster with its bootstrap
+superuser `postgres` and runs
+[packaging/container/pg-init-role.sh](../packaging/container/pg-init-role.sh): the role `alyvix`
+of the server logs in with the password of `DB_PASSWORD_FILE`, is no superuser, creates no
+database and no role, and owns the database `alyvix_server`. The superuser then loses its
+password: it logs in only on the socket inside the database container
+(`docker compose exec postgres psql --username postgres`). The password goes to `psql` through
+its environment, never on a command line or into a log.
+
+### A database made by an earlier compose.yaml
+
+Earlier versions of `compose.yaml` made the role `alyvix` the superuser of PostgreSQL, and a
+volume `pgdata` keeps its cluster. `start.sh` stops with a message when it finds such a
+database. Move the data into a database made by the current files, in `packaging/container`:
+
+```bash
+docker compose stop runner server
+# Every run and setting of the server, without owners: the restore makes them the role's.
+docker compose exec -T postgres pg_dump --username alyvix --format custom --no-owner --no-acl alyvix_server > alyvix_server.dump
+docker compose down
+docker volume rm alyvix_pgdata alyvix_pgtls
+docker compose up --detach --wait postgres
+docker compose exec -T postgres pg_restore --username alyvix --dbname alyvix_server --no-owner --no-acl < alyvix_server.dump
+sudo ./start.sh
+```
+
+`pg_restore` names each statement it could not apply. When it names one, do not run `start.sh`
+on the incomplete database: keep `alyvix_server.dump`, which holds every run, and send the
+message of `pg_restore` to the support of Alyvix. The dump holds the data of the server in clear
+(no secret: those are in the state volume): delete it once the server runs. The volumes of the server and of the runner are not
+touched.
 
 ## Building the images
 
@@ -252,7 +287,7 @@ keys are described in [docs/alpha.md](alpha.md#on-the-machine-of-the-runner).
 
 | Variable | File | Owner and mode on the host |
 | --- | --- | --- |
-| `DB_PASSWORD_FILE` | The password of the database user `alyvix`. PostgreSQL takes it at its first start, the orchestrator at every start | root, `0600` or `0400`: the orchestrator refuses any other |
+| `DB_PASSWORD_FILE` | The password of the database role `alyvix`, which is no superuser. PostgreSQL takes it when it makes its cluster, the orchestrator at every start | root, `0600` or `0400`: the orchestrator refuses any other |
 | `AUTHORITY_FILE` | The certificate of the internal authority of the server. Not a secret, but nobody may change it | readable by user 10001 |
 | `RUNNER_TOKEN_FILE` | The one-time enrolment token of the runner | user 10001, `0400` |
 
@@ -595,6 +630,8 @@ tried.
 | The wheel of the workflow "Wheels" of `alyvix/alyvix` (manylinux) in the runner image | **Not tried**: the workflow builds the wheel on Ubuntu 24.04 |
 | `BROWSERS` other than `chromium`, and `EXTRA_PYTHON_PACKAGES` | **Not tried** |
 | PostgreSQL 18 with TLS only; the server connects to it with `password_file` | Tried |
+| The role `alyvix` of the server is no superuser, creates no database and no role, and owns `alyvix_server`; the superuser `postgres` is refused over the network by the access file | Tried (in the cluster of kind too: the role is no superuser) |
+| `start.sh` on a database made by an earlier `compose.yaml` stops with the steps of [A database made by an earlier compose.yaml](#a-database-made-by-an-earlier-composeyaml), and those steps | **Not tried** |
 | The orchestrator runs as root, the web server as `alyvix-web` with no capability | Tried |
 | The server container: every capability dropped but six, `no-new-privileges`, its own process namespace | Tried |
 | The password file is root's with mode `0600`; `config.json` holds no password | Tried |

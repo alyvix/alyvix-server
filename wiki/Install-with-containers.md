@@ -175,7 +175,7 @@ Compose mounts three files of the host as secrets. You name them with variables:
 
 | Variable | Content | Owner and mode on the host |
 | --- | --- | --- |
-| `DB_PASSWORD_FILE` | The password of the database user `alyvix`. PostgreSQL takes it at its first start, the orchestrator at every start | root, no right for the group and the others (`0600` or `0400`): the orchestrator refuses any other |
+| `DB_PASSWORD_FILE` | The password of the database role `alyvix`, which is no superuser. PostgreSQL takes it when it makes its cluster, the orchestrator at every start | root, no right for the group and the others (`0600` or `0400`): the orchestrator refuses any other |
 | `AUTHORITY_FILE` | The certificate of the internal authority of the server, for the runner | readable by user 10001; nobody else may change it |
 | `RUNNER_TOKEN_FILE` | The one-time enrolment token of the runner | user 10001, `0400` |
 
@@ -202,7 +202,10 @@ of the repository.
 
 2. **The database.** `docker compose up --detach --wait postgres`. The service `pg-tls-init` runs
    once before it and makes the certificates of PostgreSQL for the host name `postgres`, with an
-   access file that accepts TLS only.
+   access file that accepts only the role `alyvix`, only over TLS. At its first start PostgreSQL
+   makes the role `alyvix` with the password of `DB_PASSWORD_FILE` (no superuser, see
+   [Database](Database#the-role)) and its database `alyvix_server`; its own superuser `postgres`
+   has no password and logs in only inside the container.
 3. **The token key and the role mapping.** Make `certs/jwt/public.pem` and `mapping.json` as in
    [APIs and sign-in](APIs-and-sign-in#make-your-own-administrator-token), in a folder
    `seed/etc/alyvix/`, and copy them into the configuration volume before the first start of the
@@ -289,6 +292,27 @@ the measures to your monitoring, add a channel:
   network of the runners".
 - **Do not mount `config.json` read-only:** the orchestrator sets its owner and mode at every
   start.
+
+### A database made by an earlier compose.yaml
+
+Earlier versions of `compose.yaml` made the role `alyvix` of the server the superuser of
+PostgreSQL. `start.sh` stops with a message when it finds such a database. Move the data into a
+database made by the current files, in `packaging/container`:
+
+```bash
+docker compose stop runner server
+docker compose exec -T postgres pg_dump --username alyvix --format custom --no-owner --no-acl alyvix_server > alyvix_server.dump
+docker compose down
+docker volume rm alyvix_pgdata alyvix_pgtls
+docker compose up --detach --wait postgres
+docker compose exec -T postgres pg_restore --username alyvix --dbname alyvix_server --no-owner --no-acl < alyvix_server.dump
+sudo ./start.sh
+```
+
+The runs and the settings are kept; the volumes of the server and of the runner are not touched.
+If `pg_restore` names a statement that it could not apply, do not run `start.sh`: keep
+`alyvix_server.dump` and send the message to the support of Alyvix. Delete the dump once the
+server runs: it holds the data of the server in clear.
 
 ### Volumes
 
