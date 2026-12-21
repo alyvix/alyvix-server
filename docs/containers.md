@@ -49,6 +49,7 @@ value:
 | Value | What it chooses | Used by |
 | --- | --- | --- |
 | `SERVER_PACKAGE` | The `.deb` of the server: a file (`*` matches any text, so the default takes the one `.deb` next to `images.env`) or an `https://` address | build |
+| `SERVER_PACKAGE_SHA256` | The SHA-256 checksum of that package. Needed for an `https://` address, checked when given for a file: the build stops when the package does not match (see [Base images and checksums](#base-images-and-checksums)) | build |
 | `RUNTIME_WHEEL` | The wheel of the runtime for Linux x86-64 (`alyvix_alpha-*.whl`) | build |
 | `SERVER_IMAGE`, `RUNNER_IMAGE` | The names and tags of the two images | build, start |
 | `BROWSERS` | The browsers of the runner image: `chromium` (needed), `firefox`, `webkit` | build |
@@ -269,6 +270,31 @@ engine in `BROWSERS`, or change the engine of the test case.
   build: they are not pinned.
 - Both images use the BuildKit syntax (`COPY --chmod`, `RUN --mount`), which `docker build` uses
   by default.
+
+### Base images and checksums
+
+**The server package.** Its executable runs as root in the server image, so `build-images.sh`
+and `build-images.ps1` check it against `SERVER_PACKAGE_SHA256` of `images.env`. The value is
+needed when `SERVER_PACKAGE` is an `https://` address, and checked when it is given for a file.
+The workflow "Linux packages" writes the file `SHA256SUMS` next to the packages (in the artifact
+`alyvix-server-linux-packages`; no release is published yet). Or compute the
+value on a copy you trust: `sha256sum alyvix-server_2.9.1-1_amd64.deb` on Linux,
+`Get-FileHash -Algorithm SHA256 .\alyvix-server_2.9.1-1_amd64.deb` on Windows. When the package
+does not match, the build stops and says so; download the package again, and take the
+checksum again from where the package is published.
+
+**The base images stay tags.** `ubuntu:24.04` (both images), `postgres:18.7` (Compose and the
+check of the chart), `docker/dockerfile:1` (the syntax line of the Dockerfile) and `almalinux:9`
+(the build of the Linux packages) are named by tag, not by digest. A tag moves to the image with
+the latest security updates; a digest would keep the old image, with its known faults, until
+somebody moves it by hand. To pin them, for a build that must be the same every time, write the
+digest after the tag, and change it when the tag moves:
+
+```bash
+docker pull ubuntu:24.04 && docker image inspect --format '{{index .RepoDigests 0}}' ubuntu:24.04
+# ubuntu@sha256:<64 hexadecimal digits>: write FROM ubuntu:24.04@sha256:<...> in the Dockerfile,
+# and image: postgres:18.7@sha256:<...> in compose.yaml, the same way.
+```
 
 ## Configuration
 
@@ -670,7 +696,8 @@ tried.
 | `start.sh` puts `mapping.json` and the key into the configuration volume: a token signed with that key is accepted | Tried |
 | `start.sh` run again with the token in its file starts the runner, which enrols and connects | Tried |
 | `build-images.ps1` on Windows with Docker Desktop | **Not tried** |
-| `SERVER_PACKAGE` as an `https://` address | **Not tried**: no release is published yet |
+| `SERVER_PACKAGE` as an `https://` address | **Not tried**: no release is published yet (an address without `SERVER_PACKAGE_SHA256` is refused before any download: tried) |
+| `SERVER_PACKAGE_SHA256`: a package with a wrong checksum is refused, the right checksum builds | Tried with `build-images.sh`; `build-images.ps1` **not tried** |
 | The `.deb` of the workflow "Linux packages" (built on Enterprise Linux 9) in the images | **Not tried**: the workflow packs the executable it built on Ubuntu 24.04 |
 | The wheel of the workflow "Wheels" of `alyvix/alyvix` (manylinux) in the runner image | **Not tried**: the workflow builds the wheel on Ubuntu 24.04 |
 | `BROWSERS` other than `chromium`, and `EXTRA_PYTHON_PACKAGES` | **Not tried** |

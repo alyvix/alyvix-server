@@ -20,7 +20,7 @@ name: Linux packages
 
 on:
   push:
-    branches: [main]
+    branches: [main, "ci/packages**"]
   workflow_dispatch:
 
 permissions:
@@ -143,6 +143,8 @@ jobs:
               --packager "$packager" --target "$GITHUB_WORKSPACE/checks/upgrade/"
           done
           cp packaging/linux/check/package.sh packaging/linux/check/services.sh "$GITHUB_WORKSPACE/checks/"
+          # The checksums that SERVER_PACKAGE_SHA256 of packaging/container/images.env takes.
+          (cd "$GITHUB_WORKSPACE/packages" && sha256sum -- *.deb *.rpm > SHA256SUMS && cat SHA256SUMS)
           ls -lR "$GITHUB_WORKSPACE/packages" "$GITHUB_WORKSPACE/checks"
       - name: Keep the packages
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

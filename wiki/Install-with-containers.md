@@ -40,7 +40,9 @@ You need Docker with Compose on a Linux host, `curl`, and a copy of the folder
    `jwt-public.pem`, the public key that checks the signed tokens. How:
    [APIs and sign-in](APIs-and-sign-in#make-your-own-administrator-token). Without them every
    request gets 401.
-3. **Read `images.env`** and change what you need: the names of the images, the browsers of the
+3. **Read `images.env`** and change what you need: the checksum of the server package
+   (`SERVER_PACKAGE_SHA256`, needed when `SERVER_PACKAGE` is an `https://` address; the value is
+   in the file `SHA256SUMS` next to the package), the names of the images, the browsers of the
    runner (`chromium`, `firefox`, `webkit`), more Python packages, the memory of the runner
    (`RUNNER_MEMORY`, default `4g`: about 1 GiB for each slot), the folder of the host files
    (default `/srv/alyvix`). Every value has a comment. The defaults work as they are.

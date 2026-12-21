@@ -11,8 +11,11 @@ fail() {
 }
 
 # Every key of images.env, each set as a shell variable of the same name.
-IMAGES_ENV_KEYS=(SERVER_PACKAGE RUNTIME_WHEEL SERVER_IMAGE RUNNER_IMAGE BROWSERS EXTRA_PYTHON_PACKAGES
-    HOST_FILES_DIR MAPPING_FILE JWT_PUBLIC_KEY_FILE RUNNER_MEMORY)
+IMAGES_ENV_KEYS=(SERVER_PACKAGE SERVER_PACKAGE_SHA256 RUNTIME_WHEEL SERVER_IMAGE RUNNER_IMAGE BROWSERS
+    EXTRA_PYTHON_PACKAGES HOST_FILES_DIR MAPPING_FILE JWT_PUBLIC_KEY_FILE RUNNER_MEMORY)
+
+# Where an administrator finds the checksum of the server package.
+SHA256_HELP='Take it from the file SHA256SUMS published next to the package, or compute it on a copy you trust with: sha256sum FILE (Linux) or Get-FileHash -Algorithm SHA256 FILE (Windows).'
 
 # Letters, digits and . _ / + -; "*" and "?" too where a value may match many files.
 PATH_PATTERN='^[A-Za-z0-9._/+-]+$'
@@ -35,7 +38,7 @@ read_images_env() {
         number=$((number + 1))
         line=${line%$'\r'}
         [[ "$line" =~ ^[[:space:]]*(#|$) ]] && continue
-        [[ "$line" =~ ^([A-Z_]+)=(.*)$ ]] ||
+        [[ "$line" =~ ^([A-Z][A-Z0-9_]*)=(.*)$ ]] ||
             fail "$file, line $number: write KEY=VALUE, with no spaces around \"=\"."
         key=${BASH_REMATCH[1]}
         value=${BASH_REMATCH[2]}
@@ -56,6 +59,10 @@ read_images_env() {
         [[ "$SERVER_PACKAGE" =~ $GLOB_PATTERN ]] ||
             fail "SERVER_PACKAGE in $file must name the .deb of the server, with letters, digits, . _ / + - * ? only."
     fi
+    [[ "$SERVER_PACKAGE_SHA256" =~ ^([0-9A-Fa-f]{64})?$ ]] ||
+        fail "SERVER_PACKAGE_SHA256 in $file must be empty or the SHA-256 checksum of the server package: 64 hexadecimal digits. $SHA256_HELP"
+    [[ "$SERVER_PACKAGE" != https://* || -n "$SERVER_PACKAGE_SHA256" ]] ||
+        fail "SERVER_PACKAGE in $file is an https:// address, so SERVER_PACKAGE_SHA256 must hold the SHA-256 checksum of that package. $SHA256_HELP"
     [[ "$RUNTIME_WHEEL" =~ $GLOB_PATTERN ]] ||
         fail "RUNTIME_WHEEL in $file must name the wheel of the runtime, with letters, digits, . _ / + - * ? only."
     for key in SERVER_IMAGE RUNNER_IMAGE; do
