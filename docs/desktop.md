@@ -10,7 +10,7 @@ task. This chapter describes `src/jobs/desktop.rs` and the `src/desktop/` module
 | Desktop watcher | `src/jobs/desktop.rs` (`spawn_watcher`) | Lists the OS desktop sessions every 2 s and publishes them on a watch channel (`DesktopView`) for the monitor, the supervisor and the keeper. |
 | Session keeper | `src/jobs/desktop.rs` (`DesktopKeeper`) | Every 5 s reads the licensed sessions, keeps the logon tasks and one keeper task per session. |
 | Keeper task | `src/jobs/desktop.rs` (`keep_desktop`) | Connects, reconnects or logs off the desktop of one session. |
-| OS sessions | `src/desktop/wts.rs`, `src/desktop/xrdp.rs` | List and logoff: WTS on Windows, the xrdp socket table on Linux. |
+| OS sessions | `src/desktop/wts.rs`, `src/desktop/xrdp.rs` | List and logoff: WTS on Windows, the xrdp sockets on Linux. |
 | RDP client | `src/desktop/rdp.rs` | Headless IronRDP connection on its own thread. |
 | Logon task | `src/desktop/logon_task/` | Task Scheduler (Windows) or XDG autostart (Linux). |
 
@@ -105,9 +105,16 @@ empty or `.` domain in the database matches a local account. Linux matches the u
 logoff is finished. Session 0 (the services) is never logged off. Every WTS buffer is released by
 a guard (`WtsMemory`), also on the error paths.
 
-**Linux (xrdp).** xrdp creates a Unix socket `<sockdir>/<uid>/xrdp_display_<n>` per session. In
-`/proc/net/unix` it appears once as listening and once more for each attached client: one
-connected row means active, only listening rows mean disconnected. The session id is the pid of
+**Linux (xrdp).** xrdp creates a Unix socket `<sockdir>/<uid>/xrdp_display_<n>` per session. The
+kernel has it once as listening and once more for each attached client: one connected socket
+means active, only a listening one means disconnected. The sockets are asked to the kernel over
+netlink (`sock_diag`, answered by its module `unix_diag`), not read from the text table
+`/proc/net/unix`: that table prints the name of a socket as it is, line breaks included, so any
+account could add there a row that shows the desktop of another account as connected. A socket
+counts for a display only when the file at its path is a socket that belongs to the account of
+the session or to root, and is the very file that the kernel says the socket is bound to: so
+neither a socket in a folder named after another account, nor a name that leads to the file of
+another account through a link, shows a session. The session id is the pid of
 `xrdp-sesexec`, found in `/proc` as the parent of the X server of that display. Logoff sends
 SIGTERM to that process (after checking its name), which ends the desktop like a logout, and waits
 up to 5 seconds. The service must run as root to signal it.

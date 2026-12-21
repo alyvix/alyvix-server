@@ -98,7 +98,10 @@ What you must provide:
   Remote Desktop Session Host role and its client access licenses from Microsoft. The server does
   not set any of this up.
 - **Linux:** xrdp **0.10 or later** (the server reads the sessions through the `xrdp-sesexec`
-  processes and their `xrdp_display_<n>` sockets), with the `xrdp` program in `/usr/sbin` or
+  processes and their `xrdp_display_<n>` sockets, which it asks to the kernel: the kernel module
+  `unix_diag` must be available, as it is on the supported distributions, and the socket folder
+  of xrdp must be on `tmpfs` (as `/run`, its usual place, is), ext4 or XFS), with the `xrdp`
+  program in `/usr/sbin` or
   `/usr/local/sbin`, listening on port 3389 of the loopback address. A desktop environment that
   starts the XDG autostart entries of the user (`~/.config/autostart`). Each agent account needs a
   home folder.

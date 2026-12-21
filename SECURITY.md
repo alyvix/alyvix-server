@@ -1070,12 +1070,6 @@ volume is protected and backed up like the master key it holds.
   file that has a second name inside the folder (a hard link), but Windows lets an account make
   such a name only for a file that it can already write, so the reset reaches nothing that the
   account could not change itself.
-- **The state of an xrdp desktop can be forged by a local account (Linux).** Whether a desktop
-  is connected is read from the socket table of the kernel, which prints the path of a socket
-  as it is, line breaks included. An account of the machine can so add a row that shows the
-  desktop of another account as connected while it is not, and the orchestrator then does not
-  connect to that desktop again. It cannot show a desktop that does not exist: the socket of
-  a desktop must belong to its account.
 - **The code folders are only reported.** A program folder or a `python_home` that others can
   change is an error in the log of the orchestrator, not a refused start; only
   `--install-service` refuses. What the folders hold is not read at the start.

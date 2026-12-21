@@ -154,6 +154,11 @@ if sudo grep --quiet '"password"' /etc/alyvix/config.json; then
     fail "config.json still holds the password in clear text"
 fi
 ok "the orchestrator replaced the password with encrypted_password"
+# The orchestrator asks the kernel for the sockets of the desktops every 2 seconds, inside its unit.
+if sudo journalctl --unit alyvix-orchestrator --no-pager | grep --quiet "Unable to list the desktop sessions"; then
+    fail "the orchestrator cannot list the desktop sessions"
+fi
+ok "the orchestrator lists the desktop sessions"
 
 # --- 2. Upgrade -----------------------------------------------------------------------------
 
