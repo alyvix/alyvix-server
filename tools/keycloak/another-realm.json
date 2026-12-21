@@ -1,0 +1,56 @@
+{
+  "realm": "another-realm",
+  "enabled": true,
+  "accessTokenLifespan": 10,
+  "roles": {
+    "realm": [{ "name": "alyvix-admin" }]
+  },
+  "groups": [{ "name": "service-check" }],
+  "users": [
+    {
+      "username": "ada",
+      "enabled": true,
+      "emailVerified": true,
+      "email": "ada@check.invalid",
+      "firstName": "Ada",
+      "lastName": "Administrator",
+      "realmRoles": ["alyvix-admin"],
+      "groups": ["/service-check"]
+    }
+  ],
+  "clients": [
+    {
+      "clientId": "alyvix-studio",
+      "publicClient": true,
+      "standardFlowEnabled": false,
+      "directAccessGrantsEnabled": true,
+      "protocolMappers": [
+        {
+          "name": "roles of the realm",
+          "protocol": "openid-connect",
+          "protocolMapper": "oidc-usermodel-realm-role-mapper",
+          "config": {
+            "claim.name": "alyvix_roles",
+            "jsonType.label": "String",
+            "multivalued": "true",
+            "id.token.claim": "true",
+            "access.token.claim": "false",
+            "userinfo.token.claim": "false"
+          }
+        },
+        {
+          "name": "groups",
+          "protocol": "openid-connect",
+          "protocolMapper": "oidc-group-membership-mapper",
+          "config": {
+            "claim.name": "alyvix_tenants",
+            "full.path": "false",
+            "id.token.claim": "true",
+            "access.token.claim": "false",
+            "userinfo.token.claim": "false"
+          }
+        }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,109 @@
+{
+  "realm": "alyvix-check",
+  "enabled": true,
+  "accessTokenLifespan": 10,
+  "roles": {
+    "realm": [{ "name": "alyvix-admin" }, { "name": "alyvix-viewer" }]
+  },
+  "groups": [{ "name": "service-check" }, { "name": "elsewhere" }],
+  "users": [
+    {
+      "username": "ada",
+      "enabled": true,
+      "emailVerified": true,
+      "email": "ada@check.invalid",
+      "firstName": "Ada",
+      "lastName": "Administrator",
+      "realmRoles": ["alyvix-admin"],
+      "groups": ["/service-check"]
+    },
+    {
+      "username": "vera",
+      "enabled": true,
+      "emailVerified": true,
+      "email": "vera@check.invalid",
+      "firstName": "Vera",
+      "lastName": "Viewer",
+      "realmRoles": ["alyvix-viewer"],
+      "groups": ["/service-check"]
+    },
+    {
+      "username": "otto",
+      "enabled": true,
+      "emailVerified": true,
+      "email": "otto@check.invalid",
+      "firstName": "Otto",
+      "lastName": "Elsewhere",
+      "realmRoles": ["alyvix-admin"],
+      "groups": ["/elsewhere"]
+    }
+  ],
+  "clients": [
+    {
+      "clientId": "alyvix-studio",
+      "publicClient": true,
+      "standardFlowEnabled": false,
+      "directAccessGrantsEnabled": true,
+      "protocolMappers": [
+        {
+          "name": "roles of the realm",
+          "protocol": "openid-connect",
+          "protocolMapper": "oidc-usermodel-realm-role-mapper",
+          "config": {
+            "claim.name": "alyvix_roles",
+            "jsonType.label": "String",
+            "multivalued": "true",
+            "id.token.claim": "true",
+            "access.token.claim": "false",
+            "userinfo.token.claim": "false"
+          }
+        },
+        {
+          "name": "groups",
+          "protocol": "openid-connect",
+          "protocolMapper": "oidc-group-membership-mapper",
+          "config": {
+            "claim.name": "alyvix_tenants",
+            "full.path": "false",
+            "id.token.claim": "true",
+            "access.token.claim": "false",
+            "userinfo.token.claim": "false"
+          }
+        }
+      ]
+    },
+    {
+      "clientId": "another-application",
+      "publicClient": true,
+      "standardFlowEnabled": false,
+      "directAccessGrantsEnabled": true,
+      "protocolMappers": [
+        {
+          "name": "roles of the realm",
+          "protocol": "openid-connect",
+          "protocolMapper": "oidc-usermodel-realm-role-mapper",
+          "config": {
+            "claim.name": "alyvix_roles",
+            "jsonType.label": "String",
+            "multivalued": "true",
+            "id.token.claim": "true",
+            "access.token.claim": "false",
+            "userinfo.token.claim": "false"
+          }
+        },
+        {
+          "name": "groups",
+          "protocol": "openid-connect",
+          "protocolMapper": "oidc-group-membership-mapper",
+          "config": {
+            "claim.name": "alyvix_tenants",
+            "full.path": "false",
+            "id.token.claim": "true",
+            "access.token.claim": "false",
+            "userinfo.token.claim": "false"
+          }
+        }
+      ]
+    }
+  ]
+}

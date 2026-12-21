@@ -17,7 +17,12 @@
 #                                         enrolment token is written to WORK/runner-token
 #   check_service_runner.sh run WORK      once the service runs: it enrols and connects, reports
 #                                         its runtime, Chromium and its browser sandbox, and one
-#                                         run of the test case with the browser happens on it
+#                                         run of the test case with the browser happens on it;
+#                                         then a copy of the test case that asks for Firefox,
+#                                         which the runner does not have, is asked to run twice:
+#                                         both runs are stored as failed, and the journal of
+#                                         systemd or the Application event log of Windows says
+#                                         once that the test case cannot run
 #
 # The page of the test case is the site of the Compose check (packaging/container/check/site),
 # which the step run serves on http://127.0.0.1:8080. The license is the one of the Compose check:
@@ -26,6 +31,7 @@
 #
 # ALYVIX_CHECK_TESTCASE: the test case file (default: portal_login.alyvix of the fixtures of the
 # runtime checkout next to this repository).
+# ALYVIX_CHECK_RUNTIME_PYTHON: the Python of the runtime that the job installed, for the step run.
 set -euo pipefail
 
 if [ "$#" -ne 2 ]; then
@@ -69,6 +75,51 @@ stop_site() {
     fi
 }
 
+# What the orchestrator writes for an administrator whatever the level of the log is, one message
+# for each line: the journal of systemd, or the errors of its source in the Application event log
+# of Windows.
+platform_log() {
+    case "$(uname -s)" in
+        Linux) sudo journalctl --unit alyvix-orchestrator --no-pager --output cat ;;
+        *)
+            pwsh -NoProfile -Command "Get-WinEvent -FilterHashtable @{ LogName = 'Application'; Level = 2 } -ErrorAction SilentlyContinue |
+                Where-Object ProviderName -eq 'AlyvixOrchestrator' | ForEach-Object { \$_.Properties[0].Value }"
+            ;;
+    esac
+}
+cannot_run_lines() { platform_log | grep --fixed-strings 'The test case "portal_login_firefox"' | grep --fixed-strings 'cannot run' || true; }
+one_cannot_run_line() { [ "$(cannot_run_lines | wc -l)" -eq 1 ]; }
+
+# A test case that no place can run: the only runner has Chromium, and the test case asks for
+# Firefox. Each of its runs is stored as failed, and the log that an administrator sees says so
+# once, not once for each run.
+no_place() {
+    local firefox_id request_id runs
+    "${ALYVIX_CHECK_RUNTIME_PYTHON:?the Python of the runtime}" -I "$repository/tools/firefox_testcase.py" "$testcase_file" > "$work/firefox.alyvix"
+    firefox_id=$(expect 201 POST "/alpha/v1/$tenant/testcases?name=portal_login_firefox" \
+        --header 'Content-Type: application/vnd.alyvix.testcase+zip' --data-binary "@$work/firefox.alyvix" | jq --exit-status --raw-output '.id')
+    ok "a copy of the test case that asks for Firefox, which the runner does not have ($firefox_id)"
+    for _ in 1 2; do
+        request_id=$(json 202 POST "/alpha/v1/$tenant/testcases/$firefox_id/run-now" '{}' | jq --exit-status --raw-output '.request_id')
+        wait_until 120 "a run that no place can take ended" run_request_ended "$request_id"
+        jq . "$work/body"
+    done
+    runs=$(expect 200 GET "/alpha/v1/$tenant/runs?testcase_id=$firefox_id&limit=100")
+    jq '[.runs[] | {id, exit, error_code, error_message}]' <<< "$runs"
+    jq --exit-status '(.runs | length) == 2 and all(.runs[]; .exit == "failed" and .error_code == "capability_missing")' <<< "$runs" > /dev/null ||
+        fail "the two runs are not stored as failed with the code capability_missing"
+    ok "both runs are stored as failed with the code capability_missing"
+    if ! (wait_until 60 "the log that an administrator sees says once that the test case cannot run" one_cannot_run_line); then
+        echo "the lines of the log about the test case:" >&2
+        cannot_run_lines >&2
+        exit 1
+    fi
+    # A second message would come with the second run: it is looked for once more after a pause.
+    sleep 5
+    one_cannot_run_line || fail "the log says more than once that the test case cannot run"
+    cannot_run_lines
+}
+
 run() {
     # shellcheck source=/dev/null
     source "$work/ids"
@@ -83,6 +134,7 @@ run() {
     wait_until 30 "the page of the test case answers at http://127.0.0.1:8080/login/" site_answers
     run_with_browser
     check_browser_sandbox
+    no_place
 }
 
 case "$step" in

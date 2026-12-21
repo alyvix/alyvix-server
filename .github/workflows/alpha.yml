@@ -21,7 +21,8 @@ name: Alpha
 
 on:
   push:
-    branches: [main]
+    # A branch `ci/alpha...` is for a change of the checks that is tried before it goes to `main`.
+    branches: [main, "ci/alpha**"]
   workflow_dispatch:
 
 permissions:
@@ -211,6 +212,11 @@ jobs:
         run: python -m pip wheel ./alyvix-alpha --no-deps --wheel-dir "$RUNNER_TEMP/wheel"
       - name: The key of the signed tokens, mapping.json and a token of an administrator
         run: bash alyvix-server/tools/check_service_runner.sh files "$CHECK_WORK"
+      # Before the web server starts: it reads the keys of the provider with the authorities that
+      # the machine trusts at that moment.
+      - name: Start an identity provider, Keycloak over HTTPS (Linux)
+        if: runner.os == 'Linux'
+        run: bash alyvix-server/tools/check_identity_provider.sh start "$CHECK_WORK"
 
       - name: Install the server, the runtime and the runner service (Windows)
         if: runner.os == 'Windows'
@@ -398,6 +404,11 @@ jobs:
             server.database.port=54329 server.database.ssl_root_cert=/etc/alyvix/db-root.crt system.python_home= \
             server.port=8443 server.log_level=debug alpha.enabled=true alpha.runner.listen=127.0.0.1:7444 |
             sudo alyvix-server --configure -
+          # The identity provider of the check, a member that an administrator writes into
+          # config.json (docs/alpha.md, "A second issuer of signed tokens"). The file keeps its
+          # owner and its mode, and nothing of it is printed.
+          edited=$(sudo jq --slurpfile provider "$CHECK_WORK/identity-provider.json" '.alpha.identity_provider = $provider[0]' /etc/alyvix/config.json)
+          printf '%s\n' "$edited" | sudo tee /etc/alyvix/config.json > /dev/null
 
           # First start (step 7).
           sudo systemctl enable --now alyvix-orchestrator alyvix-web-server
@@ -433,6 +444,9 @@ jobs:
 
       - name: Create the tenant, the test case and the runner in the API
         run: bash alyvix-server/tools/check_service_runner.sh prepare "$CHECK_WORK"
+      - name: The routes of the tenant with the tokens of the identity provider (Linux)
+        if: runner.os == 'Linux'
+        run: bash alyvix-server/tools/check_identity_provider.sh check "$CHECK_WORK"
 
       - name: Give the token to the service and start it (Windows)
         if: runner.os == 'Windows'
@@ -462,7 +476,9 @@ jobs:
           grep -E '^CapEff:\s+0+$' "/proc/$pid/status"
           grep -E '^NoNewPrivs:\s+1$' "/proc/$pid/status"
 
-      - name: Enrolment, connection and a run with the browser on the service runner
+      - name: Enrolment, connection, a run with the browser on the service runner, and a test case that no place can run
+        env:
+          ALYVIX_CHECK_RUNTIME_PYTHON: ${{ runner.os == 'Windows' && 'C:\Program Files\Alyvix\runtime\Scripts\python.exe' || '/opt/alyvix-runtime/bin/python' }}
         run: bash alyvix-server/tools/check_service_runner.sh run "$CHECK_WORK"
 
       - name: Stop and remove the service (Windows)
@@ -508,5 +524,7 @@ jobs:
         if: failure() && runner.os == 'Linux'
         run: |
           sudo journalctl --unit alyvix-orchestrator --unit alyvix-web-server --unit alyvix-runner --no-pager --lines 600 || true
+          echo "== Keycloak"
+          docker logs --tail 200 alyvix-check-keycloak 2>&1 || true
           echo "== PostgreSQL"
           tail -n 100 "$RUNNER_TEMP/pg.log" || true
