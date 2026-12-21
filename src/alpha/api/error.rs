@@ -31,7 +31,7 @@ use crate::error::CallerNotAllowed;
 const LEGACY_BODY_MAX: usize = 64 * 1024;
 const NOT_FOUND: &str = "Nothing was found at this address for the tenant.";
 const INTERNAL: &str = "The server could not complete the request. Give the request id to support.";
-const BUSY: &str = "The server is handling too many large uploads at this moment. Try again in a minute.";
+const BUSY: &str = "The server is handling too many large uploads and downloads at this moment. Try again in a minute.";
 const FORBIDDEN: &str = "Your role on this server, or the tenants you belong to, do not allow this request. Ask the administrator of the server.";
 
 /// An error of a route of `/alpha/v1`.

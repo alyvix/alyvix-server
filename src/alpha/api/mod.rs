@@ -39,9 +39,18 @@ pub const PREFIX: &str = "/alpha/v1";
 /// up to the limits of its kind, however small its file is.
 static UNPACKING: Semaphore = Semaphore::const_new(4);
 
+/// How many pictures and report files the routes build again at once for a download. Each is
+/// held in memory whole: a picture as its pixels, a report with every part of it.
+static REBUILDING: Semaphore = Semaphore::const_new(8);
+
 /// The turn to unpack an uploaded archive, kept as long as what was unpacked is in memory.
 async fn unpacking_turn() -> ApiResult<SemaphorePermit<'static>> {
     turn(&UNPACKING, TURN_WAIT).await.ok_or_else(ApiError::busy)
+}
+
+/// The turn to build a picture or a report file again for a download.
+async fn rebuilding_turn() -> ApiResult<SemaphorePermit<'static>> {
+    turn(&REBUILDING, TURN_WAIT).await.ok_or_else(ApiError::busy)
 }
 
 #[derive(OpenApi)]

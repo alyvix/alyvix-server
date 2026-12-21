@@ -28,6 +28,13 @@ const MAX_LINES: usize = 200_000;
 const METRIC_NAME_MAX: usize = 200;
 /// The longest name of a test case, as the table of the test cases allows.
 pub const TESTCASE_NAME_MAX: usize = 100;
+/// The most pictures of a report, the most pixels of one picture, and the most pixels of all
+/// together. A picture of one colour is a few bytes however large it is, so without these limits
+/// a small report could cost hours of decoding. The screenshots that fit a report file stay far
+/// below them.
+const MAX_PICTURES: usize = 10_000;
+const MAX_PICTURE_PIXELS: u64 = 50_000_000;
+const MAX_REPORT_PIXELS: u64 = 8_000_000_000;
 
 const RUN: &str = "run.json";
 const SPANS: &str = "spans.jsonl";
@@ -462,10 +469,31 @@ fn stored(testcase: &Archive) -> Result<Definition, Invalid> {
     Ok(Definition { archive: testcase.to_bytes()?, graph, required_capabilities, requirements })
 }
 
+/// Refuses pictures that would cost too much to decode: `sizes` holds the width and the height of
+/// each.
+fn pictures_fit(sizes: impl ExactSizeIterator<Item = (u32, u32)>) -> Result<(), Invalid> {
+    if sizes.len() > MAX_PICTURES {
+        return rule(format!("it has more than {MAX_PICTURES} screenshots. Take fewer screenshots in the settings of the test case"));
+    }
+    let mut total: u64 = 0;
+    for (width, height) in sizes {
+        let pixels = u64::from(width) * u64::from(height);
+        if pixels > MAX_PICTURE_PIXELS {
+            return rule(format!("a screenshot is {width} x {height} pixels, more than {} megapixels. Use a smaller viewport in the settings of the test case", MAX_PICTURE_PIXELS / 1_000_000));
+        }
+        total = total.saturating_add(pixels);
+    }
+    if total > MAX_REPORT_PIXELS {
+        return rule(format!("its screenshots have more than {} megapixels together. Take fewer screenshots in the settings of the test case", MAX_REPORT_PIXELS / 1_000_000));
+    }
+    Ok(())
+}
+
 /// The frames of the store. Every picture is decoded once, so a frame that cannot be shown is
 /// never stored.
 fn frames(bytes: &[u8]) -> Result<Vec<Frame>, Invalid> {
     let store = Store::open(bytes)?;
+    pictures_fit(store.frames().iter().map(|frame| (frame.width, frame.height)))?;
     for picture in store.pictures() {
         picture?;
     }
@@ -548,6 +576,15 @@ fn check(run: &Run, spans: &mut [Span], values: &[ValueLine], frames: usize) -> 
     Ok(())
 }
 
+/// Keeps the code of a failure only when it is a short word, and cuts its message, as the
+/// failures that the server writes itself.
+fn bound(code: &mut Option<String>, message: &mut Option<String>) {
+    let (word, text) = super::bounded(code.as_deref().unwrap_or_default(), message.as_deref().unwrap_or_default());
+    let word = word.to_owned();
+    *code = code.is_some().then_some(word);
+    *message = message.is_some().then_some(text);
+}
+
 /// Reads a report file. The bytes are not trusted.
 pub fn read(bytes: &[u8], limits: &Limits) -> Result<Report, Invalid> {
     let mut archive = Archive::read(bytes, limits)?;
@@ -556,8 +593,11 @@ pub fn read(bytes: &[u8], limits: &Limits) -> Result<Report, Invalid> {
     }
     archive.verify()?;
     let manifest = archive.report_manifest()?;
-    let run: Run = json_entry(&archive, RUN)?;
+    let mut run: Run = json_entry(&archive, RUN)?;
     let mut spans: Vec<Span> = lines(&archive, SPANS)?;
+    // The texts of a failure are written by the runtime of the run, which is not trusted.
+    bound(&mut run.error_code, &mut run.error_message);
+    spans.iter_mut().for_each(|span| bound(&mut span.error_code, &mut span.error_message));
     let mut values: Vec<ValueLine> = lines(&archive, VALUES)?;
     // Of the log only the console of the browser is stored, next to the values.
     let console = lines::<LogLine>(&archive, LOG)?.into_iter().filter(|line| line.source == LogSource::BrowserConsole);
@@ -791,6 +831,10 @@ mod tests {
             (with_entry("run.json", "{}"), "run.json"),
             (with_entry("screenshots/run.axs", "not a store"), "screenshots"),
         ];
+        // A failure text of any length is cut, and a code that is not a word is replaced.
+        let long = with_entry("spans.jsonl", &span(&format!(r#","error_code":"not a word","error_message":"{}""#, "x".repeat(5000))));
+        let kept = &read(&long, &Limits::default()).unwrap().spans[0];
+        assert_eq!((kept.error_code.as_deref(), kept.error_message.as_ref().map(String::len)), (Some("run_failed"), Some(2000)));
         for (bytes, expected) in cases {
             let message = refused(&bytes);
             assert!(message.contains(expected), "{expected}: {message}");
@@ -802,6 +846,16 @@ mod tests {
         let mut changed = Archive::read(&fixture(), &Limits::default()).unwrap();
         changed.insert("testcase/testcase.json", b"{}".to_vec()).unwrap();
         assert!(matches!(read(&changed.to_bytes().unwrap(), &Limits::default()), Err(Invalid::Archive(_))));
+    }
+
+    #[test]
+    fn pictures_that_would_cost_too_much_to_decode_are_refused_before_any_is_decoded() {
+        let refused = |sizes: Vec<(u32, u32)>| pictures_fit(sizes.into_iter()).expect_err("refused").to_string();
+        assert!(pictures_fit(vec![(3840, 2160); 900].into_iter()).is_ok());
+        assert!(pictures_fit(vec![(1, 1); MAX_PICTURES].into_iter()).is_ok());
+        assert!(refused(vec![(1, 1); MAX_PICTURES + 1]).contains("more than 10000 screenshots"));
+        assert!(refused(vec![(10_000, 5_001)]).contains("10000 x 5001 pixels, more than 50 megapixels"));
+        assert!(refused(vec![(10_000, 5_000); 161]).contains("more than 8000 megapixels together"));
     }
 
     #[test]

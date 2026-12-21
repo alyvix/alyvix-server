@@ -94,7 +94,7 @@ time of the search, and `server.access_log` to `true` to see every request of th
 
 | Message | What to do |
 | --- | --- |
-| 503 `server_busy`: `The server is handling too many large uploads at this moment. Try again in a minute.` | Too many test case files, report files or other large bodies arrived together and this one waited 30 seconds for its turn. Send it again. If it happens often, look in the log for who sends the uploads |
+| 503 `server_busy`: `The server is handling too many large uploads and downloads at this moment. Try again in a minute.` | Too many test case files, report files or other large bodies arrived together, or too many screenshots and report files were asked for together, and this one waited 30 seconds for its turn. Send it again. If it happens often, look in the log for who sends the uploads |
 | 413 `too_large` | The body is over the limit of the route: 64 MiB for a test case file or a report file, 10 MiB for a file of a tenant |
 
 ## Checking tools

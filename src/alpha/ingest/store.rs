@@ -270,6 +270,9 @@ pub async fn store(db: &DatabaseConnection, origin: &Origin<'_>, assigned: Optio
             "testcase_name": run.testcase_name,
             "report_trigger": run.trigger,
     })));
+    // Two reports of one run that arrive at the same moment are stored one after the other, so
+    // the second finds the first. The lock ends with the transaction.
+    transaction.query_one_raw(statement("SELECT pg_advisory_xact_lock(hashtextextended($1::text, 0))", [run_id.into()])).await?;
     // The key of the table holds the start too, so the run is looked for by its id alone.
     if transaction.query_one_raw(statement("SELECT 1 FROM alpha.runs WHERE id = $1 LIMIT 1", [run_id.into()])).await?.is_some() {
         return Err(StoreError::Duplicate);

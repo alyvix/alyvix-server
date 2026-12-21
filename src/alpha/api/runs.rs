@@ -116,7 +116,9 @@ async fn screenshot(db: &impl ConnectionTrait, tenant_id: i32, path: &Screenshot
         return Ok((StatusCode::NOT_MODIFIED, cache).into_response());
     }
     let chain = runs::chain(db, tenant_id, blob_id).await?;
-    let (file, media_type) = tokio::task::spawn_blocking(move || rebuild(&chain, format)).await?.with_context(|| format!("rebuilding the picture {blob_id}"))?;
+    let turn = super::rebuilding_turn().await?;
+    let (rebuilt, _turn) = tokio::task::spawn_blocking(move || (rebuild(&chain, format), turn)).await?;
+    let (file, media_type) = rebuilt.with_context(|| format!("rebuilding the picture {blob_id}"))?;
     Ok((cache, [(header::CONTENT_TYPE, HeaderValue::from_static(media_type)), (header::X_CONTENT_TYPE_OPTIONS, NOSNIFF)], file).into_response())
 }
 
@@ -221,7 +223,9 @@ async fn report_of(db: &DatabaseConnection, tenant_id: i32, run_id: Uuid) -> Api
         Err(Unavailable::Db(error)) => return Err(error.into()),
     };
     let file_name = gathered.file_name();
-    let bytes = tokio::task::spawn_blocking(move || report_file::write(&gathered)).await?.with_context(|| format!("writing the report file of the run {run_id}"))?;
+    let turn = super::rebuilding_turn().await?;
+    let (written, _turn) = tokio::task::spawn_blocking(move || (report_file::write(&gathered), turn)).await?;
+    let bytes = written.with_context(|| format!("writing the report file of the run {run_id}"))?;
     Ok((file_name, bytes))
 }
 
@@ -229,9 +233,11 @@ async fn report_of(db: &DatabaseConnection, tenant_id: i32, run_id: Uuid) -> Api
 /// for a run that the tenant has already, so that a pipeline may send a report again.
 async fn upload(db: &DatabaseConnection, tenant_id: i32, server_id: &str, bytes: Bytes, now: DateTime<Utc>) -> ApiResult<(StatusCode, RunUploaded)> {
     let limits = Limits { max_archive_bytes: REPORT_MAX_BYTES, ..Limits::default() };
-    // Kept to the end: the pictures of the report stay in memory until they are stored.
-    let _turn = super::unpacking_turn().await?;
-    let report = tokio::task::spawn_blocking(move || report::read(&bytes, &limits)).await?.map_err(|invalid| ApiError::invalid(REPORT_INVALID, invalid.to_string()))?;
+    // The turn goes with the reading, so a caller that leaves does not free it while the work
+    // goes on. Then it is kept to the end: the pictures stay in memory until they are stored.
+    let turn = super::unpacking_turn().await?;
+    let (read, _turn) = tokio::task::spawn_blocking(move || (report::read(&bytes, &limits), turn)).await?;
+    let report = read.map_err(|invalid| ApiError::invalid(REPORT_INVALID, invalid.to_string()))?;
     let run_id = report.manifest.run_id;
     // An upload never makes a test case. One code for a test case of another tenant and for one
     // that does not exist, so the answer says nothing of other tenants.
