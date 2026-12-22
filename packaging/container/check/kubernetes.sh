@@ -18,9 +18,11 @@
 #     import, and a restart of the server. The certificate of the internal authority goes into
 #     its ConfigMap (step 4).
 #  5. Through a port-forward of the Service: a tenant, the secret and the parameter of the test
-#     case portal_login, the test case, the runner; its token in a Secret and the runner in the
-#     list of the chart (step 5). Before that, the NetworkPolicies of the chart: a pod that is not
-#     a runner reaches HTTPS of the server, and not its runner endpoint.
+#     case portal_login, the test case. Then the runner in the list of the chart (step 5): the
+#     chart makes its token in a Secret and runners.json of the server with the SHA-256 of that
+#     token, and the server starts again with it; a second upgrade keeps the token and does not
+#     start the server again. Before that, the NetworkPolicies of the chart: a pod that is not a
+#     runner reaches HTTPS of the server, and not its runner endpoint.
 #  6. The runner pod enrols and connects, and reports its runtime, Chromium and the sandbox of the
 #     browser; one run of the test case with the browser happens on it and is stored. The page is
 #     the site of the Compose check, served in the cluster.
@@ -325,19 +327,43 @@ done
 ok "a pod that is not a runner reaches HTTPS of the server and not its runner endpoint (Service and pod $server_address)"
 
 create_tenant_with_testcase http://site:8080
-register_runner "$work/runner-token"
-kubectl --namespace alyvix create secret generic alyvix-runner-1 --from-file=token=./runner-token
 cat > runners.yaml <<YAML
 runner:
   authorityConfigMap: alyvix-authority
 runners:
   - name: $runner_name
     tenant: $tenant
-    tokenSecret: alyvix-runner-1
+    slots: 1
 YAML
 helm upgrade alyvix packaging/helm/alyvix --namespace alyvix --reuse-values --values runners.yaml
+kubectl --namespace alyvix rollout status deployment/alyvix-server --timeout 300s
 kubectl --namespace alyvix rollout status "deployment/alyvix-runner-$runner_name" --timeout 300s
-ok "the runner pod runs"
+pod=$(kubectl --namespace alyvix get pod -l app.kubernetes.io/instance=alyvix,app.kubernetes.io/component=server -o name)
+ok "the server started again with the new list of runners ($pod), and the runner pod runs"
+# The port-forward ends with the pod it went to.
+kill "$forward" 2> /dev/null || true
+wait "$forward" 2> /dev/null || true
+kubectl --namespace alyvix port-forward service/alyvix-server 8443:8443 >> port-forward.log 2>&1 &
+forward=$!
+wait_until 60 "GET /alpha/v1/server answers 200 to an administrator" api_answers
+
+token_sha256() {
+    kubectl --namespace alyvix get secret "alyvix-runner-$runner_name-token" --output jsonpath='{.data.token}' |
+        base64 --decode | sha256sum | cut --delimiter ' ' --fields 1
+}
+sha256=$(token_sha256)
+kubectl --namespace alyvix exec "$pod" -- cat /etc/alyvix/runners.json > runners.json
+jq --exit-status --arg name "$runner_name" --arg tenant "$tenant" --arg sha256 "$sha256" \
+    '.runners == [{name: $name, tenant: $tenant, slots: 1, token_sha256: $sha256}]' runners.json > /dev/null ||
+    fail "runners.json of the server does not declare $runner_name with the SHA-256 of the token in the Secret of the chart: $(cat runners.json)"
+ok "the chart made the token of $runner_name in a Secret, and runners.json of the server holds its SHA-256"
+
+helm upgrade alyvix packaging/helm/alyvix --namespace alyvix --reuse-values --values runners.yaml
+kubectl --namespace alyvix rollout status deployment/alyvix-server --timeout 300s
+[ "$(token_sha256)" = "$sha256" ] || fail "a second helm upgrade made a new token for $runner_name"
+again=$(kubectl --namespace alyvix get pod -l app.kubernetes.io/instance=alyvix,app.kubernetes.io/component=server -o name)
+[ "$again" = "$pod" ] || fail "a second helm upgrade with the same runners started the server again ($pod, then $again)"
+ok "a second helm upgrade keeps the token and does not start the server again"
 
 # --- 6. The runner pod and a run with the browser --------------------------------------------
 

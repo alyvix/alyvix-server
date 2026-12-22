@@ -22,6 +22,7 @@ mod m0008_start_of_a_video;
 mod m0009_whole_report_of_a_run;
 mod m0010_videos_and_loop_keys;
 mod m0011_size_of_a_picture;
+mod m0012_declared_runners;
 
 /// Name of the schema; the server creates it before it runs the migrations.
 pub const SCHEMA: &str = "alpha";
@@ -43,6 +44,7 @@ impl MigratorTrait for Migrator {
             Box::new(m0009_whole_report_of_a_run::Migration),
             Box::new(m0010_videos_and_loop_keys::Migration),
             Box::new(m0011_size_of_a_picture::Migration),
+            Box::new(m0012_declared_runners::Migration),
         ]
     }
 }

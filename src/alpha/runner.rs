@@ -711,18 +711,31 @@ async fn dial_until_answered(address: &str, authority_pem: &str) -> (Reader, Wri
     }
 }
 
-/// Makes a key pair and gets a certificate for it with the one-time token.
+/// Makes a key pair and gets a certificate for it with the one-time token. While the server
+/// answers that the runner may enrol later (its tenant does not exist yet), it tries again.
 async fn enrol(settings: &RunnerSettings, authority_pem: &str) -> Result<Identity> {
     let token_file = settings.token_file.as_ref().context("the runner has no certificate and no token_file to enrol with")?;
     let token = tokio::fs::read_to_string(token_file).await.with_context(|| format!("read the enrolment token, {}", token_file.display()))?;
     let (key_pem, request_pem) = pki::runner_request()?;
-    let (mut reader, mut writer) = dial_until_answered(&settings.orchestrator, authority_pem).await;
     let enrol = FromRunner::Enrol { protocol_version: wire::PROTOCOL_VERSION, token: token.trim().to_owned(), request_pem };
-    wire::send(&mut writer, &enrol).await?;
-    match answer(&mut reader).await? {
-        FromOrchestrator::Enrolled(certificate) => Ok(Identity::with(certificate, key_pem.expose().to_owned())),
-        FromOrchestrator::Refused { code, message } => bail!("the orchestrator refused the enrolment ({code}): {message}"),
-        _ => bail!("the orchestrator did not answer the enrolment as the protocol says"),
+    let mut pause = Duration::from_secs(1);
+    let mut said = None;
+    loop {
+        let (mut reader, mut writer) = dial_until_answered(&settings.orchestrator, authority_pem).await;
+        wire::send(&mut writer, &enrol).await?;
+        match answer(&mut reader).await? {
+            FromOrchestrator::Enrolled(certificate) => return Ok(Identity::with(certificate, key_pem.expose().to_owned())),
+            FromOrchestrator::Refused { code, message } if code == wire::ENROLMENT_WAITING => {
+                if said.as_ref() != Some(&message) {
+                    tracing::warn!("The runner cannot enrol yet: {message}");
+                    said = Some(message);
+                }
+            }
+            FromOrchestrator::Refused { code, message } => bail!("the orchestrator refused the enrolment ({code}): {message}"),
+            _ => bail!("the orchestrator did not answer the enrolment as the protocol says"),
+        }
+        tokio::time::sleep(pause).await;
+        pause = (pause * 2).min(LONGEST_PAUSE);
     }
 }
 
@@ -764,7 +777,8 @@ mod tests {
     use crate::alpha::entities::enums::RunExit;
     use crate::alpha::entities::{runners, schedules, testcase_revisions};
     use crate::alpha::repositories::packages;
-    use crate::alpha::repositories::runners::{Change, NewRunner, by_id, change, create, id_by_name, revoke};
+    use crate::alpha::repositories::runners::{Change, NewRunner, by_id, change, declare, id_by_name, retire, revoke, token_sha256};
+    use crate::alpha::runs::declared::{Declarations, new_token};
     use crate::alpha::runs::endpoint::{Endpoint, Places, execute_on};
     use crate::alpha::runs::local::tests::{data_file, left_in, request};
     use crate::alpha::runs::pool::{ConnectedRunner, Need, RunnerPool, Slot};
@@ -787,7 +801,8 @@ mod tests {
     }
 
     /// An orchestrator as far as runners see it: the registry in a new database, the authority,
-    /// and the endpoint on a free port of the loopback address.
+    /// `runners.json` with the pass that reads it, and the endpoint on a free port of the
+    /// loopback address. The pass runs when a test changes the file.
     struct Server {
         database: TestDatabase,
         ca: Arc<InternalCa>,
@@ -796,8 +811,10 @@ mod tests {
         address: String,
         root: PathBuf,
         shutdown: CancellationToken,
-        /// A tenant for the runners of the tests that need only one.
+        /// The tenant `first`, for the runners of the tests that need only one.
         tenant: i32,
+        /// The runners of `runners.json`, and the pass.
+        declared: tokio::sync::Mutex<(Vec<Value>, Declarations)>,
     }
 
     impl Server {
@@ -815,20 +832,31 @@ mod tests {
             let shutdown = CancellationToken::new();
             tokio::spawn(Arc::clone(&endpoint).serve(listener, tls, shutdown.clone()));
             let tenant = tenant(&database.db, "first").await;
-            Self { database, ca, endpoint, pool, address, root, shutdown, tenant }
+            let mut declarations = Declarations::new(root.join("runners.json"), database.db.clone(), Arc::clone(&endpoint));
+            declarations.pass().await;
+            Self { database, ca, endpoint, pool, address, root, shutdown, tenant, declared: tokio::sync::Mutex::new((Vec::new(), declarations)) }
         }
 
         fn db(&self) -> &DatabaseConnection {
             &self.database.db
         }
 
-        /// A runner in the registry, and the settings to start it: each runner has its folders.
-        async fn runner(&self, name: &str, tenant_id: i32, slots: i32) -> (runners::Model, RunnerSettings) {
-            let (runner, token) = create(self.db(), NewRunner { name, tenant_id, location: "default", slots, created_by: None }).await.unwrap();
+        /// Changes `runners.json` and passes over it, as the orchestrator does every 15 seconds.
+        async fn declare(&self, change: impl FnOnce(&mut Vec<Value>)) {
+            let mut declared = self.declared.lock().await;
+            change(&mut declared.0);
+            std::fs::write(self.root.join("runners.json"), json!({"runners": declared.0}).to_string()).unwrap();
+            declared.1.pass().await;
+        }
+
+        /// A runner in `runners.json` with a new token, and the settings to start it: each runner
+        /// has its folders.
+        async fn runner(&self, name: &str, tenant: &str, slots: i32) -> RunnerSettings {
             let home = self.root.join(name);
             std::fs::create_dir_all(&home).unwrap();
-            std::fs::write(home.join("token"), token.expose()).unwrap();
-            let settings = RunnerSettings {
+            let token_sha256 = self.new_token(&home.join("token"));
+            self.declare(|runners| runners.push(json!({"name": name, "tenant": tenant, "slots": slots, "token_sha256": token_sha256}))).await;
+            RunnerSettings {
                 orchestrator: self.address.clone(),
                 authority_file: self.root.join("ca.crt"),
                 token_file: Some(home.join("token")),
@@ -839,8 +867,19 @@ mod tests {
                 max_processes: default_processes(),
                 max_memory_mb: default_memory_mb(),
                 max_report_mb: default_report_mb(),
-            };
-            (runner, settings)
+            }
+        }
+
+        /// A new token in `file`, and its hash for `runners.json`.
+        fn new_token(&self, file: &Path) -> String {
+            let (token, sha256) = new_token();
+            std::fs::write(file, token.expose()).unwrap();
+            sha256
+        }
+
+        /// The row of a runner in the registry.
+        async fn row(&self, name: &str) -> runners::Model {
+            by_id(self.db(), id_by_name(self.db(), name).await.unwrap().unwrap()).await.unwrap().unwrap()
         }
 
         async fn free_slots(&self, wanted: u32) {
@@ -921,9 +960,10 @@ mod tests {
     async fn a_runner_enrols_and_executes_the_runs_of_its_tenant_only() {
         let server = Server::start().await;
         let (ours, others) = (tenant(server.db(), "ours").await, tenant(server.db(), "others").await);
-        let (registered, settings) = server.runner("rome-1", ours, 2).await;
+        let settings = server.runner("rome-1", "ours", 2).await;
         let (runner, shutdown) = start(settings.clone());
         server.free_slots(2).await;
+        let registered = server.row("rome-1").await;
 
         let known = runners::Entity::find_by_id(registered.id).one(server.db()).await.unwrap().unwrap();
         assert_eq!(known.certificate_sha256, Some(fingerprint(&stored_identity(&settings).certificate_pem)));
@@ -987,7 +1027,7 @@ mod tests {
     #[ignore = "needs ALYVIX_TEST_DATABASE_URL and ALYVIX_TEST_RUNTIME_HOME"]
     async fn a_runner_that_is_killed_during_a_run_gives_a_run_that_is_lost() {
         let server = Server::start().await;
-        let (_, settings) = server.runner("fragile", server.tenant, 1).await;
+        let settings = server.runner("fragile", "first", 1).await;
         let (runner, _shutdown) = start(settings);
         server.free_slots(1).await;
 
@@ -1008,15 +1048,18 @@ mod tests {
 
     #[tokio::test]
     #[ignore = "needs ALYVIX_TEST_DATABASE_URL and ALYVIX_TEST_RUNTIME_HOME"]
-    async fn a_revoked_runner_is_disconnected_and_cannot_connect_again() {
+    async fn a_runner_left_out_of_the_file_is_disconnected_and_comes_back_only_when_it_is_declared() {
         let server = Server::start().await;
-        let (registered, settings) = server.runner("leaving", server.tenant, 2).await;
+        let settings = server.runner("leaving", "first", 2).await;
         let (runner, shutdown) = start(settings.clone());
         server.free_slots(2).await;
 
-        assert!(revoke(server.db(), registered.id).await.unwrap());
-        server.endpoint.disconnect(registered.id);
+        // Out of runners.json: revoked with its certificate, and its connections are closed.
+        let entry = server.declared.lock().await.0[0].clone();
+        server.declare(Vec::clear).await;
         server.free_slots(0).await;
+        let revoked = server.row("leaving").await;
+        assert!(revoked.revoked_at.is_some() && revoked.certificate_sha256.is_some());
 
         // Its certificate is of the authority, so the handshake passes, and nothing more.
         let identity = stored_identity(&settings);
@@ -1024,9 +1067,50 @@ mod tests {
         let hello = FromRunner::Hello { protocol_version: wire::PROTOCOL_VERSION, executable_version: "1".to_owned(), runtime_version: Some("1".to_owned()), platform: PLATFORM, capabilities: Vec::new(), browser_sandbox: Some(true) };
         let _ = wire::send(&mut writer, &hello).await;
         assert!(wire::receive::<FromOrchestrator>(&mut reader).await.is_err());
-        // The runner keeps dialling and is never a place again.
+        // The runner keeps dialling and is not a place again, until it is declared again.
         tokio::time::sleep(Duration::from_secs(3)).await;
         assert_eq!(server.pool.free(), 0);
+        server.declare(|runners| runners.push(entry.clone())).await;
+        server.free_slots(2).await;
+
+        // A revocation by the API forgets the certificate and the token: the same entry does not
+        // bring the runner back.
+        assert!(retire(server.db(), revoked.id).await.unwrap());
+        server.endpoint.disconnect(revoked.id);
+        server.free_slots(0).await;
+        server.declare(|_| {}).await;
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        assert_eq!(server.pool.free(), 0);
+        shutdown.cancel();
+        runner.await.unwrap().unwrap();
+        // A new token does: the runner enrols with it again.
+        std::fs::remove_file(settings.state_dir.join("identity.json")).unwrap();
+        std::fs::remove_file(settings.token_file.as_ref().unwrap()).unwrap();
+        let token_sha256 = server.new_token(settings.token_file.as_ref().unwrap());
+        server.declare(|runners| runners[0]["token_sha256"] = json!(token_sha256)).await;
+        let (runner, shutdown) = start(settings);
+        server.free_slots(2).await;
+
+        shutdown.cancel();
+        runner.await.unwrap().unwrap();
+        server.stop().await;
+    }
+
+    #[tokio::test]
+    #[ignore = "needs ALYVIX_TEST_DATABASE_URL and ALYVIX_TEST_RUNTIME_HOME"]
+    async fn a_runner_whose_tenant_comes_later_enrols_by_itself() {
+        let server = Server::start().await;
+        let settings = server.runner("early", "later", 1).await;
+        let (runner, shutdown) = start(settings.clone());
+        // The runner is told to wait, and does not end.
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        assert!(!runner.is_finished(), "the runner ended instead of waiting for its tenant");
+        assert!(id_by_name(server.db(), "early").await.unwrap().is_none() && !settings.state_dir.join("identity.json").exists());
+
+        let later = tenant(server.db(), "later").await;
+        server.declare(|_| {}).await;
+        server.free_slots(1).await;
+        assert_eq!(server.row("early").await.tenant_id, later);
 
         shutdown.cancel();
         runner.await.unwrap().unwrap();
@@ -1037,13 +1121,14 @@ mod tests {
     #[ignore = "needs ALYVIX_TEST_DATABASE_URL and ALYVIX_TEST_RUNTIME_HOME"]
     async fn a_changed_runner_connects_again_and_the_pool_takes_the_new_values() {
         let server = Server::start().await;
-        let (registered, settings) = server.runner("moving", server.tenant, 2).await;
+        let settings = server.runner("moving", "first", 2).await;
         let (runner, shutdown) = start(settings);
         server.free_slots(2).await;
+        let registered = server.row("moving").await;
 
+        // The pass stores the values of runners.json, and closes the connections.
         let ours = server.tenant;
-        change(server.db(), registered.id, Change { location: "rome", slots: 1 }).await.unwrap().unwrap();
-        server.endpoint.disconnect(registered.id);
+        server.declare(|runners| runners[0].as_object_mut().unwrap().extend([("location".to_owned(), json!("rome")), ("slots".to_owned(), json!(1))])).await;
         let connected = async |wanted: Vec<ConnectedRunner>| {
             let reached = async {
                 while server.endpoint.capacity().runners != wanted {
@@ -1071,9 +1156,10 @@ mod tests {
     #[ignore = "needs ALYVIX_TEST_DATABASE_URL and ALYVIX_TEST_RUNTIME_HOME"]
     async fn a_certificate_near_its_end_is_renewed_and_the_new_one_takes_its_place() {
         let server = Server::start().await;
-        let (registered, settings) = server.runner("old", server.tenant, 1).await;
+        let settings = server.runner("old", "first", 1).await;
         // The runner enrols, and then believes that its certificate ends tomorrow.
         let enrolled = Runner::prepare(settings.clone()).await.unwrap().identity();
+        let registered = server.row("old").await;
         let first = fingerprint(&enrolled.certificate_pem);
         let soon = time::OffsetDateTime::now_utc().unix_timestamp() + 24 * 3600;
         store(&settings.state_dir.join("identity.json"), &Identity { not_after: soon, ..enrolled }).await.unwrap();
@@ -1221,7 +1307,7 @@ with zipfile.ZipFile(f"{shelf}/alyvix_test_extra-{version}-py3-none-any.whl", "w
             let schedule = schedules::ActiveModel { tenant_id: ActiveValue::Set(server.tenant), testcase_id: ActiveValue::Set(testcase_id), interval_minutes: ActiveValue::Set(5), parameters: ActiveValue::Set(json!({})), ..Default::default() };
             schedule.insert(server.db()).await.unwrap();
         }
-        let (_, settings) = server.runner("packaged", server.tenant, 1).await;
+        let settings = server.runner("packaged", "first", 1).await;
         let (runner, shutdown) = start(settings.clone());
 
         // The first list is installed before the connection can take a run. The second one gives
@@ -1285,7 +1371,7 @@ with zipfile.ZipFile(f"{shelf}/alyvix_test_extra-{version}-py3-none-any.whl", "w
 
     /// A runner that is enrolled and says hello, for a test that plays its part by hand.
     async fn by_hand(server: &Server, name: &str) -> (Reader, Writer) {
-        let (_, settings) = server.runner(name, server.tenant, 1).await;
+        let settings = server.runner(name, "first", 1).await;
         let identity = Runner::prepare(settings).await.unwrap().identity();
         let (mut reader, mut writer) = dial(&server.address, server.ca.certificate_pem(), Some(&identity)).await.unwrap();
         let hello = FromRunner::Hello { protocol_version: wire::PROTOCOL_VERSION, executable_version: "1".to_owned(), runtime_version: Some("1".to_owned()), platform: PLATFORM, capabilities: CAPABILITIES.map(str::to_owned).to_vec(), browser_sandbox: Some(false) };
@@ -1358,7 +1444,9 @@ with zipfile.ZipFile(f"{shelf}/alyvix_test_extra-{version}-py3-none-any.whl", "w
         let server = Server::start().await;
         let hello = FromRunner::Hello { protocol_version: wire::PROTOCOL_VERSION, executable_version: "1".to_owned(), runtime_version: None, platform: PLATFORM, capabilities: Vec::new(), browser_sandbox: None };
 
-        // Without a certificate only an enrolment is read, and a wrong token gets a refusal.
+        // Without a certificate only an enrolment is read, and a token that runners.json does not
+        // declare gets a refusal, also when the registry has its hash.
+        declare(server.db(), NewRunner { name: "planted", tenant_id: server.tenant, location: "default", slots: 1, token_sha256: &token_sha256("guess") }).await.unwrap();
         let (mut reader, mut writer) = dial(&server.address, server.ca.certificate_pem(), None).await.unwrap();
         wire::send(&mut writer, &hello).await.unwrap();
         assert!(wire::receive::<FromOrchestrator>(&mut reader).await.is_err());
@@ -1385,16 +1473,26 @@ with zipfile.ZipFile(f"{shelf}/alyvix_test_extra-{version}-py3-none-any.whl", "w
         };
         assert!(refused);
 
-        // A certificate of the right authority that no runner has is closed after the handshake.
+        // A certificate of the right authority that no runner has is closed after the handshake,
+        // and so is one that a row has which runners.json does not declare.
         let (key_pem, request_pem) = pki::runner_request().unwrap();
         let signed = server.ca.sign_runner(&request_pem, 1).unwrap();
         let identity = Identity { certificate_pem: signed.certificate_pem, key_pem: key_pem.expose().to_owned(), not_after: i64::MAX };
-        let (mut reader, mut writer) = dial(&server.address, server.ca.certificate_pem(), Some(&identity)).await.unwrap();
-        let _ = wire::send(&mut writer, &hello).await;
-        assert!(wire::receive::<FromOrchestrator>(&mut reader).await.is_err());
+        let refused = async |identity: &Identity| {
+            let (mut reader, mut writer) = dial(&server.address, server.ca.certificate_pem(), Some(identity)).await.unwrap();
+            let _ = wire::send(&mut writer, &hello).await;
+            wire::receive::<FromOrchestrator>(&mut reader).await.is_err()
+        };
+        assert!(refused(&identity).await);
+        let planted = runners::Entity::update_many()
+            .col_expr(runners::Column::CertificateSha256, Expr::value(fingerprint(&identity.certificate_pem)))
+            .col_expr(runners::Column::CertificateExpiresAt, Expr::value(chrono::Utc::now() + chrono::Duration::days(1)))
+            .filter(runners::Column::Name.eq("planted"));
+        planted.exec(server.db()).await.unwrap();
+        assert!(refused(&identity).await);
 
         // A runner without the runtime is known, and is no place for a run with a browser.
-        let (_, settings) = server.runner("bare", server.tenant, 1).await;
+        let settings = server.runner("bare", "first", 1).await;
         let identity = Runner::prepare(settings).await.unwrap().identity();
         let (mut reader, mut writer) = dial(&server.address, server.ca.certificate_pem(), Some(&identity)).await.unwrap();
         wire::send(&mut writer, &hello).await.unwrap();
@@ -1405,6 +1503,16 @@ with zipfile.ZipFile(f"{shelf}/alyvix_test_extra-{version}-py3-none-any.whl", "w
         let (mut second_reader, mut second_writer) = dial(&server.address, server.ca.certificate_pem(), Some(&identity)).await.unwrap();
         wire::send(&mut second_writer, &hello).await.unwrap();
         assert!(matches!(answer(&mut second_reader).await.unwrap(), FromOrchestrator::Refused { code, .. } if code == "too_many_connections"));
+        // A row whose tenant was changed in the registry is refused, though runners.json declares
+        // its name: the connection that is open ends at its next heartbeat.
+        let others = tenant(server.db(), "others").await;
+        let moved = runners::Entity::update_many().col_expr(runners::Column::TenantId, Expr::value(others)).filter(runners::Column::Name.eq("bare"));
+        moved.exec(server.db()).await.unwrap();
+        assert!(refused(&identity).await);
+        assert!(matches!(wire::receive::<FromOrchestrator>(&mut reader).await, Ok(FromOrchestrator::Ping)));
+        let _ = wire::send(&mut writer, &FromRunner::Pong { renew: None }).await;
+        assert!(wire::receive::<FromOrchestrator>(&mut reader).await.is_err());
+        server.free_slots(0).await;
 
         // The callers that were turned away are counted for one line of the log, and the count
         // starts again.

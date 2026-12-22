@@ -3,7 +3,8 @@
 
 use sea_orm::entity::prelude::*;
 
-/// A place outside the server that executes runs. It is known by its client certificate.
+/// A place outside the server that executes runs. It is known by its client certificate. The
+/// orchestrator makes and changes the rows from `runners.json`.
 #[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel)]
 #[sea_orm(schema_name = "alpha", table_name = "runners")]
 pub struct Model {
@@ -14,9 +15,8 @@ pub struct Model {
     pub tenant_id: i32,
     pub location: String,
     pub slots: i32,
-    /// SHA-256 of the one-time token of the enrolment.
+    /// SHA-256 of the enrolment token, as `runners.json` declares it. The token works once.
     pub enrolment_token_sha256: Option<Vec<u8>>,
-    pub enrolment_expires_at: Option<DateTimeUtc>,
     pub enrolment_used_at: Option<DateTimeUtc>,
     /// Fingerprint of the client certificate, checked at every connection.
     pub certificate_sha256: Option<Vec<u8>>,

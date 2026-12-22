@@ -11,10 +11,13 @@ server:
     rootCertSecret: alyvix-db-root-cert
 runner:
   authorityConfigMap: alyvix-authority
+# rome-1 gets its token from the chart, milan-1 from a Secret of its own.
 runners:
   - name: rome-1
     tenant: rome
-    tokenSecret: alyvix-runner-rome-1
+    location: rome-dc
+    slots: 2
   - name: milan-1
     tenant: milan
     tokenSecret: alyvix-runner-milan-1
+    tokenSha256: 6b51d431df5d7f141cbececcf79edf3dd861c3b4069f0b11661a3eefacbba918

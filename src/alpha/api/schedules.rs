@@ -296,7 +296,7 @@ mod tests {
     use crate::alpha::db::testing::TestDatabase;
     use crate::alpha::entities::enums::RevisionOrigin;
     use crate::alpha::entities::{schedules as schedule_rows, testcase_revisions, testcases};
-    use crate::alpha::repositories::runners::NewRunner;
+    use crate::alpha::repositories::runners::tests::declared;
     use crate::alpha::run_requests::RequestState;
     use crate::alpha::runs::endpoint::Places;
     use crate::alpha::runs::pool::RunnerPool;
@@ -365,7 +365,7 @@ mod tests {
     }
 
     async fn runner(db: &DatabaseConnection, name: &str, tenant_id: i32, location: &str, capabilities: &[&str]) -> i64 {
-        let (runner, _) = runners::create(db, NewRunner { name, tenant_id, location, slots: 1, created_by: None }).await.unwrap();
+        let runner = declared(db, name, tenant_id, location, 1).await;
         let capabilities: Vec<String> = capabilities.iter().map(|capability| (*capability).to_owned()).collect();
         runners::seen(db, runner.id, "2.9.1", None, &capabilities, None).await.unwrap();
         runner.id

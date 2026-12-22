@@ -1,72 +1,55 @@
 // SPDX-FileCopyrightText: 2026 Alan Pipitone
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-//! The registry of the runners: the one-time token of the enrolment and the fingerprint of the
-//! client certificate, by which a runner is known at every connection.
+//! The registry of the runners: the hash of the enrolment token and the fingerprint of the
+//! client certificate, by which a runner is known at every connection. The orchestrator makes
+//! and changes the rows from `runners.json` (`crate::alpha::runs::declared`).
 
 use anyhow::Result;
-use chrono::{DateTime, Duration, Utc};
-use rand::RngCore;
+use chrono::{DateTime, Utc};
 use sea_orm::sea_query::Expr;
 use sea_orm::{ActiveModelTrait, ActiveValue, ColumnTrait, Condition, ConnectionTrait, DbErr, EntityTrait, QueryFilter, QueryOrder, QuerySelect};
 use sha2::{Digest, Sha256};
 
 use crate::alpha::entities::runners::{ActiveModel, Column, Entity, Model};
 use crate::pki::RunnerCertificate;
-use crate::platform::identity::hex;
-use crate::secrets::SecretString;
 
-/// How long an enrolment token can be used.
-const ENROLMENT_HOURS: i64 = 1;
-
+/// A runner of `runners.json` that the registry does not have yet.
 pub struct NewRunner<'a> {
     pub name: &'a str,
     pub tenant_id: i32,
     pub location: &'a str,
     pub slots: i32,
-    pub created_by: Option<&'a str>,
+    pub token_sha256: &'a [u8],
 }
 
-/// What an administrator may change of a runner after its creation. Not its tenant: the code of
-/// a run can read the key of the runner, so a key never passes from one tenant to another.
+/// What may change of a runner after its creation. Not its tenant: the code of a run can read
+/// the key of the runner, so a key never passes from one tenant to another.
 pub struct Change<'a> {
     pub location: &'a str,
     pub slots: i32,
 }
 
-fn token_sha256(token: &str) -> Vec<u8> {
-    Sha256::digest(token.as_bytes()).to_vec()
-}
-
-/// A new one-time enrolment token, its hash, and the end of its life.
-fn enrolment_token() -> (SecretString, Vec<u8>, DateTime<Utc>) {
-    let mut random = [0_u8; 32];
-    rand::rngs::OsRng.fill_bytes(&mut random);
-    let token = SecretString::new(hex(&random));
-    let sha256 = token_sha256(token.expose());
-    (token, sha256, Utc::now() + Duration::hours(ENROLMENT_HOURS))
+pub fn token_sha256(token: &str) -> [u8; 32] {
+    Sha256::digest(token.as_bytes()).into()
 }
 
 fn expiry(certificate: &RunnerCertificate) -> Option<DateTime<Utc>> {
     DateTime::from_timestamp(certificate.not_after.unix_timestamp(), 0)
 }
 
-/// Stores a new runner. The enrolment token is returned to be shown once: only its hash is kept.
-pub async fn create(db: &impl ConnectionTrait, new: NewRunner<'_>) -> Result<(Model, SecretString), DbErr> {
-    let (token, sha256, expires_at) = enrolment_token();
-    let runner = ActiveModel {
+/// Stores a declared runner, whose token was not used yet.
+pub async fn declare(db: &impl ConnectionTrait, new: NewRunner<'_>) -> Result<Model, DbErr> {
+    ActiveModel {
         name: ActiveValue::Set(new.name.to_owned()),
         tenant_id: ActiveValue::Set(new.tenant_id),
         location: ActiveValue::Set(new.location.to_owned()),
         slots: ActiveValue::Set(new.slots),
-        enrolment_token_sha256: ActiveValue::Set(Some(sha256)),
-        enrolment_expires_at: ActiveValue::Set(Some(expires_at)),
-        created_by: ActiveValue::Set(new.created_by.map(str::to_owned)),
+        enrolment_token_sha256: ActiveValue::Set(Some(new.token_sha256.to_vec())),
         ..Default::default()
     }
     .insert(db)
-    .await?;
-    Ok((runner, token))
+    .await
 }
 
 /// Every runner, revoked ones too, by name.
@@ -109,35 +92,49 @@ pub async fn change(db: &impl ConnectionTrait, runner_id: i64, change: Change<'_
     Ok(changed.into_iter().next())
 }
 
-/// A new enrolment token for a runner, for example after the runner lost its state folder. The
-/// token it had before stops working; its certificate keeps working until the runner enrols with
-/// the new token. `None`: no such runner, or it is revoked.
-pub async fn new_enrolment_token(db: &impl ConnectionTrait, runner_id: i64) -> Result<Option<(SecretString, DateTime<Utc>)>, DbErr> {
-    let (token, sha256, expires_at) = enrolment_token();
+/// A new token for a runner: `runners.json` declares another hash for it. The token is not used,
+/// and a revocation is taken away: a new token is the word of the administrator that the runner
+/// may enrol again. The certificate keeps working until the runner enrols with the new token.
+pub async fn new_token(db: &impl ConnectionTrait, runner_id: i64, sha256: &[u8]) -> Result<bool, DbErr> {
     let stored = Entity::update_many()
-        .col_expr(Column::EnrolmentTokenSha256, Expr::value(sha256))
-        .col_expr(Column::EnrolmentExpiresAt, Expr::value(expires_at))
+        .col_expr(Column::EnrolmentTokenSha256, Expr::value(sha256.to_vec()))
         .col_expr(Column::EnrolmentUsedAt, Expr::value(None::<DateTime<Utc>>))
+        .col_expr(Column::RevokedAt, Expr::value(None::<DateTime<Utc>>))
         .filter(Column::Id.eq(runner_id))
-        .filter(Column::RevokedAt.is_null())
         .exec(db)
         .await?;
-    Ok((stored.rows_affected > 0).then_some((token, expires_at)))
+    Ok(stored.rows_affected > 0)
 }
 
-/// Uses up an enrolment token and stores the certificate that `sign` makes for the runner.
-/// `None`: the token is unknown, used, expired, or of a revoked runner. The token is used up
-/// before the certificate is made, so it works once whatever happens after.
+/// Takes the revocation away from a runner that has a certificate: it was only left out of
+/// `runners.json` for a while. `false`: no such runner, or it has no certificate.
+pub async fn restore(db: &impl ConnectionTrait, runner_id: i64) -> Result<bool, DbErr> {
+    let restored = Entity::update_many()
+        .col_expr(Column::RevokedAt, Expr::value(None::<DateTime<Utc>>))
+        .filter(Column::Id.eq(runner_id))
+        .filter(Column::CertificateSha256.is_not_null())
+        .exec(db)
+        .await?;
+    Ok(restored.rows_affected > 0)
+}
+
+/// Uses up the token of the runner `name` of the tenant, and stores the certificate that `sign`
+/// makes for it. `None`: the runner has another token, or it was used, or the runner is revoked
+/// or of another tenant. The token is used up before the certificate is made, so it works once
+/// whatever happens after.
 pub async fn enrol(
     db: &impl ConnectionTrait,
+    name: &str,
+    tenant_id: i32,
     token: &str,
     sign: impl FnOnce(i64) -> Result<RunnerCertificate>,
 ) -> Result<Option<(Model, RunnerCertificate)>> {
     let used = Entity::update_many()
         .col_expr(Column::EnrolmentUsedAt, Expr::current_timestamp())
-        .filter(Column::EnrolmentTokenSha256.eq(token_sha256(token)))
+        .filter(Column::Name.eq(name))
+        .filter(Column::TenantId.eq(tenant_id))
+        .filter(Column::EnrolmentTokenSha256.eq(token_sha256(token).to_vec()))
         .filter(Column::EnrolmentUsedAt.is_null())
-        .filter(Column::EnrolmentExpiresAt.gt(Utc::now()))
         .filter(Column::RevokedAt.is_null())
         .exec_with_returning(db)
         .await?;
@@ -210,8 +207,10 @@ pub async fn seen(
     Ok(())
 }
 
-/// Revokes a runner: no token and no certificate of it works from now on. `false`: no such
-/// runner, or it was revoked before. The connections that are open are closed by the caller.
+/// Revokes a runner that `runners.json` does not declare any more: its token and its certificate
+/// stop working, and the certificate is kept, so that the runner comes back with it when it is
+/// declared again. `false`: no such runner, or it was revoked before. The connections that are
+/// open are closed by the caller.
 pub async fn revoke(db: &impl ConnectionTrait, runner_id: i64) -> Result<bool, DbErr> {
     let revoked = Entity::update_many()
         .col_expr(Column::RevokedAt, Expr::current_timestamp())
@@ -222,18 +221,36 @@ pub async fn revoke(db: &impl ConnectionTrait, runner_id: i64) -> Result<bool, D
     Ok(revoked.rows_affected > 0)
 }
 
+/// Revokes a runner, forgets its certificates and uses up its token: it comes back only with a
+/// new token in `runners.json`. A runner that was revoked before keeps the time of its first
+/// revocation. `false`: no such runner. The connections that are open are closed by the caller.
+pub async fn retire(db: &impl ConnectionTrait, runner_id: i64) -> Result<bool, DbErr> {
+    let retired = Entity::update_many()
+        .col_expr(Column::RevokedAt, Expr::cust("coalesce(revoked_at, now())"))
+        .col_expr(Column::EnrolmentUsedAt, Expr::cust("coalesce(enrolment_used_at, now())"))
+        .col_expr(Column::CertificateSha256, Expr::value(None::<Vec<u8>>))
+        .col_expr(Column::CertificateExpiresAt, Expr::value(None::<DateTime<Utc>>))
+        .col_expr(Column::NextCertificateSha256, Expr::value(None::<Vec<u8>>))
+        .col_expr(Column::NextCertificateExpiresAt, Expr::value(None::<DateTime<Utc>>))
+        .filter(Column::Id.eq(runner_id))
+        .exec(db)
+        .await?;
+    Ok(retired.rows_affected > 0)
+}
+
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
     use crate::alpha::db::testing::TestDatabase;
     use crate::pki::{InternalCa, runner_request};
 
-    async fn tenant(db: &impl ConnectionTrait) -> i32 {
-        crate::entities::tenants::ActiveModel { name: ActiveValue::Set("ours".to_owned()), ..Default::default() }.insert(db).await.unwrap().id
+    async fn tenant(db: &impl ConnectionTrait, name: &str) -> i32 {
+        crate::entities::tenants::ActiveModel { name: ActiveValue::Set(name.to_owned()), ..Default::default() }.insert(db).await.unwrap().id
     }
 
-    fn new(name: &str, tenant_id: i32) -> NewRunner<'_> {
-        NewRunner { name, tenant_id, location: "default", slots: 2, created_by: Some("admin") }
+    /// A declared runner of the tests, whose token is its name.
+    pub async fn declared(db: &impl ConnectionTrait, name: &str, tenant_id: i32, location: &str, slots: i32) -> Model {
+        declare(db, NewRunner { name, tenant_id, location, slots, token_sha256: &token_sha256(name) }).await.unwrap()
     }
 
     #[tokio::test]
@@ -241,20 +258,22 @@ mod tests {
     async fn a_token_enrols_once_and_the_certificate_is_known_until_the_runner_is_revoked() {
         let database = TestDatabase::with_alpha().await;
         let db = &database.db;
-        let tenant = tenant(db).await;
+        let (ours, others) = (tenant(db, "ours").await, tenant(db, "others").await);
         let ca = InternalCa::for_tests();
         let (_, request) = runner_request().unwrap();
         let sign = |id: i64| ca.sign_runner(&request, id);
 
-        let (created, token) = create(db, new("rome-1", tenant)).await.unwrap();
+        let created = declared(db, "rome-1", ours, "default", 2).await;
         assert_eq!((created.slots, created.location.as_str(), created.certificate_sha256.as_ref()), (2, "default", None));
-        assert_ne!(created.enrolment_token_sha256.as_deref(), Some(token.expose().as_bytes()));
 
-        assert!(enrol(db, "not the token", sign).await.unwrap().is_none());
-        let (runner, certificate) = enrol(db, token.expose(), sign).await.unwrap().unwrap();
+        assert!(enrol(db, "rome-1", ours, "not the token", sign).await.unwrap().is_none());
+        // The token of the row, with another name or another tenant, does not enrol.
+        assert!(enrol(db, "rome-2", ours, "rome-1", sign).await.unwrap().is_none());
+        assert!(enrol(db, "rome-1", others, "rome-1", sign).await.unwrap().is_none());
+        let (runner, certificate) = enrol(db, "rome-1", ours, "rome-1", sign).await.unwrap().unwrap();
         assert_eq!((runner.id, runner.certificate_sha256.as_deref()), (created.id, Some(certificate.sha256.as_slice())));
         // The token works once.
-        assert!(enrol(db, token.expose(), sign).await.unwrap().is_none());
+        assert!(enrol(db, "rome-1", ours, "rome-1", sign).await.unwrap().is_none());
 
         assert_eq!(with_certificate(db, &certificate.sha256).await.unwrap().unwrap().id, created.id);
         assert!(with_certificate(db, &[7; 32]).await.unwrap().is_none());
@@ -276,74 +295,64 @@ mod tests {
         assert!(!revoke(db, created.id).await.unwrap());
         assert!(with_certificate(db, &renewed.sha256).await.unwrap().is_none());
         assert!(!renew(db, created.id, &renewed).await.unwrap());
+        // Declared again, it comes back with its certificate.
+        assert!(restore(db, created.id).await.unwrap());
+        assert!(with_certificate(db, &renewed.sha256).await.unwrap().is_some());
         database.drop().await;
     }
 
     #[tokio::test]
     #[ignore = "needs ALYVIX_TEST_DATABASE_URL"]
-    async fn a_token_that_is_too_old_or_of_a_revoked_runner_does_not_enrol() {
+    async fn a_token_of_a_revoked_runner_does_not_enrol_and_a_new_token_brings_it_back() {
         let database = TestDatabase::with_alpha().await;
         let db = &database.db;
-        let tenant = tenant(db).await;
+        let tenant = tenant(db, "ours").await;
         let ca = InternalCa::for_tests();
         let (_, request) = runner_request().unwrap();
         let sign = |id: i64| ca.sign_runner(&request, id);
 
-        let (old, old_token) = create(db, new("old", tenant)).await.unwrap();
-        let mut aged: ActiveModel = old.into();
-        aged.enrolment_expires_at = ActiveValue::Set(Some(Utc::now() - Duration::seconds(1)));
-        aged.update(db).await.unwrap();
-        assert!(enrol(db, old_token.expose(), sign).await.unwrap().is_none());
-
-        let (gone, gone_token) = create(db, new("gone", tenant)).await.unwrap();
+        let gone = declared(db, "gone", tenant, "default", 1).await;
         revoke(db, gone.id).await.unwrap();
-        assert!(enrol(db, gone_token.expose(), sign).await.unwrap().is_none());
+        assert!(enrol(db, "gone", tenant, "gone", sign).await.unwrap().is_none());
+        // Without a certificate there is nothing to come back with.
+        assert!(!restore(db, gone.id).await.unwrap());
 
         // A request that cannot be signed still uses the token up.
-        let (_, bad_token) = create(db, new("bad", tenant)).await.unwrap();
-        assert!(enrol(db, bad_token.expose(), |id| ca.sign_runner("not a request", id)).await.is_err());
-        assert!(enrol(db, bad_token.expose(), sign).await.unwrap().is_none());
-        database.drop().await;
-    }
+        declared(db, "bad", tenant, "default", 1).await;
+        assert!(enrol(db, "bad", tenant, "bad", |id| ca.sign_runner("not a request", id)).await.is_err());
+        assert!(enrol(db, "bad", tenant, "bad", sign).await.unwrap().is_none());
 
-    #[tokio::test]
-    #[ignore = "needs ALYVIX_TEST_DATABASE_URL"]
-    async fn a_new_enrolment_token_replaces_the_old_one_and_nothing_changes_a_revoked_runner() {
-        let database = TestDatabase::with_alpha().await;
-        let db = &database.db;
-        let tenant = tenant(db).await;
-        let ca = InternalCa::for_tests();
-        let (_, request) = runner_request().unwrap();
-        let sign = |id: i64| ca.sign_runner(&request, id);
-
-        let (created, first) = create(db, new("lost", tenant)).await.unwrap();
-        let (_, certificate) = enrol(db, first.expose(), sign).await.unwrap().unwrap();
-        let (second, expires_at) = new_enrolment_token(db, created.id).await.unwrap().unwrap();
-        assert!(second.expose() != first.expose() && expires_at > Utc::now());
-        let stored = by_id(db, created.id).await.unwrap().unwrap();
-        assert_eq!((stored.enrolment_used_at, stored.enrolment_token_sha256), (None, Some(token_sha256(second.expose()))));
-        // The certificate in use works until the runner enrols with the new token, which works once.
+        // A runner that is retired forgets its certificate and its token, and only a new token
+        // brings it back. Its certificate keeps working until it enrols with the new one.
+        let lost = declared(db, "lost", tenant, "default", 1).await;
+        let (_, certificate) = enrol(db, "lost", tenant, "lost", sign).await.unwrap().unwrap();
+        assert!(new_token(db, lost.id, &token_sha256("second")).await.unwrap());
+        let stored = by_id(db, lost.id).await.unwrap().unwrap();
+        assert_eq!((stored.enrolment_used_at, stored.enrolment_token_sha256), (None, Some(token_sha256("second").to_vec())));
         assert!(with_certificate(db, &certificate.sha256).await.unwrap().is_some());
-        assert!(enrol(db, first.expose(), sign).await.unwrap().is_none());
-        let (_, enrolled_again) = enrol(db, second.expose(), sign).await.unwrap().unwrap();
+        assert!(enrol(db, "lost", tenant, "lost", sign).await.unwrap().is_none());
+        let (_, enrolled_again) = enrol(db, "lost", tenant, "second", sign).await.unwrap().unwrap();
         assert!(with_certificate(db, &certificate.sha256).await.unwrap().is_none());
-        assert!(with_certificate(db, &enrolled_again.sha256).await.unwrap().is_some());
-        assert!(enrol(db, second.expose(), sign).await.unwrap().is_none());
 
-        let changed = change(db, created.id, Change { location: "rome", slots: 4 }).await.unwrap().unwrap();
+        assert!(retire(db, lost.id).await.unwrap());
+        let retired = by_id(db, lost.id).await.unwrap().unwrap();
+        assert!(retired.revoked_at.is_some() && retired.enrolment_used_at.is_some() && retired.certificate_sha256.is_none());
+        assert!(with_certificate(db, &enrolled_again.sha256).await.unwrap().is_none());
+        assert!(!restore(db, lost.id).await.unwrap());
+        // Sent again, it keeps the time of the first revocation.
+        assert!(retire(db, lost.id).await.unwrap());
+        assert_eq!(by_id(db, lost.id).await.unwrap().unwrap().revoked_at, retired.revoked_at);
+        assert!(!retire(db, i64::MAX).await.unwrap());
+        assert!(new_token(db, lost.id, &token_sha256("third")).await.unwrap());
+        assert!(enrol(db, "lost", tenant, "third", sign).await.unwrap().is_some());
+
+        let changed = change(db, lost.id, Change { location: "rome", slots: 4 }).await.unwrap().unwrap();
         assert_eq!((changed.tenant_id, changed.location.as_str(), changed.slots), (tenant, "rome", 4));
-        // A change keeps the certificate.
-        assert_eq!(changed.certificate_sha256.as_deref(), Some(enrolled_again.sha256.as_slice()));
-
-        create(db, new("alpha", tenant)).await.unwrap();
         let names: Vec<String> = list(db).await.unwrap().into_iter().map(|runner| runner.name).collect();
-        assert_eq!(names, ["alpha", "lost"]);
-
-        assert!(revoke(db, created.id).await.unwrap());
-        assert!(new_enrolment_token(db, created.id).await.unwrap().is_none());
-        assert!(change(db, created.id, Change { location: "oslo", slots: 1 }).await.unwrap().is_none());
-        assert_eq!(by_id(db, created.id).await.unwrap().unwrap().location, "rome");
-        assert!(new_enrolment_token(db, i64::MAX).await.unwrap().is_none());
+        assert_eq!(names, ["bad", "gone", "lost"]);
+        // Nothing changes a revoked runner.
+        assert!(change(db, gone.id, Change { location: "oslo", slots: 1 }).await.unwrap().is_none());
+        assert_eq!(by_id(db, gone.id).await.unwrap().unwrap().location, "default");
         assert!(by_id(db, i64::MAX).await.unwrap().is_none());
         database.drop().await;
     }

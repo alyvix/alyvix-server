@@ -28,6 +28,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::alpha::capabilities::{Detected, Host};
 use crate::alpha::ingest;
+use crate::alpha::runs::declared::Declarations;
 use crate::alpha::runs::endpoint::{Endpoint, Places};
 use crate::alpha::runs::pool::RunnerPool;
 use crate::alpha::runs::remote;
@@ -346,6 +347,11 @@ pub async fn run(overrides: Overrides, on_ready: Option<Box<dyn FnOnce() + Send>
             .await??;
         }
         let endpoint = Endpoint::new(db.clone(), Arc::clone(&ca), places.clone(), spool, REPORT_MAX_BYTES);
+        // The runners of runners.json are read before the first runner is taken, and then again
+        // by a job of their own.
+        let mut declarations = Declarations::new(paths.runners_file(), db.clone(), Arc::clone(&endpoint));
+        declarations.pass().await;
+        tokio::spawn(declarations.run(shutdown.clone()));
         let tls = Arc::new(pki::runner_endpoint_config(&server_leaf, &ca)?);
         tracing::info!("Listening for runners on {runner_listen}");
         tokio::spawn(Arc::clone(&endpoint).serve(listener, tls, shutdown.clone()));

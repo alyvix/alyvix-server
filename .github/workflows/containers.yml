@@ -4,16 +4,19 @@
 # The container deployment: the Helm chart is linted and rendered; the executable is packed into
 # its .deb and the two images are built from it by packaging/container/build-images.sh, with
 # images.env as it is in the repository; the Compose deployment is started and checked end to end
-# by packaging/container/check/check.sh (enrolment of a runner, a scheduled run on it, its
+# by packaging/container/check/check.sh (a runner declared in runners.json, its enrolment, a
+# scheduled run on it, its
 # measures in an OpenTelemetry collector and, through a NATS server with TLS, in a Telegraf that
 # reads them as InfluxDB line protocol, a run of a code node with a package with compiled code
 # from the public package index); then check/first-start.sh starts it again from nothing
-# with packaging/container/start.sh, as an administrator does. Nothing is published.
+# with packaging/container/start.sh, as an administrator does: first without a runner, then with
+# RUNNER_TENANT, which declares one. Nothing is published.
 #
 # The job "Helm chart in a cluster" takes the same two images into a throwaway cluster made with
 # kind and installs the chart with the commands of the wiki (packaging/container/check/kubernetes.sh):
-# PostgreSQL with TLS, the server, the license, one runner that enrols and runs a test case with
-# the browser. It needs the license below.
+# PostgreSQL with TLS, the server, the license, one runner in the list of the chart, which makes
+# its token and declares it to the server; the runner enrols and runs a test case with the
+# browser. It needs the license below.
 #
 # The job "End to end with Studio" takes the same two images and the same wheel of the runtime,
 # starts the deployment with check/end-to-end.sh and drives the built Alyvix Studio against it:

@@ -12,7 +12,8 @@ fail() {
 
 # Every key of images.env, each set as a shell variable of the same name.
 IMAGES_ENV_KEYS=(SERVER_PACKAGE SERVER_PACKAGE_SHA256 RUNTIME_WHEEL SERVER_IMAGE RUNNER_IMAGE BROWSERS
-    EXTRA_PYTHON_PACKAGES HOST_FILES_DIR MAPPING_FILE JWT_PUBLIC_KEY_FILE RUNNER_MEMORY)
+    EXTRA_PYTHON_PACKAGES HOST_FILES_DIR MAPPING_FILE JWT_PUBLIC_KEY_FILE RUNNER_MEMORY RUNNER_TENANT RUNNER_NAME
+    RUNNER_LOCATION RUNNER_SLOTS)
 
 # Where an administrator finds the checksum of the server package.
 SHA256_HELP='Take it from the file SHA256SUMS published next to the package, or compute it on a copy you trust with: sha256sum FILE (Linux) or Get-FileHash -Algorithm SHA256 FILE (Windows).'
@@ -23,6 +24,10 @@ GLOB_PATTERN='^[A-Za-z0-9._/+*?-]+$'
 URL_PATTERN='^https://[A-Za-z0-9._~:/?#@!$&()*+,;=%-]+$'
 # A name of Docker, with an optional registry, port and tag; Docker checks the rest.
 IMAGE_PATTERN='^[A-Za-z0-9][A-Za-z0-9._/:-]{0,254}$'
+# The name or the location of a runner, as runners.json takes them.
+LABEL_PATTERN='^[A-Za-z0-9._-]{1,64}$'
+# The name of a tenant, without what JSON would have to escape.
+TENANT_PATTERN='^[^"\\[:cntrl:]]*$'
 # One requirement as pip writes it: a name, extras in [], and versions.
 PYTHON_PACKAGE_PATTERN='^[A-Za-z0-9][][A-Za-z0-9._,<>=!~+-]*$'
 
@@ -91,6 +96,14 @@ read_images_env() {
     done
     [[ "$RUNNER_MEMORY" =~ ^[1-9][0-9]*[mg]$ ]] ||
         fail "RUNNER_MEMORY in $file must be a number followed by m or g, for example 4g."
+    [[ "$RUNNER_TENANT" =~ $TENANT_PATTERN ]] ||
+        fail "RUNNER_TENANT in $file must be the name of a tenant, without \" or \\. Leave it empty to declare no runner."
+    for key in RUNNER_NAME RUNNER_LOCATION; do
+        [[ "${!key}" =~ $LABEL_PATTERN ]] ||
+            fail "$key in $file must have 1 to 64 letters, digits, \".\", \"_\" or \"-\"."
+    done
+    [[ "$RUNNER_SLOTS" =~ ^([1-9]|[1-5][0-9]|6[0-4])$ ]] ||
+        fail "RUNNER_SLOTS in $file must be a number from 1 to 64: how many runs the runner executes at the same time."
 }
 
 # absolute PATH: PATH as it is when it starts with "/", else taken from the folder of images.env.

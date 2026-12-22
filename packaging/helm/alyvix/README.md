@@ -23,52 +23,74 @@ other storage classes and more than one node are not tried.
   `server.service.type`, and `<fullname>-server-runners` with port 7444 (the runner endpoint),
   always `ClusterIP`, so that a `LoadBalancer` or a `NodePort` for HTTPS never publishes the
   runner endpoint.
-- For **each entry of `runners`**: one Deployment with **one replica** and its own volume.
+- For **each entry of `runners`**: one Deployment with **one replica**, its own volume, and a
+  Secret `<fullname>-runner-<name>-token` with its enrolment token, unless the entry names a
+  Secret of its own.
+- A Secret `<fullname>-runners` with `runners.json`, which declares to the server the runners of
+  the list, each with the SHA-256 of its token.
 - Two NetworkPolicies, unless `networkPolicy.enabled` is `false` (see "The network" below).
 
 ### Why one workload for each runner
 
-A runner of Alyvix is a row of the runner registry. It has its own one-time enrolment token, and
-after enrolment its own key and certificate, which are kept in its volume. Two copies of the same
-runner would share or fight over that identity, so a runner can never be scaled with `replicas`.
-To add capacity, register a new runner (`POST /alpha/v1/super-admin/runners`), create the Secret
-with its token, and add one entry to the list. A runner serves one tenant; the tenant and the
-number of slots are set in the registry, and the `tenant` of the list is only a note for the
-reader (it becomes an annotation).
+A runner of Alyvix has its own enrolment token, and after enrolment its own key and certificate,
+which are kept in its volume. Two copies of the same runner would share or fight over that
+identity, so a runner can never be scaled with `replicas`. To add capacity, add one entry to the
+list and upgrade the release. A runner serves one tenant, the one named in its entry.
 
 ```yaml
 runners:
-  - name: rome-1                       # the name in the registry, a DNS label
-    tenant: rome                       # for the reader only
-    tokenSecret: alyvix-runner-rome-1  # an existing Secret, key `token`
+  - name: rome-1        # the name of the runner, a DNS label
+    tenant: rome        # the name of its tenant; it may be created later
+    location: rome-dc   # optional, default: default
+    slots: 2            # optional, default: 1
 ```
+
+### The runners that the server accepts
+
+The server accepts exactly the runners that its `runners.json` declares (see the wiki page "Add a
+runner"), and the chart writes that file from the list:
+
+- For each entry without `tokenSecret`, the chart reads its token Secret back with `lookup`, and
+  makes a random token (64 letters and digits) only when that Secret is not there: an upgrade
+  keeps every token. Without access to the cluster (`helm template`, a client-side dry run, tools
+  that render the chart without `lookup`) every render makes new tokens: install with `helm`
+  itself, or give the tokens yourself.
+- To give a token yourself, create a Secret with it under the key `token`, and set `tokenSecret`
+  to its name and `tokenSha256` to the value that `alyvix-server --new-runner-token` printed for
+  it (or to `sha256sum` of the token, without a new line).
+- `runners.json` holds only the SHA-256 of each token. An init container copies it into the
+  configuration volume at every start of the server pod, and the pod template carries its
+  checksum: a change of the list starts the server pod again. An upgrade with the same list does
+  not.
+- A runner taken out of the list is revoked and its connections are closed, and Helm deletes its
+  Deployment, its volume and the token Secret of the chart. Put back with the same name and
+  tenant, it gets a new token and a new volume, and enrols again.
 
 ## No secret in the values
 
 No value of the chart holds a secret: the values only name Secrets and ConfigMaps that you
-create before the installation.
+create before the installation, and the chart makes the token Secrets of the runners itself.
 
 | Value | Kind | Key | Content |
 | --- | --- | --- | --- |
 | `server.database.passwordSecret` | Secret | `password` | the password of the database user |
 | `server.database.rootCertSecret` | Secret | `root.crt` | the CA certificate of PostgreSQL |
 | `server.jwtConfigMap` | ConfigMap | `mapping.json`, `jwt-public.pem` | the role mapping and the public key that checks the signed tokens (not secrets) |
-| `runners[].tokenSecret` | Secret | `token` | the one-time enrolment token of that runner |
+| `runners[].tokenSecret` | Secret | `token` | optional: the enrolment token of that runner, given by you, with `tokenSha256` |
 | `runner.authorityConfigMap` | ConfigMap | `ca.crt` | `/var/lib/alyvix/certs/internal/ca.crt` of the server |
 
 The authority certificate exists only after the first start of the server, so the order is:
 
 1. Create the two database Secrets and the ConfigMap of `server.jwtConfigMap`, and install the
-   chart with `runners: []`. An init container copies `mapping.json` and the key into the
-   configuration volume at every start of the server pod (the orchestrator sets the owner and
-   the mode of both files, which a mounted ConfigMap does not allow): after a change of the
-   ConfigMap, restart the pod.
+   chart with `runners: []`. An init container copies `mapping.json`, the key and `runners.json`
+   into the configuration volume at every start of the server pod (the orchestrator sets the
+   owner and the mode of these files, which a mounted ConfigMap or Secret does not allow): after a
+   change of the ConfigMap, restart the pod.
 2. Copy the authority certificate out of the server pod into the ConfigMap.
-3. Register each runner in the API, store its token in its Secret, add it to `runners`, and
-   upgrade the release.
+3. Add each runner to `runners`, and upgrade the release.
 
-The token is worth nothing once the runner has enrolled, but keep its Secret: the pod needs it to
-start.
+The token works no more once the runner has enrolled, but keep its Secret: the pod needs it to
+start, and the chart reads it back at every upgrade.
 
 ## Rules the chart keeps
 
@@ -158,5 +180,7 @@ bash packaging/container/check/kubernetes.sh
 
 It installs PostgreSQL with TLS and the chart with the commands of the wiki, checks that a pod
 that is not a runner reaches HTTPS of the server and not its runner endpoint, imports the
-license, adds one runner, and checks that the runner pod enrols, connects, reports the sandbox of its
-browser and runs a test case with the browser. The cluster is deleted at the end.
+license, adds one runner to the list, checks that the token Secret of the chart and
+`runners.json` of the server match and that a second upgrade keeps the token, and checks that the
+runner pod enrols, connects, reports the sandbox of its browser and runs a test case with the
+browser. The cluster is deleted at the end.

@@ -220,6 +220,11 @@ async fn the_routes_answer_over_http_only_to_who_may_ask() {
     // A tenant that does not exist is one that nobody may use, an administrator neither.
     assert_eq!(refused(server.get("/alpha/v1/nowhere/testcases", &admin).await), (StatusCode::FORBIDDEN, "forbidden".to_owned()));
     assert_eq!(refused(answer(server.request(Method::DELETE, "/alpha/v1/ours/runs", Some(&admin))).await), (StatusCode::METHOD_NOT_ALLOWED, "method_not_allowed".to_owned()));
+    // The runners are declared in runners.json of the server: the API creates and changes none.
+    for (method, path) in [(Method::POST, "/alpha/v1/super-admin/runners"), (Method::PUT, "/alpha/v1/super-admin/runners/1")] {
+        assert_eq!(refused(answer(server.request(method, path, Some(&admin))).await), (StatusCode::METHOD_NOT_ALLOWED, "method_not_allowed".to_owned()));
+    }
+    assert_eq!(refused(answer(server.request(Method::POST, "/alpha/v1/super-admin/runners/1/enrolment-token", Some(&admin))).await), (StatusCode::NOT_FOUND, "not_found".to_owned()));
     // The other versions keep their own errors.
     let (status, body) = server.get("/v6/nothing-here", &admin).await;
     assert!(status == StatusCode::NOT_FOUND && body.get("request_id").is_none(), "{body}");

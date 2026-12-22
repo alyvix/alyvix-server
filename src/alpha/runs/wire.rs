@@ -42,6 +42,11 @@ use crate::alpha::session::framing::{self, FramingError};
 /// sandbox.
 pub const PROTOCOL_VERSION: u32 = 4;
 
+/// The code of the refusal of an enrolment that may pass later: the runner is declared, but its
+/// tenant does not exist yet, or the server has not read a valid `runners.json` yet. The runner
+/// tries again by itself; any other refusal of its enrolment ends it.
+pub const ENROLMENT_WAITING: &str = "enrolment_waiting";
+
 /// How long a runner gives the installation of a package list: the runtime gives its installer
 /// 30 minutes, and the runner has a second timer a minute later.
 pub const INSTALL_TIME_LIMIT: Duration = Duration::from_secs(31 * 60);

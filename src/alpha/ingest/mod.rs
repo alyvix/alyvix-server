@@ -298,7 +298,7 @@ mod tests {
     use crate::alpha::entities::enums::{RevisionOrigin, RunExit};
     use crate::alpha::entities::{testcase_revisions, testcases};
     use crate::alpha::packages::{Pin, Refused};
-    use crate::alpha::repositories::runners::NewRunner;
+    use crate::alpha::repositories::runners::tests::declared;
     use crate::alpha::run_requests::RunRequests;
     use crate::alpha::runs::pool::NoPlace;
     use crate::alpha::scheduler::{Placed, Wanted};
@@ -455,7 +455,7 @@ mod tests {
         let testcase_id = manifest.testcase_id;
 
         // A runner and two schedules: one of them has a timeperiod with no moment inside.
-        let (runner, _token) = runners::create(db, NewRunner { name: "rome-1", tenant_id, location: "rome", slots: 2, created_by: None }).await.unwrap();
+        let runner = declared(db, "rome-1", tenant_id, "rome", 2).await;
         let never = timeperiods::ActiveModel {
             display_name: ActiveValue::Set("Never".to_owned()),
             object_name: ActiveValue::Set("never".to_owned()),

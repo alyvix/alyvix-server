@@ -10,7 +10,8 @@
 #   end-to-end.sh start FOLDER           starts it: the tenant `end-to-end` with its OpenTelemetry
 #                                        channel, a personal access token of the role editor for
 #                                        Studio, a package index with one package on the allow
-#                                        list, the runner and its enrolment, the license. FOLDER
+#                                        list, the runner declared in runners.json and its
+#                                        enrolment, the license. FOLDER
 #                                        must not exist; it gets the files of this run and
 #                                        studio.env, the variables of the test.
 #   end-to-end.sh stop FOLDER EVIDENCE   writes the logs of the containers and the file of the
@@ -85,9 +86,9 @@ start() {
     log "server"
     start_server
 
-    log "the administrator: tenant, channel, runner, token of Studio"
+    log "the administrator: tenant, channel, token of Studio"
     create_tenant
-    create_runner
+    copy_authority
     local created
     created=$(json 201 POST /alpha/v1/super-admin/tokens \
         "{\"name\": \"Studio of the end-to-end check\", \"role\": \"editor\", \"tenant_id\": $tenant_id, \"expires_in_days\": 1}")

@@ -90,7 +90,7 @@ fn is_label(value: &str) -> bool {
     (1..=LABEL_MAX).contains(&value.len()) && value.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
 }
 
-/// The name of a runner, checked when the body is read.
+/// The name of a runner, checked when `runners.json` is read.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(try_from = "String")]
 pub struct RunnerName(String);
@@ -109,7 +109,7 @@ impl RunnerName {
     }
 }
 
-/// The location of a runner, checked when the body is read.
+/// The location of a runner, checked when `runners.json` is read.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(try_from = "String")]
 pub struct Location(String);
@@ -154,7 +154,7 @@ impl PlaceLocation {
     }
 }
 
-/// The slots of a runner, checked when the body is read.
+/// The slots of a runner, checked when `runners.json` is read. One when it is not given.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(try_from = "i64")]
 pub struct Slots(i32);
@@ -167,40 +167,16 @@ impl TryFrom<i64> for Slots {
     }
 }
 
+impl Default for Slots {
+    fn default() -> Self {
+        Self(1)
+    }
+}
+
 impl Slots {
     pub fn get(self) -> i32 {
         self.0
     }
-}
-
-/// Body of `POST /alpha/v1/super-admin/runners`.
-#[derive(Debug, Deserialize, ToSchema)]
-#[serde(deny_unknown_fields)]
-pub struct RunnerCreate {
-    /// Unique among the runners.
-    #[schema(value_type = String, example = "rome-1", pattern = "^[A-Za-z0-9._-]{1,64}$")]
-    pub name: RunnerName,
-    /// The only tenant that the runner serves. It cannot be changed later.
-    pub tenant_id: i32,
-    /// The label that a schedule can ask for. Not `local`, which is the label of the slots of the
-    /// server.
-    #[serde(default)]
-    #[schema(value_type = String, default = "default", pattern = "^[A-Za-z0-9._-]{1,64}$")]
-    pub location: Location,
-    /// Runs at the same time on the runner.
-    #[schema(value_type = i32, minimum = 1, maximum = 64)]
-    pub slots: Slots,
-}
-
-/// Body of `PUT /alpha/v1/super-admin/runners/{runner_id}`: every field is required. The tenant
-/// of a runner is not among them: it is set at the creation, for good.
-#[derive(Debug, Deserialize, ToSchema)]
-#[serde(deny_unknown_fields)]
-pub struct RunnerUpdate {
-    #[schema(value_type = String, example = "rome", pattern = "^[A-Za-z0-9._-]{1,64}$")]
-    pub location: Location,
-    #[schema(value_type = i32, minimum = 1, maximum = 64)]
-    pub slots: Slots,
 }
 
 /// A runner of the registry. No token and no hash is ever shown.
@@ -260,27 +236,11 @@ pub struct RunnerListed {
     pub open_connections: Option<u32>,
 }
 
-/// A one-time enrolment token. It has no `Debug`, so that it never reaches a log.
-#[derive(Serialize, ToSchema)]
-pub struct EnrolmentToken {
-    /// Shown once: the server keeps only its hash. The runner reads it from its token file.
-    pub token: String,
-    pub expires_at: DateTime<Utc>,
-}
-
-/// Answer of `POST /alpha/v1/super-admin/runners`.
-#[derive(Serialize, ToSchema)]
-pub struct RunnerCreated {
-    pub runner: RunnerInfo,
-    pub enrolment: EnrolmentToken,
-}
-
-/// Answer of a change or of the revocation of a runner.
+/// Answer of the revocation of a runner.
 #[derive(Debug, Serialize, ToSchema)]
 pub struct RunnerChanged {
     pub runner: RunnerInfo,
-    /// The open connections of the runner were closed. A runner that was changed connects again,
-    /// with the new values.
+    /// The open connections of the runner were closed.
     pub connections_closed: bool,
     /// Why the connections could not be closed, and what to do.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1390,48 +1350,30 @@ mod tests {
 
     use super::*;
 
-    fn create(body: Value) -> Result<RunnerCreate, String> {
-        serde_json::from_value(body).map_err(|error| error.to_string())
-    }
-
-    fn update(body: Value) -> Result<RunnerUpdate, String> {
-        serde_json::from_value(body).map_err(|error| error.to_string())
-    }
-
-    #[test]
-    fn a_runner_is_created_with_a_safe_name_and_the_default_location() {
-        let created = create(json!({"name": "rome-1.eu_west", "tenant_id": 3, "slots": 2})).unwrap();
-        assert_eq!((created.name.as_str(), created.tenant_id, created.location.as_str(), created.slots.get()), ("rome-1.eu_west", 3, "default", 2));
-        let far = create(json!({"name": "s", "tenant_id": 1, "location": "oslo", "slots": 64})).unwrap();
-        assert_eq!((far.location.as_str(), far.slots.get()), ("oslo", 64));
+    fn read<T: serde::de::DeserializeOwned>(value: Value) -> Result<T, String> {
+        serde_json::from_value(value).map_err(|error| error.to_string())
     }
 
     #[test]
     fn a_name_or_a_location_outside_the_safe_characters_is_refused() {
         let long = "x".repeat(LABEL_MAX + 1);
         for name in ["", "rome 1", "röma", "a/b", "a\nb", long.as_str()] {
-            let refused = create(json!({"name": name, "tenant_id": 1, "slots": 1})).unwrap_err();
+            let refused = read::<RunnerName>(json!(name)).unwrap_err();
             assert!(refused.contains("A name has 1 to 64"), "{name:?}: {refused}");
+            assert!(read::<Location>(json!(name)).unwrap_err().contains("A location has"), "{name:?}");
         }
-        assert!(create(json!({"name": "x".repeat(LABEL_MAX), "tenant_id": 1, "slots": 1})).is_ok());
-        for location in ["", "a b", "a;b"] {
-            assert!(update(json!({"location": location, "slots": 1})).unwrap_err().contains("A location has"));
-        }
+        assert_eq!(read::<RunnerName>(json!("x".repeat(LABEL_MAX))).unwrap().as_str().len(), LABEL_MAX);
+        assert_eq!(read::<RunnerName>(json!("rome-1.eu_west")).unwrap().as_str(), "rome-1.eu_west");
+        assert_eq!((read::<Location>(json!("oslo")).unwrap().as_str(), Location::default().as_str()), ("oslo", "default"));
     }
 
     #[test]
-    fn slots_out_of_range_and_missing_or_unknown_fields_are_refused() {
+    fn slots_out_of_range_are_refused() {
         for slots in [json!(0), json!(-1), json!(65), json!(i64::MAX), json!("2"), json!(1.5)] {
-            assert!(create(json!({"name": "r", "tenant_id": 1, "slots": slots})).is_err(), "{slots}");
+            assert!(read::<Slots>(slots.clone()).is_err(), "{slots}");
         }
-        assert!(create(json!({"name": "r", "tenant_id": 1, "slots": 0})).unwrap_err().contains("1 to 64 slots"));
-        // Every runner has a tenant, and an update cannot give it another one.
-        assert!(create(json!({"name": "r", "slots": 1})).unwrap_err().contains("tenant_id"));
-        assert!(create(json!({"name": "r", "tenant_id": null, "slots": 1})).is_err());
-        assert!(update(json!({"tenant_id": 1, "location": "rome", "slots": 1})).unwrap_err().contains("unknown field"));
-        // An update sets every field: none is left out.
-        assert!(update(json!({"slots": 1})).unwrap_err().contains("location"));
-        assert!(create(json!({"name": "r", "tenant_id": 1, "slots": 1, "token": "x"})).unwrap_err().contains("unknown field"));
+        assert!(read::<Slots>(json!(0)).unwrap_err().contains("1 to 64 slots"));
+        assert_eq!((read::<Slots>(json!(64)).unwrap().get(), Slots::default().get()), (64, 1));
     }
 
     #[test]

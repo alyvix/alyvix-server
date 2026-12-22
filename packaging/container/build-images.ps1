@@ -15,7 +15,8 @@ Set-StrictMode -Version Latest
 $here = $PSScriptRoot
 $envFile = Join-Path $here 'images.env'
 $keys = 'SERVER_PACKAGE', 'SERVER_PACKAGE_SHA256', 'RUNTIME_WHEEL', 'SERVER_IMAGE', 'RUNNER_IMAGE', 'BROWSERS',
-    'EXTRA_PYTHON_PACKAGES', 'HOST_FILES_DIR', 'MAPPING_FILE', 'JWT_PUBLIC_KEY_FILE', 'RUNNER_MEMORY'
+    'EXTRA_PYTHON_PACKAGES', 'HOST_FILES_DIR', 'MAPPING_FILE', 'JWT_PUBLIC_KEY_FILE', 'RUNNER_MEMORY', 'RUNNER_TENANT', 'RUNNER_NAME',
+    'RUNNER_LOCATION', 'RUNNER_SLOTS'
 # Where an administrator finds the checksum of the server package.
 $sha256Help = 'Take it from the file SHA256SUMS published next to the package, or compute it on a copy you trust with: Get-FileHash -Algorithm SHA256 FILE (Windows) or sha256sum FILE (Linux).'
 

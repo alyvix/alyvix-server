@@ -9,10 +9,12 @@
 #
 # The first time it makes the database password (never printed), writes the files of the host
 # with their owners and modes, puts mapping.json and the key of the signed tokens into the
-# configuration volume, starts PostgreSQL and the server, and prints the next steps. Run it again
-# once the enrolment token of the runner is in its file: it then starts the runner too. Running it
-# again keeps the password and the volumes; it puts the two files in again and restarts the
-# server, so that a changed mapping.json is read.
+# configuration volume, starts PostgreSQL and the server, and prints the next steps. With
+# RUNNER_TENANT set in images.env it also makes the enrolment token of the runner (never printed),
+# declares the runner in runners.json of the configuration volume, and starts it: the runner
+# enrols by itself once a tenant with that name exists. Running it again keeps the password, the
+# token and the volumes; it puts the files in again and restarts the server, so that a changed
+# mapping.json is read.
 #
 # It also writes .env next to compose.yaml, so that every `docker compose` command run in this
 # folder finds the same files and images.
@@ -65,6 +67,12 @@ chmod 0600 "$password_file"
 # runner reads them as user 10001.
 [ -e "$authority_file" ] || install --mode 0644 /dev/null "$authority_file"
 [ -e "$token_file" ] || install --mode 0400 /dev/null "$token_file"
+if [ -n "$RUNNER_TENANT" ] && [ ! -s "$token_file" ]; then
+    # 32 random bytes in hex, as alyvix-server --new-runner-token makes them. Written in place:
+    # Compose mounts the file, not its name.
+    head --bytes 32 /dev/urandom | od --address-radix n --format x1 | tr --delete ' \n' > "$token_file"
+    echo "Made a new enrolment token for the runner $RUNNER_NAME in $token_file (only the runner reads it)."
+fi
 chown 10001:10001 "$token_file"
 chmod 0400 "$token_file"
 
@@ -90,11 +98,19 @@ superuser=$(compose exec -T postgres psql --username alyvix --dbname postgres --
 [ "$superuser" = f ] ||
     fail "The database was made by an earlier compose.yaml, in which the role alyvix of the server is the superuser of PostgreSQL. Move the data to a database of the current files, as docs/containers.md says in \"A database made by an earlier compose.yaml\" (the runs and the settings are kept), then run this script again."
 
-echo "== putting mapping.json and the key of the signed tokens into the configuration volume"
+echo "== putting mapping.json, the key of the signed tokens and runners.json into the configuration volume"
 seed=$(mktemp -d)
 trap 'rm -rf "$seed"' EXIT
 install -D --mode 0644 "$mapping" "$seed/etc/alyvix/mapping.json"
 install -D --mode 0644 "$jwt_key" "$seed/etc/alyvix/certs/jwt/public.pem"
+if [ -n "$RUNNER_TENANT" ]; then
+    # The server accepts only the runners of this file, each by the SHA-256 of its token. The
+    # values were checked when images.env was read: none needs escaping in JSON.
+    token_sha256=$(tr --delete '[:space:]' < "$token_file" | sha256sum | cut --delimiter ' ' --fields 1)
+    printf '{\n  "runners": [\n    {"name": "%s", "tenant": "%s", "location": "%s", "slots": %s, "token_sha256": "%s"}\n  ]\n}\n' \
+        "$RUNNER_NAME" "$RUNNER_TENANT" "$RUNNER_LOCATION" "$RUNNER_SLOTS" "$token_sha256" > "$seed/etc/alyvix/runners.json"
+    chmod 0644 "$seed/etc/alyvix/runners.json"
+fi
 # A one-time container on the volumes of the server; the orchestrator sets the owners and the
 # modes at its start.
 tar --create --file - --directory "$seed" etc |
@@ -122,15 +138,19 @@ compose exec -T server cat /var/lib/alyvix/certs/internal/ca.crt > "$authority_f
 grep --quiet 'BEGIN CERTIFICATE' "$authority_file" ||
     fail "The certificate of the internal authority could not be copied from the server. See why with: cd $here && docker compose logs server"
 
-# --- The runner, once its token is there ---------------------------------------------------------
+# --- The runner of RUNNER_TENANT ----------------------------------------------------------------
 
-if [ -s "$token_file" ]; then
+if [ -n "$RUNNER_TENANT" ]; then
     echo "== starting the runner"
     compose up --detach runner
     cat <<TEXT
 
-Alyvix Server and its runner run. The server answers on https://127.0.0.1:8443 (this machine only).
+Alyvix Server and its runner $RUNNER_NAME run. The server answers on https://127.0.0.1:8443 (this
+machine only). The runner is declared for the tenant "$RUNNER_TENANT", and enrols by itself once a
+tenant with that name exists. To create the tenant, with a token of an administrator:
+     POST https://127.0.0.1:8443/v6/super-admin/tenants     {"name": "$RUNNER_TENANT"}
 See the runner with GET /alpha/v1/super-admin/runners: it is "enrolled", with its connections.
+Without a license no scheduled run starts: see the wiki page "Install with containers".
 Logs: cd $here && docker compose logs runner
 TEXT
     exit 0
@@ -149,13 +169,12 @@ Next steps, in the folder $here
      docker compose run --rm --no-deps --volume "\$PWD/license.txt:/tmp/license.txt:ro" server --import-license /tmp/license.txt
      docker compose up --detach server
 
-2. A tenant and its runner, with a token of an administrator:
-     POST https://127.0.0.1:8443/v6/super-admin/tenants           {"name": "demo"}
-     POST https://127.0.0.1:8443/alpha/v1/super-admin/runners     {"name": "runner-1", "tenant_id": <id>, "slots": 2}
-   Keep the answer of the second call as answer.json: it holds the enrolment token of the runner,
-   which is shown once and works for one hour.
-
-3. The token of the runner: write it into its file, then run this script again to start the runner.
-     jq --raw-output --join-output '.enrolment.token' answer.json | sudo tee $token_file > /dev/null
+2. The runner. No runner is declared yet: set RUNNER_TENANT in images.env to the name of the
+   tenant that the runner serves (and RUNNER_NAME, RUNNER_LOCATION, RUNNER_SLOTS if you want
+   other values), then run this script again. It makes the token of the runner, declares the
+   runner in runners.json of the server and starts it:
      sudo $here/start.sh
+
+3. The tenant, with a token of an administrator. The runner enrols by itself once it exists:
+     POST https://127.0.0.1:8443/v6/super-admin/tenants     {"name": "<the name of RUNNER_TENANT>"}
 TEXT

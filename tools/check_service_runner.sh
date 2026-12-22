@@ -4,17 +4,19 @@
 
 # What an administrator does in the API for a runner that is a service of a host, against the
 # orchestrator and the web server of the same machine (the job "Runner service" of the workflow
-# Alpha, on Linux and on Windows). The job installs the server, the runtime and the service between
-# the three steps of this script:
+# Alpha, on Linux and on Windows). The job installs the server, the runtime and the service, and
+# declares the runner in runners.json, between the four steps of this script:
 #
 #   check_service_runner.sh files WORK    the key of the signed tokens and mapping.json, in the
 #                                         layout of the configuration folder of a server, in
 #                                         WORK/config; a token of an administrator for the steps
 #                                         below
 #   check_service_runner.sh prepare WORK  once the web server answers: a tenant with the secret and
-#                                         the parameter of the test case portal_login, the test
-#                                         case, and a runner of the tenant, whose one-time
-#                                         enrolment token is written to WORK/runner-token
+#                                         the parameter of the test case portal_login, and the
+#                                         test case
+#   check_service_runner.sh declared WORK once runners.json declares the runner service-runner
+#                                         for that tenant: the server registers it by itself, with
+#                                         one slot, not enrolled yet
 #   check_service_runner.sh run WORK      once the service runs: it enrols and connects, reports
 #                                         its runtime, Chromium and its browser sandbox, and one
 #                                         run of the test case with the browser happens on it;
@@ -35,7 +37,7 @@
 set -euo pipefail
 
 if [ "$#" -ne 2 ]; then
-    echo "usage: check_service_runner.sh files|prepare|run WORK" >&2
+    echo "usage: check_service_runner.sh files|prepare|declared|run WORK" >&2
     exit 2
 fi
 step=$1
@@ -61,8 +63,22 @@ prepare() {
     wait_until 180 "the web server answers on HTTPS" https_answers
     wait_until 60 "GET /alpha/v1/server answers 200 to an administrator" api_answers
     create_tenant_with_testcase http://127.0.0.1:8080
-    register_runner "$work/runner-token"
-    printf 'runner_id=%s\ntestcase_id=%s\n' "$runner_id" "$testcase_id" > "$work/ids"
+    printf 'tenant_id=%s\ntestcase_id=%s\n' "$tenant_id" "$testcase_id" > "$work/ids"
+}
+
+runner_registered() {
+    [ "$(request GET /alpha/v1/super-admin/runners)" = 200 ] &&
+        jq --exit-status --arg name "$runner_name" '.[] | select(.name == $name)' "$work/body" > /dev/null
+}
+# runners.json is read every 15 seconds; no step in the API makes the runner.
+declared() {
+    # shellcheck source=/dev/null
+    source "$work/ids"
+    wait_until 60 "the server registered the runner of runners.json" runner_registered
+    jq --exit-status --arg name "$runner_name" --argjson tenant "$tenant_id" \
+        '.[] | select(.name == $name) | .tenant_id == $tenant and .slots == 1 and (.enrolled | not) and .revoked_at == null' "$work/body" > /dev/null ||
+        fail "the registered runner is not the one of runners.json: $(jq --arg name "$runner_name" '.[] | select(.name == $name)' "$work/body")"
+    ok "$runner_name of runners.json is registered for the tenant $tenant ($tenant_id) with one slot, not enrolled yet"
 }
 
 site_answers() { curl --silent --fail --max-time 5 --output /dev/null http://127.0.0.1:8080/login/; }
@@ -130,6 +146,7 @@ run() {
     trap stop_site EXIT
     # The runner checks its browser before it connects, for two minutes at most.
     wait_until 300 "the service runner enrolled and connected" runner_connected
+    runner_id=$(jq --exit-status --arg name "$runner_name" '.[] | select(.name == $name) | .id' "$work/body")
     check_runner_report
     wait_until 30 "the page of the test case answers at http://127.0.0.1:8080/login/" site_answers
     run_with_browser
@@ -143,12 +160,16 @@ case "$step" in
         token=$(cat "$work/admin-token")
         prepare
         ;;
+    declared)
+        token=$(cat "$work/admin-token")
+        declared
+        ;;
     run)
         token=$(cat "$work/admin-token")
         run
         ;;
     *)
-        echo "usage: check_service_runner.sh files|prepare|run WORK" >&2
+        echo "usage: check_service_runner.sh files|prepare|declared|run WORK" >&2
         exit 2
         ;;
 esac

@@ -2,13 +2,15 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 
 # Alyvix Server in containers: PostgreSQL 18 with TLS, the server, and one runner. How to build
-# the images, prepare the files and enrol the runner: docs/containers.md.
+# the images, prepare the files and declare the runner: docs/containers.md. The server accepts
+# only the runners of runners.json in its configuration volume, which start.sh writes.
 #
 # Files of the host that this file mounts, given as variables:
 #   DB_PASSWORD_FILE   the database password; owner root, mode 0600 or 0400
 #   AUTHORITY_FILE     the certificate of the internal authority of the server
 #                      (/var/lib/alyvix/certs/internal/ca.crt in the server container)
-#   RUNNER_TOKEN_FILE  the one-time enrolment token of the runner; owner 10001, mode 0400
+#   RUNNER_TOKEN_FILE  the enrolment token of the runner, whose SHA-256 runners.json declares;
+#                      owner 10001, mode 0400
 # Optional: ALYVIX_RUNNER_MEMORY, the memory of the runner container (default 4g; start.sh takes
 # it from RUNNER_MEMORY of images.env).
 
@@ -94,7 +96,7 @@ services:
       - alyvix_db_password
     volumes:
       - pgtls:/pgtls:ro
-      # Configuration: config.json, mapping.json, the JWT key, the server id.
+      # Configuration: config.json, mapping.json, runners.json, the JWT key, the server id.
       - alyvix-config:/etc/alyvix
       # State: the master key and the secrets store, the license and its local key, the key of
       # the internal authority (sealed in the store). Protect and back up this volume.
@@ -105,7 +107,8 @@ services:
 
   runner:
     image: ${ALYVIX_RUNNER_IMAGE:-alyvix-runner:latest}
-    # The first start ends with an error when the server cannot be reached yet.
+    # The first start ends with an error when the server cannot be reached yet. While its tenant
+    # does not exist, the runner waits by itself.
     restart: unless-stopped
     read_only: true
     cap_drop: [ALL]

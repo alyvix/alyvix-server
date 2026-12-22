@@ -161,6 +161,11 @@ impl Paths {
         self.log_dir.join("runner")
     }
 
+    /// The runners that the orchestrator accepts, each with the hash of its token.
+    pub fn runners_file(&self) -> PathBuf {
+        self.config_dir.join("runners.json")
+    }
+
     /// The settings of a runner.
     pub fn runner_settings_file(&self) -> PathBuf {
         self.config_dir.join("runner.json")

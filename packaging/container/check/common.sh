@@ -8,7 +8,7 @@
 #   compose_files  the Compose files that come after compose.yaml, as an array (Compose only)
 #   work           an empty folder of this run
 #   tenant         the name of the tenant to create
-#   runner_name    the name of the runner to create
+#   runner_name    the name of the runner to declare
 # ALYVIX_CHECK_LICENSE_BUNDLE: see check.sh.
 # shellcheck shell=bash disable=SC2154
 
@@ -81,18 +81,18 @@ json() { expect "$1" "$2" "$3" --header 'Content-Type: application/json' --data 
 base64url() { base64 --wrap 0 | tr '+/' '-_' | tr --delete '='; }
 
 # The files of this run in $work, as an administrator gives them: the database password, the
-# empty files of the authority and of the token of the runner, the folder of the collector, and in
-# $seed the role mapping, the key of the signed tokens and the license. Sets $token, a token of an
-# administrator of $tenant.
+# empty file of the authority, the token of the runner, the folder of the collector, and in $seed
+# the role mapping, the key of the signed tokens, runners.json and the license. Sets $token, a
+# token of an administrator of $tenant.
 make_files() {
     # The database password, a file of root with mode 0600, as the orchestrator asks.
     export DB_PASSWORD_FILE="$work/db-password"
     (umask 0077 && random > "$DB_PASSWORD_FILE")
     sudo chown root:root "$DB_PASSWORD_FILE"
-    # Filled once the server and the runner exist. A bind mount keeps the file, so it is written in
-    # place, never replaced.
+    # Filled once the server exists. A bind mount keeps the file, so it is written in place, never
+    # replaced.
     export AUTHORITY_FILE="$work/authority.crt" RUNNER_TOKEN_FILE="$work/runner-token"
-    touch "$AUTHORITY_FILE" "$RUNNER_TOKEN_FILE"
+    touch "$AUTHORITY_FILE"
     export CHECK_OTEL_DIR="$work/otel"
     mkdir "$CHECK_OTEL_DIR"
     # The collector writes as its own user.
@@ -101,10 +101,28 @@ make_files() {
 
     seed="$work/seed"
     make_signing_files "$seed/etc/alyvix"
+    # The runner is declared before the tenant exists: the server registers it when the tenant
+    # comes. Its token is a file of the runner user.
+    declare_runner "$RUNNER_TOKEN_FILE" "$seed/etc/alyvix/runners.json"
+    sudo chown 10001:10001 "$RUNNER_TOKEN_FILE"
+    sudo chmod 0400 "$RUNNER_TOKEN_FILE"
     if [ -n "$license_bundle" ]; then
         tar --extract --gzip --file "$license_bundle" --directory "$seed"
     fi
     ok "made a database password, a key for the signed tokens and a token of an administrator"
+}
+
+# A new enrolment token of the runner $runner_name in the file $1, for this user only, and the
+# file $2, runners.json, which declares that runner with one slot for the tenant $tenant and the
+# SHA-256 of the token: what alyvix-server --new-runner-token and an administrator do.
+declare_runner() {
+    local token_file=$1 runners_file=$2 sha256
+    (umask 0077 && openssl rand -hex 32 | tr --delete '\n' > "$token_file")
+    sha256=$(sha256sum "$token_file" | cut --delimiter ' ' --fields 1)
+    mkdir -p "$(dirname "$runners_file")"
+    jq --null-input --arg name "$runner_name" --arg tenant "$tenant" --arg sha256 "$sha256" \
+        '{runners: [{name: $name, tenant: $tenant, slots: 1, token_sha256: $sha256}]}' > "$runners_file"
+    ok "runner $runner_name declared in $runners_file for the tenant $tenant; its token is in $token_file"
 }
 
 # The key of the signed tokens and the role mapping, as an administrator gives them, in the
@@ -173,18 +191,8 @@ create_tenant() {
     ok "OpenTelemetry channel of the tenant towards the collector"
 }
 
-# The runner $runner_name of the tenant ($runner_id), its enrolment token in its file and the
-# certificate of the internal authority.
-create_runner() {
-    local created
-    created=$(json 201 POST /alpha/v1/super-admin/runners "{\"name\": \"$runner_name\", \"tenant_id\": $tenant_id, \"slots\": 1}")
-    runner_id=$(jq --exit-status '.runner.id' <<< "$created")
-    # Written in place, then given to the user of the runner.
-    jq --exit-status --raw-output --join-output '.enrolment.token' <<< "$created" > "$RUNNER_TOKEN_FILE"
-    sudo chown 10001:10001 "$RUNNER_TOKEN_FILE"
-    sudo chmod 0400 "$RUNNER_TOKEN_FILE"
-    ok "runner $runner_name ($runner_id) created; its token is a file of the runner user, mode 400"
-
+# The certificate of the internal authority, copied for the runner.
+copy_authority() {
     compose exec -T server cat /var/lib/alyvix/certs/internal/ca.crt > "$AUTHORITY_FILE"
     chmod 0644 "$AUTHORITY_FILE"
     grep --quiet 'BEGIN CERTIFICATE' "$AUTHORITY_FILE" || fail "the certificate of the internal authority is missing"
@@ -196,10 +204,12 @@ runner_connected() {
         jq --exit-status --arg name "$runner_name" \
             '.[] | select(.name == $name) | .enrolled and (.open_connections // 0) >= 1' "$work/body" > /dev/null
 }
-# The site, the collector and the runner; the list of the runners stays in $work/body.
+# The site, the collector and the runner ($runner_id); the list of the runners stays in
+# $work/body.
 start_runner() {
     compose up --detach site otel-collector runner
     wait_until 180 "the runner enrolled and connected" runner_connected
+    runner_id=$(jq --exit-status --arg name "$runner_name" '.[] | select(.name == $name) | .id' "$work/body")
 }
 
 run_request_ended() {
@@ -231,16 +241,6 @@ create_tenant_with_testcase() {
     testcase_id=$(expect 201 POST "/alpha/v1/$tenant/testcases?name=portal_login" \
         --header 'Content-Type: application/vnd.alyvix.testcase+zip' --data-binary "@$testcase_file" | jq --exit-status --raw-output '.id')
     ok "test case uploaded ($testcase_id)"
-}
-
-# The runner $runner_name of the tenant $tenant_id with one slot ($runner_id); its one-time
-# enrolment token goes into the file $1, for this user only.
-register_runner() {
-    local created
-    created=$(json 201 POST /alpha/v1/super-admin/runners "{\"name\": \"$runner_name\", \"tenant_id\": $tenant_id, \"slots\": 1}")
-    runner_id=$(jq --exit-status '.runner.id' <<< "$created")
-    (umask 0077 && jq --exit-status --raw-output --join-output '.enrolment.token' <<< "$created" > "$1")
-    ok "runner $runner_name ($runner_id) created; its enrolment token is in $1"
 }
 
 # What the runner $runner_name said when it connected, read from the list of the runners in

@@ -50,7 +50,7 @@ use crate::desktop::viewer::{self, KeyboardHookMode};
 #[command(group(ArgGroup::new("mode").args([
     "orchestrator", "webserver", "client_rdp", "rdp_sessions", "license_request", "import_license", "migrate_legacy",
     "configure", "setup", "install_service", "uninstall_service", "fix_permissions", "db_tls_init", "new_master_key", "export_secrets",
-    "import_secrets", "runner", "install_runner_service", "uninstall_runner_service",
+    "import_secrets", "runner", "install_runner_service", "uninstall_runner_service", "new_runner_token",
 ])))]
 struct Cli {
     /// Run the Alyvix Orchestrator in this terminal (LocalSystem / root: an elevated prompt or sudo).
@@ -106,6 +106,11 @@ struct Cli {
     /// Windows: remove the service of a runner. Its folders are kept.
     #[arg(long)]
     uninstall_runner_service: bool,
+    /// Write a new enrolment token for a runner into FILE (a new or empty file), and print the
+    /// line "token_sha256" to put into the entry of the runner in runners.json on the server.
+    /// Run it on the machine of the runner: only the hash travels to the server.
+    #[arg(long, value_name = "FILE")]
+    new_runner_token: Option<PathBuf>,
     /// Apply again the permissions of every file and folder of Alyvix.
     #[arg(long)]
     fix_permissions: bool,
@@ -188,6 +193,7 @@ fn main() -> ExitCode {
         || cli.uninstall_service
         || cli.install_runner_service
         || cli.uninstall_runner_service
+        || cli.new_runner_token.is_some()
         || cli.fix_permissions
         || cli.db_tls_init.is_some()
         || cli.new_master_key
@@ -325,6 +331,8 @@ async fn dispatch(cli: Cli) -> Result<()> {
         commands::install_runner_service()
     } else if cli.uninstall_runner_service {
         commands::uninstall_runner_service()
+    } else if let Some(file) = cli.new_runner_token {
+        commands::new_runner_token(&file)
     } else if cli.fix_permissions {
         commands::fix_permissions()
     } else if let Some(dir) = cli.db_tls_init {

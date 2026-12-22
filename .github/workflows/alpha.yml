@@ -156,9 +156,10 @@ jobs:
   # as the wiki says: PostgreSQL with TLS, the orchestrator and the web server as services, the
   # runtime with its browser in a folder that only the administrators or root can change, the
   # runner service. The installation of the runner first refuses settings that users can change;
-  # then the runner is created in the API, enrolled with its one-time token, connects, and one run
-  # of a test case that opens a page with the browser happens on it
-  # (tools/check_service_runner.sh); then it is stopped and removed.
+  # then the runner gets a token from alyvix-server --new-runner-token and is declared in
+  # runners.json, the server registers it by itself, it enrols, connects, and one run of a test
+  # case that opens a page with the browser happens on it (tools/check_service_runner.sh); then it
+  # is stopped and removed.
   #
   # A run needs a seat of a license: the job takes the license of the workflow "Containers", the
   # secret ALYVIX_CHECK_LICENSE_BUNDLE (see the top of containers.yml), which was made for the host
@@ -468,20 +469,41 @@ jobs:
           sudo apparmor_parser --replace /etc/apparmor.d/alyvix-browsers
           sudo grep --quiet '^alyvix-browsers ' /sys/kernel/security/apparmor/profiles
 
-      - name: Create the tenant, the test case and the runner in the API
+      - name: Create the tenant and the test case in the API
         run: bash alyvix-server/tools/check_service_runner.sh prepare "$CHECK_WORK"
       - name: The routes of the tenant with the tokens of the identity provider (Linux)
         if: runner.os == 'Linux'
         run: bash alyvix-server/tools/check_identity_provider.sh check "$CHECK_WORK"
 
-      - name: Give the token to the service and start it (Windows)
+      # Wiki: Add a runner, step 2. The token goes straight into the file that the runner reads,
+      # and the line that the command prints goes into runners.json.
+      - name: Make the token of the runner and declare it in runners.json (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          $root = "$env:ProgramData\AlyvixRunner"
+          $PSNativeCommandUseErrorActionPreference = $true
           # Into the folder that the installation has closed to everybody but the runner, the
           # Administrators and SYSTEM.
-          Set-Content -NoNewline -Encoding ascii "$root\state\token.txt" (Get-Content -Raw "$env:CHECK_WORK\runner-token")
+          $line = & "$env:ProgramFiles\Alyvix\server\alyvix-server.exe" --new-runner-token "$env:ProgramData\AlyvixRunner\state\token.txt"
+          Set-Content -Encoding utf8NoBOM "$env:ProgramData\Alyvix\runners.json" "{`"runners`": [{`"name`": `"service-runner`", `"tenant`": `"service-check`", `"slots`": 1, $line}]}"
+          $size = (Get-Item "$env:ProgramData\AlyvixRunner\state\token.txt").Length
+          if ($size -ne 64) { throw "the token file has $size bytes, not 64" }
+      - name: Make the token of the runner and declare it in runners.json (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo install -d -o alyvix-runner -g alyvix-runner -m 0700 /var/lib/alyvix-runner
+          # As the runner account: the file is its own, with mode 0600.
+          line=$(sudo -u alyvix-runner alyvix-server --new-runner-token /var/lib/alyvix-runner/token)
+          printf '{"runners": [{"name": "service-runner", "tenant": "service-check", "slots": 1, %s}]}\n' "$line" |
+            sudo tee /etc/alyvix/runners.json > /dev/null
+          test "$(sudo stat --format='%U %a %s' /var/lib/alyvix-runner/token)" = "alyvix-runner 600 64"
+      - name: The server registers the declared runner
+        run: bash alyvix-server/tools/check_service_runner.sh declared "$CHECK_WORK"
+
+      - name: Start the service (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
           Start-Service AlyvixRunner
           $service = Get-CimInstance Win32_Service -Filter "Name='AlyvixRunner'"
           if ($service.State -ne 'Running' -or $service.StartMode -ne 'Auto' -or $service.StartName -ne 'NT SERVICE\AlyvixRunner') {
@@ -490,11 +512,9 @@ jobs:
           $process = Get-CimInstance Win32_Process -Filter "ProcessId=$($service.ProcessId)"
           $owner = Invoke-CimMethod -InputObject $process -MethodName GetOwner
           if ("$($owner.Domain)\$($owner.User)" -ne 'NT SERVICE\AlyvixRunner') { throw "the process runs as $($owner.Domain)\$($owner.User)" }
-      - name: Give the token to the service and start it (Linux)
+      - name: Start the service (Linux)
         if: runner.os == 'Linux'
         run: |
-          sudo install -d -o alyvix-runner -g alyvix-runner -m 0700 /var/lib/alyvix-runner
-          sudo install -o alyvix-runner -g alyvix-runner -m 0600 "$CHECK_WORK/runner-token" /var/lib/alyvix-runner/token
           # Which protection of the unit, if any, takes the sandbox from the browser: the browser
           # check of the runtime under the unit as it is, then with each protection turned off,
           # one at a time. This only reports; the next step fails when the runner says that its

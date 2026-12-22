@@ -102,11 +102,17 @@ networkPolicy:
     - 169.254.0.0/16
     - fd00:ec2::/32
 
-# One entry for each runner of the registry (POST /alpha/v1/super-admin/runners). Each one is a
-# workload with one copy and its own volume: a runner has one enrolment token and one key, so a
-# second copy of the same runner is not possible. The tenant and the slots are set in the
-# registry, not here.
+# The runners of this installation. The chart writes runners.json for the server from this list,
+# so the runner endpoint accepts exactly these runners; a runner taken out of the list is revoked.
+# Each one is a workload with one copy and its own volume: a runner has one enrolment token and
+# one key, so a second copy of the same runner is not possible. The chart makes the token of each
+# runner in a Secret and keeps it across upgrades. A change of this list starts the server again.
 runners: []
-#  - name: rome-1                         # the name in the registry, a DNS label here
-#    tenant: rome                         # for the reader only
-#    tokenSecret: alyvix-runner-rome-1    # an existing Secret with the token under the key `token`
+#  - name: rome-1                         # the name of the runner, a DNS label here
+#    tenant: rome                         # the name of its tenant; it may be created later
+#    location: rome-dc                    # default: default
+#    slots: 2                             # runs at the same time, default: 1
+#    # Only to give the token yourself: an existing Secret with the token under the key `token`,
+#    # and the value that `alyvix-server --new-runner-token` printed for it.
+#    tokenSecret: alyvix-runner-rome-1
+#    tokenSha256: 0f3c...

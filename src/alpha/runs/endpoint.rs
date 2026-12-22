@@ -6,9 +6,12 @@
 //!
 //! - TLS 1.3. A certificate that is not of the internal authority fails the handshake.
 //! - A caller without a certificate can only enrol: one small message is read from it, with a
-//!   one-time token, and the connection is closed after the answer.
+//!   one-time token, and the connection is closed after the answer. The token must be the one of
+//!   a runner of `runners.json` (`super::declared`): a hash that only the registry has enrols
+//!   nothing.
 //! - A caller with a certificate is looked up in the registry by the fingerprint of the
-//!   certificate. When it is unknown or revoked the connection is closed and nothing is read.
+//!   certificate. When it is unknown or revoked, or when `runners.json` does not declare its name
+//!   for its tenant, the connection is closed and nothing is read.
 //! - A runner that is known says who it is (`hello`), installs the package lists that the
 //!   schedules of its tenant need now (`prepare`), and then waits. Its connection is a free slot
 //!   of the pool until a run takes it or it ends.
@@ -18,7 +21,7 @@ use std::net::IpAddr;
 use std::path::PathBuf;
 use std::fmt::Arguments;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::Duration;
 
 use rustls::ServerConfig;
@@ -30,12 +33,13 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot};
 use tokio_rustls::TlsAcceptor;
 use tokio_util::sync::CancellationToken;
 
+use super::declared::Accepted;
 use super::pool::{Capacity, Runner, RunnerPool};
 use super::remote;
 use super::run::{Executed, Failure, Request};
 use super::wire::{self, Certificate, FromOrchestrator, FromRunner, INSTALL_TIME_LIMIT};
 use crate::alpha::entities::runners::Model;
-use crate::alpha::repositories::runners;
+use crate::alpha::repositories::runners::{self, token_sha256};
 use crate::alpha::scheduler::package_lists;
 use crate::pki::{InternalCa, RunnerCertificate};
 
@@ -80,8 +84,11 @@ pub struct Endpoint {
     report_max_bytes: u64,
     heartbeat: Duration,
     /// One token for each runner with a connection; cancelled when the runner is revoked or
-    /// changed.
+    /// changed, or is no longer accepted.
     connected: Mutex<HashMap<i64, CancellationToken>>,
+    /// The runners of `runners.json` as the last pass resolved them. `None` until a valid file
+    /// was read: then no runner is accepted.
+    declared: RwLock<Option<Arc<Accepted>>>,
     pending: WaitingPlaces,
     /// The callers that were turned away since the count was last written in the log.
     refusals: AtomicU64,
@@ -173,6 +180,7 @@ impl Endpoint {
             report_max_bytes,
             heartbeat,
             connected: Mutex::new(HashMap::new()),
+            declared: RwLock::new(None),
             pending: WaitingPlaces::default(),
             refusals: AtomicU64::new(0),
         })
@@ -243,6 +251,21 @@ impl Endpoint {
         self.pool.capacity()
     }
 
+    /// What the endpoint accepts from now on: the result of a pass over `runners.json`. The caller
+    /// closes the connections of the runners that are no longer accepted.
+    pub fn accept(&self, accepted: Accepted) {
+        *self.declared.write().unwrap_or_else(PoisonError::into_inner) = Some(Arc::new(accepted));
+    }
+
+    pub(super) fn declared(&self) -> Option<Arc<Accepted>> {
+        self.declared.read().unwrap_or_else(PoisonError::into_inner).clone()
+    }
+
+    /// Whether `runners.json` declares the runner of a row, for the tenant of the row.
+    fn accepts(&self, runner: &Model) -> bool {
+        self.declared().is_some_and(|accepted| accepted.accepts(&runner.name, runner.tenant_id))
+    }
+
     /// Closes at once the connections of a runner that was revoked or changed, also during a run.
     /// A runner that was changed connects again, with what the registry says now.
     pub fn disconnect(&self, runner_id: i64) {
@@ -255,11 +278,11 @@ impl Endpoint {
         self.connected.lock().unwrap_or_else(PoisonError::into_inner).entry(runner_id).or_default().child_token()
     }
 
-    /// What the registry says of a runner now. `None`: it is revoked, or the registry cannot be
-    /// read, and then its connection is closed.
+    /// What the registry says of a runner now. `None`: it is revoked or no longer declared, or the
+    /// registry cannot be read, and then its connection is closed.
     async fn registered(&self, runner_id: i64) -> Option<Model> {
         match runners::by_id(&self.db, runner_id).await {
-            Ok(runner) => runner.filter(|runner| runner.revoked_at.is_none()),
+            Ok(runner) => runner.filter(|runner| runner.revoked_at.is_none() && self.accepts(runner)),
             Err(error) => {
                 tracing::error!("The registry of the runners cannot be read: {error}");
                 None
@@ -298,29 +321,59 @@ impl Endpoint {
             self.refuse(format_args!("A runner that asked to enrol speaks version {protocol_version} of the runner protocol, this server version {}: {address}", wire::PROTOCOL_VERSION));
             refused("protocol_version", &format!("This server speaks version {} of the runner protocol.", wire::PROTOCOL_VERSION))
         } else {
-            match runners::enrol(&self.db, &token, |runner_id| self.ca.sign_runner(&request_pem, runner_id)).await {
-                Ok(Some((runner, certificate))) => {
-                    tracing::info!("The runner \"{}\" enrolled from {address}", runner.name);
-                    FromOrchestrator::Enrolled(certificate_message(certificate))
-                }
-                Ok(None) => {
-                    self.refuse(format_args!("An enrolment with a token that is unknown, used or expired was refused: {address}"));
-                    refused("enrolment_refused", "The enrolment token is unknown, was used before, or is expired.")
-                }
-                Err(error) => {
-                    tracing::error!("An enrolment failed, and its token is used up: {address}: {error:#}");
-                    refused("enrolment_failed", "The enrolment failed. Create a new enrolment token for the runner.")
-                }
+            match self.declared_runner(&token) {
+                Err(answer) => answer,
+                Ok((name, tenant_id)) => match runners::enrol(&self.db, &name, tenant_id, &token, |runner_id| self.ca.sign_runner(&request_pem, runner_id)).await {
+                    Ok(Some((runner, certificate))) => {
+                        tracing::info!("The runner \"{}\" enrolled from {address}", runner.name);
+                        FromOrchestrator::Enrolled(certificate_message(certificate))
+                    }
+                    Ok(None) => {
+                        self.refuse(format_args!("The runner \"{name}\" asked to enrol with a token that was used before, or it is revoked: {address}"));
+                        refused(
+                            "enrolment_refused",
+                            "The token was used before, or the runner is revoked. Make a new token for the runner (alyvix-server --new-runner-token) and put its token_sha256 into runners.json on the server.",
+                        )
+                    }
+                    Err(error) => {
+                        tracing::error!("The enrolment of the runner \"{name}\" failed, and its token is used up: {address}: {error:#}");
+                        refused("enrolment_failed", "The enrolment failed. Make a new token for the runner (alyvix-server --new-runner-token) and put its token_sha256 into runners.json on the server.")
+                    }
+                },
             }
         };
         let _ = wire::send(writer, &answer).await;
+    }
+
+    /// The runner of `runners.json` that an enrolment token belongs to, with the tenant that the
+    /// last pass resolved for it. Otherwise the answer to the caller: a token that no declared
+    /// runner has is refused, and one whose runner waits for its tenant is told to try again.
+    fn declared_runner(&self, token: &str) -> Result<(String, i32), FromOrchestrator> {
+        let waiting = |message: &str| refused(wire::ENROLMENT_WAITING, message);
+        let Some(accepted) = self.declared() else {
+            return Err(waiting("The server has not read a valid runners.json yet. The runner tries again by itself."));
+        };
+        match accepted.by_token(&token_sha256(token)) {
+            None => {
+                self.refuse(format_args!("An enrolment with a token that runners.json does not declare was refused"));
+                Err(refused("enrolment_refused", "The token is not declared in runners.json on the server. Put its token_sha256 into the entry of the runner there."))
+            }
+            Some((name, standing)) => match standing.tenant_id {
+                Some(tenant_id) => Ok((name.to_owned(), tenant_id)),
+                None => Err(waiting("The runner is declared in runners.json, but its tenant does not exist yet. The runner tries again by itself.")),
+            },
+        }
     }
 
     /// The first message of a caller with a certificate. `None`: it is not a runner that may wait
     /// for runs.
     async fn known(&self, fingerprint: &[u8], reader: &mut (impl AsyncBufRead + Unpin), writer: &mut (impl AsyncWrite + Unpin), address: &str) -> Option<(Model, Vec<String>)> {
         let runner = match runners::with_certificate(&self.db, fingerprint).await {
-            Ok(Some(runner)) => runner,
+            Ok(Some(runner)) if self.accepts(&runner) => runner,
+            Ok(Some(runner)) => {
+                self.refuse(format_args!("The runner \"{}\" has a certificate, but runners.json does not declare it for its tenant: its connection was refused ({address})", runner.name));
+                return None;
+            }
             Ok(None) => {
                 self.refuse(format_args!("A certificate that no runner has, or of a revoked runner, was refused: {address}"));
                 return None;

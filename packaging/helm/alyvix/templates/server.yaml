@@ -79,6 +79,10 @@ spec:
       labels:
         {{- include "alyvix.selector" . | nindent 8 }}
         app.kubernetes.io/component: server
+      # runners.json is copied at the start only: a new list of runners starts the server again.
+      # The tokens of the chart are read back, so the value changes only when the list changes.
+      annotations:
+        alyvix.com/runners-checksum: {{ (include "alyvix.runners" . | fromJson).file | sha256sum }}
     spec:
       # The license is bound to this host name.
       hostname: {{ .Values.server.hostname }}
@@ -93,8 +97,9 @@ spec:
       securityContext:
         seccompProfile:
           type: RuntimeDefault
-      # mapping.json and the key of the signed tokens are copied, not mounted: the orchestrator
-      # sets the owner and the mode of both files at its start, which a mounted ConfigMap refuses.
+      # mapping.json, runners.json and the key of the signed tokens are copied, not mounted: the
+      # orchestrator sets the owner and the mode of these files at its start, which a mounted
+      # ConfigMap or Secret refuses.
       initContainers:
         - name: sign-in-files
           image: "{{ .Values.image.server.repository }}:{{ .Values.image.server.tag }}"
@@ -106,6 +111,7 @@ spec:
               mkdir -p /etc/alyvix/certs/jwt
               && cp /sign-in/mapping.json /etc/alyvix/mapping.json
               && cp /sign-in/jwt-public.pem /etc/alyvix/certs/jwt/public.pem
+              && cp /runners/runners.json /etc/alyvix/runners.json
           # Root writes into the volume of root; no capability is needed for that.
           securityContext:
             runAsUser: 0
@@ -118,6 +124,9 @@ spec:
               mountPath: /etc/alyvix
             - name: sign-in
               mountPath: /sign-in
+              readOnly: true
+            - name: runners
+              mountPath: /runners
               readOnly: true
       containers:
         - name: server
@@ -192,6 +201,13 @@ spec:
                 path: mapping.json
               - key: jwt-public.pem
                 path: jwt-public.pem
+        - name: runners
+          secret:
+            secretName: {{ $fullname }}-runners
+            defaultMode: 0400
+            items:
+              - key: runners.json
+                path: runners.json
         # The orchestrator refuses a password file that is not root's with mode 0400 or 0600.
         - name: db-password
           secret:

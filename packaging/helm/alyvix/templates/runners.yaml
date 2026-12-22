@@ -1,19 +1,40 @@
 # SPDX-FileCopyrightText: 2026 Alan Pipitone
 # SPDX-License-Identifier: AGPL-3.0-or-later
 
-{{- /* One workload and one volume for each runner of the registry. */}}
+{{- /* runners.json for the server, and a token, a workload and a volume for each runner. */}}
 {{- $fullname := include "alyvix.fullname" . }}
 {{- $runner := .Values.runner }}
-{{- $names := dict }}
+{{- $declared := include "alyvix.runners" . | fromJson }}
+# The server copies it into its configuration at every start: it declares the runners that the
+# runner endpoint accepts. Only the SHA-256 of each token is in it.
+apiVersion: v1
+kind: Secret
+metadata:
+  name: {{ $fullname }}-runners
+  labels:
+    {{- include "alyvix.labels" . | nindent 4 }}
+    app.kubernetes.io/component: server
+type: Opaque
+data:
+  runners.json: {{ $declared.file | b64enc }}
 {{- range .Values.runners }}
-{{- if not (regexMatch "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$" (toString .name)) }}
-{{- fail (printf "runners: %q is not a valid name; use lower-case letters, digits and '-'" (toString .name)) }}
-{{- end }}
-{{- if hasKey $names .name }}
-{{- fail (printf "runners: %q is listed twice" .name) }}
-{{- end }}
-{{- $_ := set $names .name true }}
 {{- $name := printf "%s-runner-%s" $fullname .name | trunc 63 | trimSuffix "-" }}
+{{- $token := index $declared.tokens (toString .name) }}
+{{- if $token.token }}
+---
+# The enrolment token, made once: an upgrade reads it back and keeps it.
+apiVersion: v1
+kind: Secret
+metadata:
+  name: {{ $token.secret }}
+  labels:
+    {{- include "alyvix.labels" $ | nindent 4 }}
+    app.kubernetes.io/component: runner
+    alyvix.com/runner: {{ .name }}
+type: Opaque
+data:
+  token: {{ $token.token | b64enc }}
+{{- end }}
 ---
 apiVersion: v1
 kind: PersistentVolumeClaim
@@ -35,7 +56,7 @@ metadata:
     app.kubernetes.io/component: runner
     alyvix.com/runner: {{ .name }}
   annotations:
-    alyvix.com/tenant: {{ .tenant | default "" | quote }}
+    alyvix.com/tenant: {{ .tenant | quote }}
 spec:
   # One copy: the runner has one enrolment token and one key in its volume.
   replicas: 1
@@ -105,7 +126,7 @@ spec:
           projected:
             sources:
               - secret:
-                  name: {{ required (printf "runners: %s needs tokenSecret" .name) .tokenSecret }}
+                  name: {{ $token.secret }}
                   items:
                     - key: token
                       path: alyvix_runner_token

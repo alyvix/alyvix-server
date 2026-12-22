@@ -193,7 +193,10 @@ mod tests {
         let _ = versions::router().merge(alpha::router());
         let document = openapi(true);
         assert!(document.paths.paths.contains_key("/alpha/v1/server"));
-        assert!(document.paths.paths.contains_key("/alpha/v1/super-admin/runners/{runner_id}/enrolment-token"));
+        // Runners are declared in runners.json: the API lists and revokes them only.
+        let runner = &document.paths.paths["/alpha/v1/super-admin/runners/{runner_id}"];
+        assert!(runner.delete.is_some() && runner.put.is_none() && document.paths.paths["/alpha/v1/super-admin/runners"].post.is_none());
+        assert!(!document.paths.paths.contains_key("/alpha/v1/super-admin/runners/{runner_id}/enrolment-token"));
         assert!(document.paths.paths.contains_key("/alpha/v1/{tenant_name}/testcases/{testcase_id}/revisions/{revision_id}/archive"));
         assert!(document.paths.paths.contains_key("/alpha/v1/{tenant_name}/testcases/{testcase_id}/lease"));
         assert!(document.paths.paths.contains_key("/alpha/v1/{tenant_name}/runs/{run_id}/screenshots/{span_id}/{role}"));

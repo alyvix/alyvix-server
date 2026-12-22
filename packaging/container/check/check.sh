@@ -5,17 +5,18 @@
 # End-to-end check of the container deployment (compose.yaml with check/compose.check.yaml and
 # check/compose.nats.yaml):
 #
-#  1. PostgreSQL with TLS and the server start; the role of the server is no superuser and owns
-#     its database, and the superuser cannot log in over the network; the server runs as
-#     compose.yaml says (users, capabilities, files).
-#  2. An administrator creates a tenant, its OpenTelemetry channel, its NATS channel, a secret, a
-#     test case and a runner in the API, and gives the enrolment token to the runner container.
+#  1. PostgreSQL with TLS and the server start, with a runner declared in runners.json for a
+#     tenant that does not exist yet; the role of the server is no superuser and owns its
+#     database, and the superuser cannot log in over the network; the server runs as compose.yaml
+#     says (users, capabilities, files).
+#  2. An administrator creates the tenant, its OpenTelemetry channel, its NATS channel, a secret
+#     and a test case in the API; the server registers the declared runner by itself.
 #     The allow list of the Python packages of the tenant is sent and read back in the text
 #     format. A NATS server that asks every client for a certificate starts, with a Telegraf that
 #     reads the subjects of the channel as InfluxDB line protocol.
-#  3. The runner enrols and connects; it runs as compose.yaml says, it reaches the runner endpoint
-#     of the server and not the database, and the browser starts with its sandbox under the
-#     system call filter of the image.
+#  3. The runner enrols with its token and connects; it runs as compose.yaml says, it reaches the
+#     runner endpoint of the server and not the database, and the browser starts with its sandbox
+#     under the system call filter of the image.
 #  4. A schedule is created; its run happens on the runner, and its measures reach the
 #     collector, and Telegraf through NATS: the lines say what the API says of the measures.
 #  5. A package with compiled code, which the runner image does not have, goes on the allow list
@@ -223,6 +224,7 @@ echo "password_file $(stat --format '%U %a' /run/secrets/alyvix_db_password)"
 echo "master_key $(stat --format '%U %a' /var/lib/alyvix/secrets/master.key)"
 echo "server_id $(cat /etc/alyvix/server_id)"
 echo "server_id_file $(stat --format '%U:%G %a' /etc/alyvix/server_id)"
+echo "runners_file $(stat --format '%U:%G %a' /etc/alyvix/runners.json)"
 echo "host_name $(cat /proc/sys/kernel/hostname)"
 echo "license_keys $(cat /etc/alyvix/certs/alyvix/public.pem /etc/alyvix/certs/alyvix/signature/public.pem | grep --count 'BEGIN PUBLIC KEY')"
 if grep --quiet --extended-regexp '"(encrypted_)?password"' /etc/alyvix/config.json; then
@@ -251,6 +253,8 @@ ok "config.json holds no password, clear or encrypted"
 ok "the master key is in the state volume, root 600"
 [ "$(fact server_id_file)" = "root:alyvix-web 640" ] || fail "the server id file is $(fact server_id_file), so the web server cannot read it"
 ok "the web server can read the server id, other users cannot"
+[ "$(fact runners_file)" = "root:alyvix-web 640" ] || fail "runners.json is $(fact runners_file), not root:alyvix-web 640"
+ok "the web server can read runners.json and not change it, other users cannot read it"
 [ "$(fact host_name)" = alyvix-server ] || fail "the host name is $(fact host_name)"
 ok "the host name is fixed: alyvix-server"
 [ "$(fact license_keys)" = 2 ] || fail "the public keys of the license service are not in the configuration volume"
@@ -262,7 +266,7 @@ ok "the server container has its own process namespace, every capability dropped
 
 # --- 2. What an administrator does in the API ----------------------------------------------
 
-log "the administrator: tenant, channels, secret, test case, runner"
+log "the administrator: tenant, channels, secret, test case"
 create_tenant
 create_nats_channel
 
@@ -293,7 +297,7 @@ testcase_id=$(expect 201 POST "/alpha/v1/$tenant/testcases?name=portal_login" \
     --header 'Content-Type: application/vnd.alyvix.testcase+zip' --data-binary "@$testcase_file" | jq --exit-status --raw-output '.id')
 ok "test case uploaded ($testcase_id)"
 
-create_runner
+copy_authority
 
 log "NATS"
 compose up --detach nats telegraf

@@ -2,9 +2,11 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 //! The admin commands of the executable. The WiX package, the Linux
-//! package and an admin all run the same code. Every command needs an elevated prompt or root;
-//! passphrases are read with a hidden prompt, never from the command line.
+//! package and an admin all run the same code. Every command needs an elevated prompt or root,
+//! but `--new-runner-token`, which the account of a runner may run; passphrases are read with a
+//! hidden prompt, never from the command line.
 
+use std::io::Write;
 use std::net::{Ipv4Addr, SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -18,6 +20,7 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
 
+use crate::alpha::runs::declared;
 use crate::config::{self, Overrides, Settings};
 use crate::db::legacy::{self, MigrateOptions};
 use crate::license::LicenseService;
@@ -272,6 +275,43 @@ pub async fn import_secrets(overrides: &Overrides, file: &Path) -> Result<()> {
     }
     println!("Imported {imported} secrets with the master key of this machine. Start the Alyvix Orchestrator.");
     Ok(())
+}
+
+/// `--new-runner-token FILE`: a new token for a runner in `FILE`, and the line with its hash for
+/// the entry of the runner in `runners.json`. On the machine of the runner only the hash leaves
+/// it, never the token.
+pub fn new_runner_token(file: &Path) -> Result<()> {
+    let sha256 = write_new_runner_token(file)?;
+    eprintln!("Written a new runner token into {}. Put this line into the entry of the runner in runners.json on the server:", file.display());
+    println!("{}", token_line(&sha256));
+    Ok(())
+}
+
+fn token_line(sha256: &str) -> String {
+    format!("\"token_sha256\": \"{sha256}\"")
+}
+
+/// Writes a new token into `file`, a new file or an empty one, and returns its SHA-256 in hex.
+/// A file that is not empty is refused: it may hold the token of a runner. Linux: the file has
+/// mode 0600, so that only its owner reads it. Windows: it takes the permissions of its folder,
+/// such as the state folder that `--install-runner-service` closes to all but the runner, the
+/// Administrators and SYSTEM.
+fn write_new_runner_token(file: &Path) -> Result<String> {
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let mut out = options.open(file).with_context(|| format!("create {}", file.display()))?;
+    if out.metadata().with_context(|| format!("read {}", file.display()))?.len() > 0 {
+        bail!("{} is not empty: it may hold the token of a runner, so it is not overwritten. Give the name of a new file, or empty this one first.", file.display());
+    }
+    // An empty file that was there keeps its owner, and gets the mode of a new one.
+    #[cfg(unix)]
+    out.set_permissions(std::os::unix::fs::PermissionsExt::from_mode(0o600)).with_context(|| format!("make {} readable by its owner only", file.display()))?;
+    let (token, sha256) = declared::new_token();
+    out.write_all(token.expose().as_bytes()).with_context(|| format!("write {}", file.display()))?;
+    out.sync_all().with_context(|| format!("flush {}", file.display()))?;
+    Ok(sha256)
 }
 
 #[cfg(windows)]
@@ -775,5 +815,40 @@ mod windows_services {
             let error = refusal(&content.to_string());
             assert!(error.contains("can be changed by"), "{error}");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use sha2::{Digest, Sha256};
+
+    use super::{token_line, write_new_runner_token};
+    use crate::platform::identity::hex;
+
+    #[test]
+    fn a_new_runner_token_goes_into_a_new_or_empty_file_and_its_line_has_the_hash_of_the_file() {
+        let folder = std::env::temp_dir().join(format!("alyvix-runner-token-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir(&folder).unwrap();
+        let file = folder.join("token");
+        let sha256 = write_new_runner_token(&file).unwrap();
+        let token = std::fs::read_to_string(&file).unwrap();
+        assert!(token.len() == 64 && token.bytes().all(|digit| digit.is_ascii_hexdigit()), "{token}");
+        assert_eq!(sha256, hex(&Sha256::digest(token.as_bytes())));
+        #[cfg(unix)]
+        assert_eq!(std::os::unix::fs::PermissionsExt::mode(&std::fs::metadata(&file).unwrap().permissions()) & 0o777, 0o600);
+        // The line goes into an entry of runners.json as it is.
+        let entry: serde_json::Value = serde_json::from_str(&format!("{{{}}}", token_line(&sha256))).unwrap();
+        assert_eq!(entry["token_sha256"], sha256.as_str());
+
+        // A file with a token is not overwritten.
+        let error = format!("{:#}", write_new_runner_token(&file).unwrap_err());
+        assert!(error.contains("is not empty"), "{error}");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), token);
+        // An empty file takes a token.
+        let empty = folder.join("empty");
+        std::fs::write(&empty, "").unwrap();
+        let other = write_new_runner_token(&empty).unwrap();
+        assert!(other != sha256 && std::fs::metadata(&empty).unwrap().len() == 64);
+        std::fs::remove_dir_all(&folder).unwrap();
     }
 }

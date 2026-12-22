@@ -59,9 +59,6 @@ async fn rebuilding_turn() -> ApiResult<SemaphorePermit<'static>> {
     server::server_info,
     server::sign_in,
     runners::list_runners,
-    runners::create_runner,
-    runners::update_runner,
-    runners::new_enrolment_token,
     runners::revoke_runner,
     packages::list_packages,
     packages::replace_packages,
@@ -126,9 +123,8 @@ pub fn router() -> Router<AppState> {
         Router::new()
             .route("/server", get(server::server_info))
             .route("/sign-in", get(server::sign_in))
-            .route("/super-admin/runners", get(runners::list_runners).post(runners::create_runner))
-            .route("/super-admin/runners/{runner_id}", put(runners::update_runner).delete(runners::revoke_runner))
-            .route("/super-admin/runners/{runner_id}/enrolment-token", post(runners::new_enrolment_token))
+            .route("/super-admin/runners", get(runners::list_runners))
+            .route("/super-admin/runners/{runner_id}", delete(runners::revoke_runner))
             .route("/super-admin/tenants/{tenant_id}/packages", get(packages::list_packages).put(packages::replace_packages))
             .route("/super-admin/tenants/{tenant_id}/storage", get(storage::read_storage).put(storage::replace_storage))
             .route("/{tenant_name}/testcases", get(testcases::list_testcases).post(testcases::create_testcase).layer(archive_limit))

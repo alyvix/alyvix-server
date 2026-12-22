@@ -3,6 +3,7 @@
 
 //! Running a test case headless on a runner: the side of the server and the side of the runner.
 
+pub mod declared;
 pub mod endpoint;
 // The start of the process of a run is written for Windows and for Linux; on other systems no
 // test case runs on the machine of the server or of a runner.
