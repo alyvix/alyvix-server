@@ -20,8 +20,8 @@
 #  5. Through a port-forward of the Service: a tenant, the secret and the parameter of the test
 #     case portal_login, the test case. Then the runner in the list of the chart (step 5): the
 #     chart makes its token in a Secret and runners.json of the server with the SHA-256 of that
-#     token, and the server starts again with it; a second upgrade keeps the token and does not
-#     start the server again. Before that, the NetworkPolicies of the chart: a pod that is not a
+#     token, which reaches the running server pod: the server does not start again. A second
+#     upgrade keeps the token. Before that, the NetworkPolicies of the chart: a pod that is not a
 #     runner reaches HTTPS of the server, and not its runner endpoint.
 #  6. The runner pod enrols and connects, and reports its runtime, Chromium and the sandbox of the
 #     browser; one run of the test case with the browser happens on it and is stored. The page is
@@ -338,38 +338,36 @@ YAML
 helm upgrade alyvix packaging/helm/alyvix --namespace alyvix --reuse-values --values runners.yaml
 kubectl --namespace alyvix rollout status deployment/alyvix-server --timeout 300s
 kubectl --namespace alyvix rollout status "deployment/alyvix-runner-$runner_name" --timeout 300s
-pod=$(kubectl --namespace alyvix get pod -l app.kubernetes.io/instance=alyvix,app.kubernetes.io/component=server -o name)
-ok "the server started again with the new list of runners ($pod), and the runner pod runs"
-# The port-forward ends with the pod it went to.
-kill "$forward" 2> /dev/null || true
-wait "$forward" 2> /dev/null || true
-kubectl --namespace alyvix port-forward service/alyvix-server 8443:8443 >> port-forward.log 2>&1 &
-forward=$!
-wait_until 60 "GET /alpha/v1/server answers 200 to an administrator" api_answers
+ok "the runner pod runs"
 
 token_sha256() {
     kubectl --namespace alyvix get secret "alyvix-runner-$runner_name-token" --output jsonpath='{.data.token}' |
         base64 --decode | sha256sum | cut --delimiter ' ' --fields 1
 }
 sha256=$(token_sha256)
-kubectl --namespace alyvix exec "$pod" -- cat /etc/alyvix/runners.json > runners.json
-jq --exit-status --arg name "$runner_name" --arg tenant "$tenant" --arg sha256 "$sha256" \
-    '.runners == [{name: $name, tenant: $tenant, slots: 1, token_sha256: $sha256}]' runners.json > /dev/null ||
-    fail "runners.json of the server does not declare $runner_name with the SHA-256 of the token in the Secret of the chart: $(cat runners.json)"
-ok "the chart made the token of $runner_name in a Secret, and runners.json of the server holds its SHA-256"
+[ "${#sha256}" = 64 ] || fail "the chart made no token Secret alyvix-runner-$runner_name-token"
+# Kubernetes refreshes the mounted Secret within about a minute, then the container runners-file
+# copies it within 15 seconds.
+runners_file_declares() {
+    kubectl --namespace alyvix exec "$pod" -- cat /etc/alyvix/runners.json > runners.json 2> /dev/null &&
+        jq --exit-status --arg name "$runner_name" --arg tenant "$tenant" --arg sha256 "$sha256" \
+            '.runners == [{name: $name, tenant: $tenant, slots: 1, token_sha256: $sha256}]' runners.json > /dev/null
+}
+wait_until 300 "the chart made the token of $runner_name in a Secret, and runners.json of the running server pod holds its SHA-256" runners_file_declares
 
 helm upgrade alyvix packaging/helm/alyvix --namespace alyvix --reuse-values --values runners.yaml
 kubectl --namespace alyvix rollout status deployment/alyvix-server --timeout 300s
 [ "$(token_sha256)" = "$sha256" ] || fail "a second helm upgrade made a new token for $runner_name"
 again=$(kubectl --namespace alyvix get pod -l app.kubernetes.io/instance=alyvix,app.kubernetes.io/component=server -o name)
-[ "$again" = "$pod" ] || fail "a second helm upgrade with the same runners started the server again ($pod, then $again)"
-ok "a second helm upgrade keeps the token and does not start the server again"
+[ "$again" = "$pod" ] || fail "a new list of runners started the server pod again ($pod, then $again)"
+ok "the new list of runners did not start the server again, and a second helm upgrade keeps the token"
 
 # --- 6. The runner pod and a run with the browser --------------------------------------------
 
 log "the runner pod: enrolment, connection, a run with the browser"
 # The runner checks its browser before it connects, for two minutes at most.
 wait_until 300 "the runner enrolled and connected from its pod" runner_connected
+runner_id=$(jq --exit-status --arg name "$runner_name" '.[] | select(.name == $name) | .id' "$work/body")
 check_runner_report
 run_with_browser
 check_browser_sandbox

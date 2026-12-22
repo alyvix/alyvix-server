@@ -30,7 +30,8 @@ The runners of the values, as JSON: "tokens" gives for each runner the name of i
 when the chart makes that Secret, the token; "file" is runners.json for the server, with the SHA-256
 of every token. A token Secret of the chart that is already there is read back, so an upgrade keeps
 every token; only a runner without one gets a new random token. Each call makes new tokens for the
-runners that have no Secret yet: the token Secrets and runners.json must come from the same call.
+runners that have no Secret yet: the token Secrets and runners.json must come from the same call,
+so call it once (runners.yaml does).
 */}}
 {{- define "alyvix.runners" -}}
 {{- $fullname := include "alyvix.fullname" . }}

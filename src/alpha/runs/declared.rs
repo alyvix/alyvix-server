@@ -119,6 +119,10 @@ fn parse(bytes: &[u8]) -> Result<Vec<Declared>> {
         if let Some(first) = declared.iter().position(|runner| runner.name == entry.name.as_str()) {
             bail!("{label}: runner {} has the same name: each runner needs a name of its own", first + 1);
         }
+        // With one token for two runners, the runner of one tenant could enrol as the other.
+        if let Some(first) = declared.iter().position(|runner| runner.token_sha256 == entry.token_sha256.0) {
+            bail!("{label}: runner {} has the same token_sha256: each runner needs a token of its own (alyvix-server --new-runner-token)", first + 1);
+        }
         declared.push(Declared {
             name: entry.name.as_str().to_owned(),
             tenant: entry.tenant,
@@ -165,7 +169,7 @@ pub struct Declarations {
     valid: Option<Vec<Declared>>,
     /// The last line of the log about each runner: a state that lasts is said once.
     said: HashMap<String, String>,
-    /// The same for the file and the database.
+    /// The trouble with the file or the database that the last pass had.
     said_of_the_file: Option<String>,
 }
 
@@ -188,31 +192,30 @@ impl Declarations {
     /// Reads the file, makes the registry match the last valid list, gives the endpoint what it
     /// accepts now, and closes the connections of the runners that changed or are not accepted.
     pub async fn pass(&mut self) {
+        let mut trouble = None;
         match read(&self.file).await {
-            Ok(declared) => {
-                self.said_of_the_file = None;
-                self.valid = Some(declared);
-            }
+            Ok(declared) => self.valid = Some(declared),
             Err(error) => {
                 let kept = if self.valid.is_some() { "The runners declared before stay as they were" } else { "No runner is accepted" };
-                self.say_of_the_file(format!("{} is not valid: {error:#}. {kept} until the file is corrected.", self.file.display()));
+                trouble = Some(format!("{} is not valid: {error:#}. {kept} until the file is corrected.", self.file.display()));
             }
         }
-        let Some(declared) = self.valid.take() else {
-            return;
-        };
-        let matched = self.match_registry(&declared).await;
-        self.valid = Some(declared);
-        match matched {
-            Ok((accepted, to_close)) => {
-                self.endpoint.accept(accepted);
-                for runner_id in to_close {
-                    self.endpoint.disconnect(runner_id);
+        if let Some(declared) = self.valid.take() {
+            let matched = self.match_registry(&declared).await;
+            self.valid = Some(declared);
+            match matched {
+                Ok((accepted, to_close)) => {
+                    self.endpoint.accept(accepted);
+                    for runner_id in to_close {
+                        self.endpoint.disconnect(runner_id);
+                    }
                 }
-                self.said_of_the_file = None;
+                Err(error) => {
+                    trouble.get_or_insert_with(|| format!("The registry of the runners could not be matched to {}, and the runners accepted before stay as they were: {error}", self.file.display()));
+                }
             }
-            Err(error) => self.say_of_the_file(format!("The registry of the runners could not be matched to {}, and the runners accepted before stay as they were: {error}", self.file.display())),
         }
+        self.say_of_the_file(trouble);
     }
 
     /// One pass over the registry. What is accepted now, and the runners whose connections are
@@ -286,10 +289,13 @@ impl Declarations {
         self.said.insert(name.to_owned(), line);
     }
 
-    fn say_of_the_file(&mut self, line: String) {
-        if self.said_of_the_file.as_ref() != Some(&line) {
-            tracing::error!("{line}");
-            self.said_of_the_file = Some(line);
+    /// The trouble of this pass with the file or the database, written when it is new.
+    fn say_of_the_file(&mut self, trouble: Option<String>) {
+        if self.said_of_the_file != trouble {
+            if let Some(line) = &trouble {
+                tracing::error!("{line}");
+            }
+            self.said_of_the_file = trouble;
         }
     }
 }
@@ -310,6 +316,7 @@ mod tests {
     use crate::pki::InternalCa;
 
     const HASH: &str = "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08";
+    const OTHER_HASH: &str = "abababababababababababababababababababababababababababababababab";
 
     fn checked(file: Value) -> Result<Vec<Declared>, String> {
         parse(file.to_string().as_bytes()).map_err(|error| format!("{error:#}"))
@@ -319,11 +326,11 @@ mod tests {
     fn a_valid_file_gives_the_runners_with_their_defaults() {
         let declared = checked(json!({"runners": [
             {"name": "rome-1", "tenant": "acme", "location": "rome", "slots": 2, "token_sha256": HASH},
-            {"name": "oslo.eu_1", "tenant": "Acme Inc.", "token_sha256": HASH.to_uppercase()},
+            {"name": "oslo.eu_1", "tenant": "Acme Inc.", "token_sha256": OTHER_HASH.to_uppercase()},
         ]}))
         .unwrap();
         assert_eq!(declared[0], Declared { name: "rome-1".to_owned(), tenant: "acme".to_owned(), location: "rome".to_owned(), slots: 2, token_sha256: token_sha256("test") });
-        assert_eq!((declared[1].tenant.as_str(), declared[1].location.as_str(), declared[1].slots, declared[1].token_sha256), ("Acme Inc.", "default", 1, token_sha256("test")));
+        assert_eq!((declared[1].tenant.as_str(), declared[1].location.as_str(), declared[1].slots, declared[1].token_sha256), ("Acme Inc.", "default", 1, [0xab; 32]));
         assert_eq!(checked(json!({"runners": []})).unwrap(), Vec::new());
     }
 
@@ -332,7 +339,7 @@ mod tests {
         let entry = |changes: Value| {
             let mut entry = json!({"name": "rome-1", "tenant": "acme", "token_sha256": HASH});
             entry.as_object_mut().unwrap().extend(changes.as_object().unwrap().clone());
-            checked(json!({"runners": [{"name": "fine", "tenant": "acme", "token_sha256": HASH}, entry]})).unwrap_err()
+            checked(json!({"runners": [{"name": "fine", "tenant": "acme", "token_sha256": OTHER_HASH}, entry]})).unwrap_err()
         };
         let cases = [
             (json!({"name": "rome 1"}), "runner 2 (\"rome 1\"): A name has 1 to 64 letters"),
@@ -348,6 +355,7 @@ mod tests {
             (json!({"token_sha256": "é".repeat(32)}), "token_sha256 must be 64 hexadecimal characters"),
             (json!({"tenant_id": 1}), "runner 2 (\"rome-1\"): unknown field `tenant_id`"),
             (json!({"name": "fine"}), "runner 2 (\"fine\"): runner 1 has the same name"),
+            (json!({"token_sha256": OTHER_HASH}), "runner 2 (\"rome-1\"): runner 1 has the same token_sha256"),
         ];
         for (changes, said) in cases {
             let error = entry(changes.clone());
@@ -356,7 +364,7 @@ mod tests {
         for (missing, said) in [("name", "runner 2: missing field `name`"), ("tenant", "missing field `tenant`"), ("token_sha256", "missing field `token_sha256`")] {
             let mut entry = json!({"name": "rome-1", "tenant": "acme", "token_sha256": HASH});
             entry.as_object_mut().unwrap().remove(missing);
-            let error = checked(json!({"runners": [{"name": "fine", "tenant": "acme", "token_sha256": HASH}, entry]})).unwrap_err();
+            let error = checked(json!({"runners": [{"name": "fine", "tenant": "acme", "token_sha256": OTHER_HASH}, entry]})).unwrap_err();
             assert!(error.contains(said), "{error}");
         }
     }

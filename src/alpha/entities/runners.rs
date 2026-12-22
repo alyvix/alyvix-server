@@ -31,7 +31,6 @@ pub struct Model {
     /// does not start, or the runner has not said it yet.
     pub browser_sandbox: Option<bool>,
     pub last_seen_at: Option<DateTimeUtc>,
-    pub created_by: Option<String>,
     pub created_at: DateTimeUtc,
     pub revoked_at: Option<DateTimeUtc>,
 }

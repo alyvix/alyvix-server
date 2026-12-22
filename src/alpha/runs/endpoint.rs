@@ -346,8 +346,8 @@ impl Endpoint {
     }
 
     /// The runner of `runners.json` that an enrolment token belongs to, with the tenant that the
-    /// last pass resolved for it. Otherwise the answer to the caller: a token that no declared
-    /// runner has is refused, and one whose runner waits for its tenant is told to try again.
+    /// last pass resolved for it. Otherwise the answer to the caller, which is told to try again:
+    /// no declared runner has the token yet, or its runner waits for its tenant.
     fn declared_runner(&self, token: &str) -> Result<(String, i32), FromOrchestrator> {
         let waiting = |message: &str| refused(wire::ENROLMENT_WAITING, message);
         let Some(accepted) = self.declared() else {
@@ -356,7 +356,8 @@ impl Endpoint {
         match accepted.by_token(&token_sha256(token)) {
             None => {
                 self.refuse(format_args!("An enrolment with a token that runners.json does not declare was refused"));
-                Err(refused("enrolment_refused", "The token is not declared in runners.json on the server. Put its token_sha256 into the entry of the runner there."))
+                // The entry may be on its way: the file is read every few seconds.
+                Err(waiting("The token is not declared in runners.json on the server. Put its token_sha256 into the entry of the runner there. The runner tries again by itself."))
             }
             Some((name, standing)) => match standing.tenant_id {
                 Some(tenant_id) => Ok((name.to_owned(), tenant_id)),

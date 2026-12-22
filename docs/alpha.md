@@ -2401,7 +2401,7 @@ cannot read. Version 4 adds `prepare` and `prepared`, and `browser_sandbox` in `
 | --- | --- | --- |
 | `enrol` | runner | protocol version, the token of its token file, certificate request |
 | `enrolled` | orchestrator | client certificate and its end |
-| `refused` | orchestrator | code and message, then the connection is closed. To `enrol`, the code `enrolment_waiting` says to try again later (the server has read no valid `runners.json` yet, or the tenant of the runner does not exist): the runner waits, at most 30 seconds, and enrols again. Every other code ends the runner |
+| `refused` | orchestrator | code and message, then the connection is closed. To `enrol`, the code `enrolment_waiting` says to try again later (`runners.json` does not declare the token yet, the server has read no valid `runners.json` yet, or the tenant of the runner does not exist): the runner waits, at most 30 seconds, and enrols again. Every other code ends the runner |
 | `hello` | runner | protocol version, versions of the executable and of the runtime, platform, capabilities (with `browser:<engine>` for each installed browser engine), `browser_sandbox` (`true`, `false`, or `null` when the browser does not start or there is no runtime) |
 | `welcome` | orchestrator | name, slots, heartbeat |
 | `prepare` | orchestrator | one package list: name, version and hashes of each package, as in `start` |
@@ -2437,7 +2437,8 @@ in the memory of the orchestrator is.
 `location` have 1 to 64 letters, digits, `.`, `_` or `-` (they are written in logs, in the
 start-up report and in the tags of the telemetry), `location` is `default` and `slots` is 1 when
 they are missing, `slots` is 1 to 64, `tenant` is the name of a tenant and not empty,
-`token_sha256` is 64 hexadecimal characters, and a name comes once. A file that breaks a rule is
+`token_sha256` is 64 hexadecimal characters, and a name and a `token_sha256` come once (with one
+token for two runners, the runner of one tenant could enrol as the other). A file that breaks a rule is
 refused whole, and the message names the entry (`runner 2 ("rome-1")`). A missing file declares
 no runner.
 
@@ -2463,8 +2464,8 @@ accepted (`Endpoint::disconnect`). The endpoint decides by that list alone:
 
 - **An enrolment** needs a token whose SHA-256 is declared, for a tenant that exists; then the row
   of that name and tenant, with that hash, unused and not revoked, is signed
-  (`repositories/runners.rs: enrol`). A token whose runner waits for its tenant gets
-  `enrolment_waiting`; an unknown or used token gets `enrolment_refused`.
+  (`repositories/runners.rs: enrol`). A token that is not declared yet, or whose runner waits for its
+  tenant, gets `enrolment_waiting`; a used token gets `enrolment_refused`.
 - **A connection with a certificate** needs a row with that fingerprint, not revoked, with a
   declared name, and whose `tenant_id` is the tenant of the declaration (`Endpoint::accepts`, at
   `hello`, when a connection becomes a slot, and at every heartbeat). The tenant of the place in

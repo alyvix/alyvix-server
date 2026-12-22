@@ -463,8 +463,8 @@ Steps, with the release name `alyvix` in the namespace `alyvix`:
    For each runner the chart makes a Secret `<release>-runner-<name>-token` with a random token
    (an upgrade reads it back and keeps it) and writes `runners.json` of the server with the
    SHA-256 of every token: the server accepts exactly the runners of the list, and registers each
-   one by itself once its tenant exists. A change of the list starts the server pod again, because
-   its init container copies `runners.json` at the start. To give a token yourself, create the
+   one by itself once its tenant exists. A change of the list does not start the server again: the
+   new list is in use within about two minutes. To give a token yourself, create the
    Secret (key `token`) and give `tokenSecret` with `tokenSha256`, the value that
    `alyvix-server --new-runner-token` printed for it. A runner taken out of the list is revoked,
    and Helm deletes its workload, its volume and the token Secret of the chart; put back with the

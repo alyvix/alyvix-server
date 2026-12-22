@@ -42,8 +42,9 @@ use crate::alpha::session::framing::{self, FramingError};
 /// sandbox.
 pub const PROTOCOL_VERSION: u32 = 4;
 
-/// The code of the refusal of an enrolment that may pass later: the runner is declared, but its
-/// tenant does not exist yet, or the server has not read a valid `runners.json` yet. The runner
+/// The code of the refusal of an enrolment that may pass later: `runners.json` does not declare
+/// the token yet, or the runner is declared but its tenant does not exist yet, or the server has
+/// not read a valid `runners.json` yet. The runner
 /// tries again by itself; any other refusal of its enrolment ends it.
 pub const ENROLMENT_WAITING: &str = "enrolment_waiting";
 

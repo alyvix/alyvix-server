@@ -79,10 +79,9 @@ spec:
       labels:
         {{- include "alyvix.selector" . | nindent 8 }}
         app.kubernetes.io/component: server
-      # runners.json is copied at the start only: a new list of runners starts the server again.
-      # The tokens of the chart are read back, so the value changes only when the list changes.
+      # kubectl exec and kubectl logs go to the server, not to the container next to it.
       annotations:
-        alyvix.com/runners-checksum: {{ (include "alyvix.runners" . | fromJson).file | sha256sum }}
+        kubectl.kubernetes.io/default-container: server
     spec:
       # The license is bound to this host name.
       hostname: {{ .Values.server.hostname }}
@@ -99,7 +98,8 @@ spec:
           type: RuntimeDefault
       # mapping.json, runners.json and the key of the signed tokens are copied, not mounted: the
       # orchestrator sets the owner and the mode of these files at its start, which a mounted
-      # ConfigMap or Secret refuses.
+      # ConfigMap or Secret refuses. runners.json is also copied again while the pod runs (the
+      # container runners-file below).
       initContainers:
         - name: sign-in-files
           image: "{{ .Values.image.server.repository }}:{{ .Values.image.server.tag }}"
@@ -185,6 +185,44 @@ spec:
               readOnly: true
             - name: db-root-cert
               mountPath: /etc/alyvix-db
+              readOnly: true
+        # Keeps runners.json of the configuration volume equal to the one of the chart, so a new
+        # list of runners needs no new start of the server: Kubernetes refreshes the mounted
+        # Secret, this container copies it (under another name first, so the file is never half
+        # written), and the orchestrator reads the file again every 15 seconds.
+        - name: runners-file
+          image: "{{ .Values.image.server.repository }}:{{ .Values.image.server.tag }}"
+          imagePullPolicy: {{ .Values.image.server.pullPolicy }}
+          command:
+            - sh
+            - -c
+            - >-
+              trap 'exit 0' TERM INT;
+              while true; do
+              if [ "$(cat /runners/runners.json)" != "$(cat /etc/alyvix/runners.json 2> /dev/null)" ]; then
+              cp /runners/runners.json /etc/alyvix/.runners.json.new
+              && mv -f /etc/alyvix/.runners.json.new /etc/alyvix/runners.json;
+              fi;
+              sleep 15 & wait $!;
+              done
+          # Root writes into the volume of root; no capability is needed for that.
+          securityContext:
+            runAsUser: 0
+            runAsGroup: 0
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: [ALL]
+          resources:
+            requests:
+              cpu: 5m
+              memory: 8Mi
+            limits:
+              memory: 32Mi
+          volumeMounts:
+            - name: config
+              mountPath: /etc/alyvix
+            - name: runners
+              mountPath: /runners
               readOnly: true
       volumes:
         - name: config

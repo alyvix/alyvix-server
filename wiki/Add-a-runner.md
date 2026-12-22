@@ -103,7 +103,7 @@ runner:
 | `tenant` | The name of the only tenant that the runner serves. The tenant may be created later: the runner waits for it |
 | `location` | Optional, default `default`. A label that a schedule can ask for. Same characters as `name` |
 | `slots` | Optional, default 1. From 1 to 64: how many runs at the same time |
-| `token_sha256` | The SHA-256 of the token of the runner, 64 hexadecimal characters. The token is made in step 4 (4a, 4b or 4c), on the runner machine: put this entry in place then |
+| `token_sha256` | The SHA-256 of the token of the runner, 64 hexadecimal characters. The token is made in step 4 (4a, 4b or 4c), on the runner machine: put this entry in place then. Each runner has a token of its own: the same value for two runners is refused |
 
 The orchestrator reads the file when it starts and then every 15 seconds: no restart is needed.
 A missing file declares no runner. A file that is not valid is refused as a whole, its log names
@@ -217,7 +217,7 @@ The service is `AlyvixRunner` ("Alyvix Runner"). It runs as the virtual account
    It prints one line, `"token_sha256": "..."`: put it into the entry of the runner in
    `runners.json` on the server (step 2). The token itself is not printed.
 6. Start it: `Start-Service AlyvixRunner`. If the server has not read the entry yet, the runner
-   ends and the service starts it again after 60 seconds.
+   waits and enrols by itself within half a minute.
 
 Its messages are in `C:\ProgramData\Alyvix\logs\runner\YYYYMMDD_AlyvixService.log`. When it cannot
 start at all, the reason is in the Application event log, source `AlyvixRunner`. To remove it:
@@ -276,8 +276,8 @@ after a failure.
    It prints one line, `"token_sha256": "..."`: put it into the entry of the runner in
    `runners.json` on the server (step 2). The token itself is not printed.
 6. Start it: `systemctl enable --now alyvix-runner`. Its messages: `journalctl -u alyvix-runner`.
-   If the server has not read the entry yet, the runner ends and the unit starts it again after
-   5 seconds.
+   If the server has not read the entry yet, the runner waits and enrols by itself within half
+   a minute.
 
 On Linux, `--install-runner-service` does nothing but print the `systemctl` command.
 

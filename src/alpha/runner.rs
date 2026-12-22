@@ -1453,7 +1453,7 @@ with zipfile.ZipFile(f"{shelf}/alyvix_test_extra-{version}-py3-none-any.whl", "w
         let (mut reader, mut writer) = dial(&server.address, server.ca.certificate_pem(), None).await.unwrap();
         let (_, request_pem) = pki::runner_request().unwrap();
         wire::send(&mut writer, &FromRunner::Enrol { protocol_version: wire::PROTOCOL_VERSION, token: "guess".to_owned(), request_pem: request_pem.clone() }).await.unwrap();
-        assert!(matches!(answer(&mut reader).await.unwrap(), FromOrchestrator::Refused { code, .. } if code == "enrolment_refused"));
+        assert!(matches!(answer(&mut reader).await.unwrap(), FromOrchestrator::Refused { code, .. } if code == wire::ENROLMENT_WAITING));
         // Another version of the protocol is refused with words.
         let (mut reader, mut writer) = dial(&server.address, server.ca.certificate_pem(), None).await.unwrap();
         wire::send(&mut writer, &FromRunner::Enrol { protocol_version: 99, token: "guess".to_owned(), request_pem }).await.unwrap();

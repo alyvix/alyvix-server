@@ -106,7 +106,8 @@ networkPolicy:
 # so the runner endpoint accepts exactly these runners; a runner taken out of the list is revoked.
 # Each one is a workload with one copy and its own volume: a runner has one enrolment token and
 # one key, so a second copy of the same runner is not possible. The chart makes the token of each
-# runner in a Secret and keeps it across upgrades. A change of this list starts the server again.
+# runner in a Secret and keeps it across upgrades. A change of this list reaches the running server: it does not
+# start again.
 runners: []
 #  - name: rome-1                         # the name of the runner, a DNS label here
 #    tenant: rome                         # the name of its tenant; it may be created later

@@ -391,8 +391,8 @@ root.
    every 15 seconds and registers the runner for the tenant; the runner enrols with its token,
    keeps its key and its certificate in its volume, and connects one time for each slot.
    `GET /alpha/v1/super-admin/runners` shows it as `enrolled`, with `open_connections`. A runner
-   that cannot reach the server yet tries again by itself; one whose token is not declared, or
-   used, ends, and the restart policy starts it again.
+   that cannot reach the server yet, or whose token is not declared yet, tries again by itself;
+   one whose token was used ends, and the restart policy starts it again.
 
 ```mermaid
 sequenceDiagram
@@ -694,8 +694,8 @@ every upgrade, so the token is kept) and a Secret with `runners.json`, which dec
 of the list with the SHA-256 of their tokens. `mapping.json` and the key of the signed tokens come
 from the ConfigMap of `server.jwtConfigMap`; an init container copies them and `runners.json` into
 the configuration volume at every start of the server pod, because the orchestrator sets the owner
-and the mode of these files and a mounted ConfigMap or Secret is read-only. The checksum of
-`runners.json` is an annotation of the server pod, so a new list of runners starts it again. The filter of the runners must be copied to the nodes. NetworkPolicies
+and the mode of these files and a mounted ConfigMap or Secret is read-only. The container
+`runners-file` of the server pod copies `runners.json` again whenever the Secret of the chart changes, so a new list of runners does not start the server again. The filter of the runners must be copied to the nodes. NetworkPolicies
 limit the network of the runner pods and of the runner endpoint (see
 [The network of the runners](#the-network-of-the-runners)).
 
@@ -771,7 +771,7 @@ tried.
 | A read-only mount of `config.json` | **Not tried**, avoided by design: the entry point writes the file into the configuration volume |
 | Docker secrets other than a file of the host (Swarm, external secrets) | **Not tried** |
 | The Helm chart in a cluster of one node made with kind, with the commands of the wiki: password Secret `0400` with no `fsGroup`, the init container that copies `mapping.json` and the key, `--license-request` and `--import-license` in the server pod, the runner with the filter on the node enrols, connects and runs a test case with the browser | Tried |
-| The chart makes the token Secret of the runner and `runners.json` of the server with its SHA-256, which starts the server again; a second `helm upgrade` with the same list keeps the token and does not start the server again | Tried |
+| The chart makes the token Secret of the runner and `runners.json` of the server with its SHA-256, which reaches the running server pod without a new start; a second `helm upgrade` with the same list keeps the token | Tried |
 | The NetworkPolicies of the chart in kind: a pod that is not a runner reaches HTTPS of the server, and not its runner endpoint (through the Service and at the address of the pod) | Tried |
 | The Service of HTTPS has port 8443 only; the runner endpoint has a `ClusterIP` Service of its own, which the runners dial | Tried |
 | The egress rules of the runner pods: the blocked ranges are refused | **Not tried**: a cluster of kind has no metadata service; the runner reaches its server and the page of the test case through these rules |

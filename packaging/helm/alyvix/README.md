@@ -58,10 +58,10 @@ runner"), and the chart writes that file from the list:
 - To give a token yourself, create a Secret with it under the key `token`, and set `tokenSecret`
   to its name and `tokenSha256` to the value that `alyvix-server --new-runner-token` printed for
   it (or to `sha256sum` of the token, without a new line).
-- `runners.json` holds only the SHA-256 of each token. An init container copies it into the
-  configuration volume at every start of the server pod, and the pod template carries its
-  checksum: a change of the list starts the server pod again. An upgrade with the same list does
-  not.
+- `runners.json` holds only the SHA-256 of each token. The container `runners-file` of the server
+  pod copies it into the configuration volume, at the start and again whenever the list changes,
+  so a change of the list does not start the server again: the new list is in use within about
+  two minutes (Kubernetes refreshes the mounted Secret within about a minute).
 - A runner taken out of the list is revoked and its connections are closed, and Helm deletes its
   Deployment, its volume and the token Secret of the chart. Put back with the same name and
   tenant, it gets a new token and a new volume, and enrols again.
