@@ -538,7 +538,7 @@ async fn alpha_capabilities(State(state): State<Shared>) -> Answer<Detected> {
     state.alpha.clone().map(Json).ok_or(Refusal::NotFound)
 }
 
-/// Without the runner endpoint no runner is connected, and the pool has no local slots yet.
+/// Without the runner endpoint no runner is connected.
 async fn alpha_capacity(State(state): State<Shared>) -> Answer<Capacity> {
     Ok(Json(state.runner_endpoint.as_ref().map(|endpoint| endpoint.capacity()).unwrap_or_default()))
 }

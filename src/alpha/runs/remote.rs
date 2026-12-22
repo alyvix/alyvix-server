@@ -95,7 +95,7 @@ where
     }
 
     let mut session = Session::new(reader, writer);
-    let (runtime, finished) = match converse(&mut session, options).await {
+    let (_, finished) = match converse(&mut session, options).await {
         Ok(done) => done,
         Err(failure) => return Err(settled(failure, &mut session, time_limit).await),
     };
@@ -127,7 +127,7 @@ where
             Some(target)
         }
     };
-    Ok(Executed { runtime_version: runtime.runtime_version, platform: runtime.platform, finished, report })
+    Ok(Executed { finished, report })
 }
 
 /// What a broken session means on a runner: the process of the run ended there (the runner said
@@ -271,7 +271,7 @@ mod tests {
         })
         .await
         .unwrap();
-        assert_eq!((executed.finished.exit, executed.runtime_version.as_str()), (RunExit::Ok, "0.4.0"));
+        assert_eq!(executed.finished.exit, RunExit::Ok);
         assert_eq!(std::fs::read(executed.report.unwrap()).unwrap(), b"report");
 
         // A run without a report, and a report that is larger than the limit: it is not asked for.

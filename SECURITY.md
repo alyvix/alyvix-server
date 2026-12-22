@@ -1092,8 +1092,8 @@ volume is protected and backed up like the master key it holds.
   not limited one by one. The files that ship limit the whole runner instead (the unit
   `alyvix-runner.service`: `TasksMax`, `MemoryMax`, no swap; `compose.yaml`: `pids_limit`,
   `mem_limit`, the size of `/tmp`; the Helm chart: `runner.resources`, the size of `/tmp`), so
-  one run can take what the other runs of the same runner need, but not the machine. An account for each tenant is not built yet. Runs on the machine of the server are off for this reason
-  (`local_slots` is 0). **On a runner the code of a test case can read what the account of the
+  one run can take what the other runs of the same runner need, but not the machine. The server
+  runs no test case on its own machine. **On a runner the code of a test case can read what the account of the
   runner can read, and this includes the key and the certificate of the runner**
   (`identity.json` in its state folder). A program that holds them can connect to the
   orchestrator as that runner and be given the runs of the tenant that the runner serves, with

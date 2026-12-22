@@ -14,7 +14,6 @@ use serde_json::{Map, Value, json};
 use tokio::io::{AsyncBufRead, AsyncWrite};
 
 use super::wire::Package;
-use crate::alpha::entities::enums::Platform;
 use crate::alpha::schemas::FileName;
 use crate::alpha::session::client::{Session, SessionError};
 use crate::alpha::session::messages::{Initialize, Initialized, Load, RUN_FINISHED, RunFinished, RunOptions, Started, Trigger};
@@ -42,8 +41,7 @@ pub struct Request {
     pub store_screenshots: bool,
     /// The whole run, from the start of the process to its end. After it everything is killed.
     pub time_limit: Duration,
-    /// The Python packages of the test case, with their hashes. Only a runner installs them; a
-    /// local run gets none.
+    /// The Python packages of the test case, with their hashes. The runner installs them.
     pub packages: Vec<Package>,
     /// The files of the file parameters, with the name of their parameter.
     pub files: Vec<(String, RunFile)>,
@@ -82,9 +80,6 @@ impl Request {
 /// A run that reached its end, whatever its result.
 #[derive(Debug)]
 pub struct Executed {
-    pub runtime_version: String,
-    #[cfg_attr(all(test, not(any(windows, target_os = "linux"))), expect(dead_code, reason = "only the tests that start a run read it, and a run starts on Windows and on Linux"))]
-    pub platform: Platform,
     pub finished: RunFinished,
     /// The report file in the spool; the code that stores the run deletes it.
     pub report: Option<PathBuf>,

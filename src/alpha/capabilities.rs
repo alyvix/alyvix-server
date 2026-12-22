@@ -5,8 +5,6 @@
 //!
 //! Nothing is started here: the orchestrator runs as LocalSystem / root and never starts a program
 //! from a path that a configuration value chooses. The detection reads files and the environment.
-//! The test page of the browser belongs to the code that starts a run with the identity of a
-//! tenant.
 
 #[cfg(unix)]
 use std::path::Path;
@@ -43,9 +41,6 @@ impl Capability {
 pub struct Capabilities {
     /// The desktops of the agents can be kept (Alyvix 4 test cases).
     pub desktop_sessions: Capability,
-    /// A test case can run on this machine without a runner. Never yet: the pool of the
-    /// orchestrator has no local slots, so the answer is no until they are built.
-    pub local_runs: Capability,
 }
 
 /// What the orchestrator found at its start: the web server asks for it.
@@ -118,7 +113,7 @@ impl Host {
         } else {
             Capability::yes()
         };
-        Capabilities { desktop_sessions, local_runs: Capability::no("Every run goes to a runner.") }
+        Capabilities { desktop_sessions }
     }
 }
 
@@ -136,7 +131,6 @@ impl Detected {
         vec![
             "Capabilities of this machine:".to_owned(),
             line("desktop sessions", &self.capabilities.desktop_sessions),
-            line("local runs", &self.capabilities.local_runs),
             format!("  runtime: {}", self.runtime_version.as_deref().unwrap_or("not installed")),
         ]
     }
@@ -151,17 +145,13 @@ mod tests {
     }
 
     #[test]
-    fn a_host_keeps_desktops_and_runs_nothing_itself() {
-        let capabilities = host().capabilities();
-        assert_eq!(capabilities.desktop_sessions, Capability::yes());
-        assert_eq!(capabilities.local_runs, Capability::no("Every run goes to a runner."));
+    fn a_host_keeps_desktops() {
+        assert_eq!(host().capabilities().desktop_sessions, Capability::yes());
     }
 
     #[test]
-    fn a_container_keeps_no_desktops_and_runs_nothing_itself() {
-        let capabilities = Host { in_container: true, ..host() }.capabilities();
-        assert!(!capabilities.desktop_sessions.available);
-        assert!(!capabilities.local_runs.available);
+    fn a_container_keeps_no_desktops() {
+        assert!(!Host { in_container: true, ..host() }.capabilities().desktop_sessions.available);
     }
 
     #[test]
@@ -173,10 +163,9 @@ mod tests {
     #[test]
     fn the_report_names_every_capability_and_the_reason() {
         let report = Detected::of(&Host { in_container: true, runtime_version: None, ..host() }).report();
-        assert_eq!(report.len(), 4);
+        assert_eq!(report.len(), 3);
         assert_eq!(report[1], "  desktop sessions: no (A container keeps no desktops.)");
-        assert_eq!(report[3], "  runtime: not installed");
-        assert_eq!(report[2], "  local runs: no (Every run goes to a runner.)");
+        assert_eq!(report[2], "  runtime: not installed");
         assert_eq!(Detected::of(&host()).report()[1], "  desktop sessions: yes");
     }
 

@@ -24,7 +24,7 @@ use super::error::{ApiError, ApiResult};
 use crate::alpha::repositories::schedules::{self, Fields};
 use crate::alpha::repositories::{runners, testcases};
 use crate::alpha::run_requests::RequestStatus;
-use crate::alpha::runs::pool::{self, Capacity, LOCAL, NoPlace};
+use crate::alpha::runs::pool::{self, NoPlace};
 use crate::alpha::scheduler::{Asked, RunNow};
 use crate::alpha::schemas::{ErrorBody, LocationList, Paging, PlaceLocation, RunOnceBody, RunRequested, ScheduleBody, SchedulePage, ScheduleSaved, ScheduleWarning};
 use crate::api::extract::{Read, Tenant, ValidJson, ValidPath, ValidQuery, Write};
@@ -56,15 +56,9 @@ pub struct RunRequestPath {
 type Place = (String, Option<Vec<String>>);
 
 /// The places that the tenant may use: its runners, from the registry, so a runner counts also
-/// while it is not connected; and the slots of the server, when it has some.
-async fn places(db: &impl ConnectionTrait, tenant_id: i32, capacity: &Capacity) -> Result<Vec<Place>, DbErr> {
-    let mut places: Vec<Place> = runners::of_tenant(db, tenant_id).await?.into_iter().map(|(location, capabilities)| (location, Some(capabilities))).collect();
-    if capacity.local_slots > 0 {
-        // shortcut: `Capacity` does not say what the local slots can do, so they are not checked
-        // for capabilities; add their list to it when the local runs are built.
-        places.push((LOCAL.to_owned(), None));
-    }
-    Ok(places)
+/// while it is not connected.
+async fn places(db: &impl ConnectionTrait, tenant_id: i32) -> Result<Vec<Place>, DbErr> {
+    Ok(runners::of_tenant(db, tenant_id).await?.into_iter().map(|(location, capabilities)| (location, Some(capabilities))).collect())
 }
 
 /// The labels of the places, each once, in alphabetical order.
@@ -101,7 +95,7 @@ fn warnings(places: &[Place], location: Option<&str>, required: &[String]) -> Ve
 }
 
 /// Creates a schedule of the tenant (`schedule_id` is `None`) or changes one.
-async fn save(db: &impl ConnectionTrait, tenant_id: i32, schedule_id: Option<i64>, body: ScheduleBody, capacity: &Capacity) -> ApiResult<ScheduleSaved> {
+async fn save(db: &impl ConnectionTrait, tenant_id: i32, schedule_id: Option<i64>, body: ScheduleBody) -> ApiResult<ScheduleSaved> {
     let definition = schedules::definition(db, tenant_id, body.testcase_id, body.revision_id).await?.ok_or_else(|| ApiError::invalid("testcase_unknown", TESTCASE_UNKNOWN))?;
     if let Some(timeperiod_id) = body.timeperiod_id
         && !schedules::timeperiod_of(db, tenant_id, timeperiod_id).await?
@@ -109,7 +103,7 @@ async fn save(db: &impl ConnectionTrait, tenant_id: i32, schedule_id: Option<i64
         return Err(ApiError::invalid("timeperiod_unknown", TIMEPERIOD_UNKNOWN));
     }
     let location = body.location.map(PlaceLocation::into_inner);
-    let warnings = warnings(&places(db, tenant_id, capacity).await?, location.as_deref(), &definition.required_capabilities);
+    let warnings = warnings(&places(db, tenant_id).await?, location.as_deref(), &definition.required_capabilities);
     let fields = Fields {
         testcase_id: body.testcase_id,
         revision_id: body.revision_id,
@@ -128,10 +122,10 @@ async fn save(db: &impl ConnectionTrait, tenant_id: i32, schedule_id: Option<i64
 
 /// A schedule of the tenant, and what may go wrong with its runs with the places of now. A
 /// schedule whose test case cannot run any more has no warnings: its runs say why.
-async fn read(db: &impl ConnectionTrait, tenant_id: i32, schedule_id: i64, capacity: &Capacity) -> ApiResult<ScheduleSaved> {
+async fn read(db: &impl ConnectionTrait, tenant_id: i32, schedule_id: i64) -> ApiResult<ScheduleSaved> {
     let schedule = schedules::find(db, tenant_id, schedule_id).await?.ok_or_else(ApiError::not_found)?;
     let warnings = match schedules::definition(db, tenant_id, schedule.testcase_id, schedule.revision_id).await? {
-        Some(definition) => warnings(&places(db, tenant_id, capacity).await?, schedule.location.as_deref(), &definition.required_capabilities),
+        Some(definition) => warnings(&places(db, tenant_id).await?, schedule.location.as_deref(), &definition.required_capabilities),
         None => Vec::new(),
     };
     Ok(ScheduleSaved { schedule: schedule.into(), warnings })
@@ -151,14 +145,13 @@ async fn run_now_of(db: &impl ConnectionTrait, tenant_id: i32, schedule_id: i64)
 
 /// One run of the head revision of a test case of the tenant, with the values of the tenant for
 /// its parameters, at a location that the tenant may use or at any place.
-/// `capacity` is read only for a location, which needs the places of the tenant.
-async fn run_once_of(db: &impl ConnectionTrait, tenant_id: i32, testcase_id: Uuid, location: Option<String>, capacity: Option<&Capacity>) -> ApiResult<RunNow> {
+async fn run_once_of(db: &impl ConnectionTrait, tenant_id: i32, testcase_id: Uuid, location: Option<String>) -> ApiResult<RunNow> {
     // A deleted test case is of the tenant still: the scheduler answers that it cannot run.
     if !testcases::owned(db, tenant_id, testcase_id).await? {
         return Err(ApiError::not_found());
     }
-    if let (Some(location), Some(capacity)) = (&location, capacity) {
-        let labels = labels(&places(db, tenant_id, capacity).await?);
+    if let Some(location) = &location {
+        let labels = labels(&places(db, tenant_id).await?);
         if !labels.contains(location) {
             let message = format!("The tenant has no place at the location \"{location}\". Choose one of: {}; or leave the location out to run at any place.", if labels.is_empty() { "none yet".to_owned() } else { labels.join(", ") });
             return Err(ApiError::invalid("location_unknown", message));
@@ -196,8 +189,7 @@ pub async fn list_schedules(scope: Tenant<Write>, ValidQuery(paging): ValidQuery
     )
 )]
 pub async fn create_schedule(scope: Tenant<Write>, State(state): State<AppState>, ValidJson(body): ValidJson<ScheduleBody>) -> ApiResult<(StatusCode, Json<ScheduleSaved>)> {
-    let capacity = state.orchestrator.alpha_capacity().await?;
-    Ok((StatusCode::CREATED, Json(save(&state.db, scope.tenant.id, None, body, &capacity).await?)))
+    Ok((StatusCode::CREATED, Json(save(&state.db, scope.tenant.id, None, body).await?)))
 }
 
 #[utoipa::path(
@@ -206,8 +198,7 @@ pub async fn create_schedule(scope: Tenant<Write>, State(state): State<AppState>
     responses((status = 200, body = ScheduleSaved), (status = 401, body = ErrorBody), (status = 403, body = ErrorBody), (status = 404, body = ErrorBody))
 )]
 pub async fn read_schedule(scope: Tenant<Write>, ValidPath(path): ValidPath<SchedulePath>, State(state): State<AppState>) -> ApiResult<Json<ScheduleSaved>> {
-    let capacity = state.orchestrator.alpha_capacity().await?;
-    Ok(Json(read(&state.db, scope.tenant.id, path.schedule_id, &capacity).await?))
+    Ok(Json(read(&state.db, scope.tenant.id, path.schedule_id).await?))
 }
 
 #[utoipa::path(
@@ -220,8 +211,7 @@ pub async fn read_schedule(scope: Tenant<Write>, ValidPath(path): ValidPath<Sche
     )
 )]
 pub async fn update_schedule(scope: Tenant<Write>, ValidPath(path): ValidPath<SchedulePath>, State(state): State<AppState>, ValidJson(body): ValidJson<ScheduleBody>) -> ApiResult<Json<ScheduleSaved>> {
-    let capacity = state.orchestrator.alpha_capacity().await?;
-    Ok(Json(save(&state.db, scope.tenant.id, Some(path.schedule_id), body, &capacity).await?))
+    Ok(Json(save(&state.db, scope.tenant.id, Some(path.schedule_id), body).await?))
 }
 
 #[utoipa::path(
@@ -263,11 +253,7 @@ pub async fn run_schedule_now(scope: Tenant<Write>, ValidPath(path): ValidPath<S
 )]
 pub async fn run_testcase_now(scope: Tenant<Write>, ValidPath(path): ValidPath<TestcasePath>, State(state): State<AppState>, ValidJson(body): ValidJson<RunOnceBody>) -> ApiResult<(StatusCode, Json<RunRequested>)> {
     let location = body.location.map(PlaceLocation::into_inner);
-    let capacity = match location {
-        Some(_) => Some(state.orchestrator.alpha_capacity().await?),
-        None => None,
-    };
-    let ask = run_once_of(&state.db, scope.tenant.id, path.testcase_id, location, capacity.as_ref()).await?;
+    let ask = run_once_of(&state.db, scope.tenant.id, path.testcase_id, location).await?;
     queued(state.orchestrator.alpha_run_now(&ask).await?, TESTCASE_NOT_RUNNABLE)
 }
 
@@ -293,8 +279,7 @@ pub async fn read_run_request(scope: Tenant<Read>, ValidPath(path): ValidPath<Ru
     responses((status = 200, body = LocationList), (status = 401, body = ErrorBody), (status = 403, body = ErrorBody))
 )]
 pub async fn list_locations(scope: Tenant<Write>, State(state): State<AppState>) -> ApiResult<Json<LocationList>> {
-    let capacity = state.orchestrator.alpha_capacity().await?;
-    Ok(Json(LocationList { locations: labels(&places(&state.db, scope.tenant.id, &capacity).await?) }))
+    Ok(Json(LocationList { locations: labels(&places(&state.db, scope.tenant.id).await?) }))
 }
 
 #[cfg(test)]
@@ -393,8 +378,8 @@ mod tests {
         let defaults = read(json!({"testcase_id": id, "interval_minutes": 5})).unwrap();
         assert_eq!((defaults.revision_id, defaults.timeperiod_id, defaults.location, defaults.enabled), (None, None, None, true));
         assert!(defaults.parameters.into_inner().is_empty());
-        let full = read(json!({"testcase_id": id, "interval_minutes": 1, "location": "local", "enabled": false, "parameters": {"city": "Rome", "tries": [1, 2]}})).unwrap();
-        assert_eq!((full.location.map(PlaceLocation::into_inner).as_deref(), full.parameters.into_inner()["tries"].clone()), (Some("local"), json!([1, 2])));
+        let full = read(json!({"testcase_id": id, "interval_minutes": 1, "location": "rome", "enabled": false, "parameters": {"city": "Rome", "tries": [1, 2]}})).unwrap();
+        assert_eq!((full.location.map(PlaceLocation::into_inner).as_deref(), full.parameters.into_inner()["tries"].clone()), (Some("rome"), json!([1, 2])));
 
         for interval in [json!(0), json!(-5), json!(i64::from(i32::MAX) + 1), json!("5")] {
             assert!(read(json!({"testcase_id": id, "interval_minutes": interval})).is_err(), "{interval}");
@@ -429,9 +414,6 @@ mod tests {
         let desktop = ["browser".to_owned(), "desktop".to_owned()];
         let missing = warnings(&[rome.clone(), place("rome", &[])], Some("rome"), &desktop);
         assert_eq!((codes(&missing), missing[0].message.as_str()), (vec!["capability_missing"], "No place at the location \"rome\" has what this test case needs: desktop."));
-        // The local slots, whose capabilities are not known, are not counted as lacking any.
-        assert!(warnings(&[(LOCAL.to_owned(), None)], None, &desktop).is_empty());
-        assert_eq!(codes(&warnings(&[(LOCAL.to_owned(), None), rome], None, &desktop)), ["location_unset"]);
 
         // A browser engine lacks only at a place that states other engines.
         let firefox = ["browser".to_owned(), "browser:firefox".to_owned()];
@@ -449,9 +431,8 @@ mod tests {
         let (ours, others) = (tenant(db, "ours").await, tenant(db, "others").await);
         let ((login, login_head), (search, _), (theirs, _)) = (testcase(db, ours, "login").await, testcase(db, ours, "search").await, testcase(db, others, "theirs").await);
         let (office, their_office, global) = (timeperiod(db, Some(ours)).await, timeperiod(db, Some(others)).await, timeperiod(db, None).await);
-        let none = Capacity::default();
 
-        let created = save(db, ours, None, body(json!({"testcase_id": login, "revision_id": login_head, "interval_minutes": 5, "timeperiod_id": office, "location": "rome", "parameters": {"city": "Rome"}})), &none).await.unwrap();
+        let created = save(db, ours, None, body(json!({"testcase_id": login, "revision_id": login_head, "interval_minutes": 5, "timeperiod_id": office, "location": "rome", "parameters": {"city": "Rome"}}))).await.unwrap();
         let schedule = created.schedule;
         assert_eq!((schedule.testcase_id, schedule.revision_id, schedule.timeperiod_id, schedule.location.as_deref()), (login, Some(login_head), Some(office), Some("rome")));
         assert_eq!((schedule.enabled, schedule.parameters.clone(), schedule.next_run_at), (true, json!({"city": "Rome"}), None));
@@ -459,13 +440,13 @@ mod tests {
         assert_eq!(codes(&created.warnings), ["no_runner_available"]);
 
         // Reading it says the same, and says the new state after a runner came, without a save.
-        assert_eq!(codes(&read(db, ours, schedule.id, &none).await.unwrap().warnings), ["no_runner_available"]);
+        assert_eq!(codes(&read(db, ours, schedule.id).await.unwrap().warnings), ["no_runner_available"]);
         runner(db, "rome-1", ours, "rome", &["browser"]).await;
-        let seen = read(db, ours, schedule.id, &none).await.unwrap();
+        let seen = read(db, ours, schedule.id).await.unwrap();
         assert_eq!((seen.schedule.id, seen.schedule.parameters.clone(), seen.warnings.len()), (schedule.id, json!({"city": "Rome"}), 0));
 
         // A test case, a revision or a timeperiod that is not of the tenant is refused.
-        let unknown = |value: Value| save(db, ours, None, body(value), &none);
+        let unknown = |value: Value| save(db, ours, None, body(value));
         assert_eq!(refused(unknown(json!({"testcase_id": theirs, "interval_minutes": 5})).await), (StatusCode::UNPROCESSABLE_ENTITY, "testcase_unknown"));
         assert_eq!(refused(unknown(json!({"testcase_id": search, "revision_id": login_head, "interval_minutes": 5})).await), (StatusCode::UNPROCESSABLE_ENTITY, "testcase_unknown"));
         for timeperiod_id in [their_office, global, i32::MAX] {
@@ -477,8 +458,8 @@ mod tests {
         // Another tenant does not see, change, run or delete it.
         assert!(schedules::list(db, others, 0, 10).await.unwrap().is_empty());
         assert!(schedules::find(db, others, schedule.id).await.unwrap().is_none());
-        assert_eq!(refused(read(db, others, schedule.id, &none).await), (StatusCode::NOT_FOUND, "not_found"));
-        assert_eq!(refused(save(db, others, Some(schedule.id), body(json!({"testcase_id": theirs, "interval_minutes": 5})), &none).await), (StatusCode::NOT_FOUND, "not_found"));
+        assert_eq!(refused(read(db, others, schedule.id).await), (StatusCode::NOT_FOUND, "not_found"));
+        assert_eq!(refused(save(db, others, Some(schedule.id), body(json!({"testcase_id": theirs, "interval_minutes": 5}))).await), (StatusCode::NOT_FOUND, "not_found"));
         assert_eq!(refused(run_now_of(db, others, schedule.id).await), (StatusCode::NOT_FOUND, "not_found"));
         assert!(!schedules::delete(db, others, schedule.id).await.unwrap());
 
@@ -488,15 +469,15 @@ mod tests {
         let mut ran: schedule_rows::ActiveModel = schedule_rows::Entity::find_by_id(schedule.id).one(db).await.unwrap().unwrap().into();
         (ran.last_run_at, ran.next_run_at) = (ActiveValue::Set(Some(last)), ActiveValue::Set(Some(last + chrono::Duration::minutes(5))));
         ran.update(db).await.unwrap();
-        let changed = save(db, ours, Some(schedule.id), body(json!({"testcase_id": login, "interval_minutes": 60, "enabled": false})), &none).await.unwrap().schedule;
+        let changed = save(db, ours, Some(schedule.id), body(json!({"testcase_id": login, "interval_minutes": 60, "enabled": false}))).await.unwrap().schedule;
         assert_eq!((changed.revision_id, changed.timeperiod_id, changed.location, changed.enabled, changed.parameters), (None, None, None, false, json!({})));
         assert_eq!((changed.last_run_at, changed.next_run_at), (Some(last), Some(last + chrono::Duration::minutes(60))));
         // The same interval leaves the next time alone.
-        let same = save(db, ours, Some(schedule.id), body(json!({"testcase_id": login, "interval_minutes": 60})), &none).await.unwrap().schedule;
+        let same = save(db, ours, Some(schedule.id), body(json!({"testcase_id": login, "interval_minutes": 60}))).await.unwrap().schedule;
         assert_eq!(same.next_run_at, changed.next_run_at);
-        assert_eq!(refused(save(db, ours, Some(i64::MAX), body(json!({"testcase_id": login, "interval_minutes": 5})), &none).await), (StatusCode::NOT_FOUND, "not_found"));
+        assert_eq!(refused(save(db, ours, Some(i64::MAX), body(json!({"testcase_id": login, "interval_minutes": 5}))).await), (StatusCode::NOT_FOUND, "not_found"));
 
-        let second = save(db, ours, None, body(json!({"testcase_id": login, "interval_minutes": 5})), &none).await.unwrap().schedule.id;
+        let second = save(db, ours, None, body(json!({"testcase_id": login, "interval_minutes": 5}))).await.unwrap().schedule.id;
         let paging: Paging = serde_json::from_value(json!({"limit": 1})).unwrap();
         let (page, next_offset) = paging.cut(schedules::list(db, ours, paging.offset(), paging.rows()).await.unwrap());
         assert_eq!((page[0].id, next_offset), (schedule.id, Some(1)));
@@ -509,7 +490,7 @@ mod tests {
 
     #[tokio::test]
     #[ignore = "needs ALYVIX_TEST_DATABASE_URL"]
-    async fn the_places_of_a_tenant_are_its_runners_and_the_local_slots() {
+    async fn the_places_of_a_tenant_are_its_runners() {
         let database = TestDatabase::with_alpha().await;
         let db = &database.db;
         let (ours, others) = (tenant(db, "ours").await, tenant(db, "others").await);
@@ -520,29 +501,29 @@ mod tests {
         let gone = runner(db, "paris-1", ours, "paris", &["browser"]).await;
         runners::revoke(db, gone).await.unwrap();
 
-        assert_eq!(labels(&places(db, ours, &Capacity::default()).await.unwrap()), ["default", "rome"]);
-        assert_eq!(labels(&places(db, others, &Capacity { local_slots: 2, runners: Vec::new() }).await.unwrap()), ["local", "oslo"]);
+        assert_eq!(labels(&places(db, ours).await.unwrap()), ["default", "rome"]);
+        assert_eq!(labels(&places(db, others).await.unwrap()), ["oslo"]);
 
         // Two labels: a schedule without a location warns; at a location where only a runner
         // without the browser is, the browser is missing.
-        let warned = save(db, ours, None, body(json!({"testcase_id": login, "interval_minutes": 5})), &Capacity::default()).await.unwrap();
+        let warned = save(db, ours, None, body(json!({"testcase_id": login, "interval_minutes": 5}))).await.unwrap();
         assert_eq!(codes(&warned.warnings), ["location_unset"]);
-        let lacking = save(db, ours, None, body(json!({"testcase_id": login, "interval_minutes": 5, "location": "default"})), &Capacity::default()).await.unwrap();
+        let lacking = save(db, ours, None, body(json!({"testcase_id": login, "interval_minutes": 5, "location": "default"}))).await.unwrap();
         assert_eq!(codes(&lacking.warnings), ["capability_missing"]);
         // The revoked runner is no place: its location has none.
-        let revoked = save(db, ours, None, body(json!({"testcase_id": login, "interval_minutes": 5, "location": "paris"})), &Capacity::default()).await.unwrap();
+        let revoked = save(db, ours, None, body(json!({"testcase_id": login, "interval_minutes": 5, "location": "paris"}))).await.unwrap();
         assert_eq!(codes(&revoked.warnings), ["no_runner_available"]);
-        assert!(save(db, ours, None, body(json!({"testcase_id": login, "interval_minutes": 5, "location": "rome"})), &Capacity::default()).await.unwrap().warnings.is_empty());
+        assert!(save(db, ours, None, body(json!({"testcase_id": login, "interval_minutes": 5, "location": "rome"}))).await.unwrap().warnings.is_empty());
 
         // A runner that states its browser engines lacks the one of the test case that it does
         // not have; a runner that states none is not counted as lacking it.
         runner(db, "milan-1", ours, "milan", &["browser", "browser:chromium"]).await;
         let firefox = vec!["browser".to_owned(), "browser:firefox".to_owned()];
         testcase_revisions::Entity::update_many().col_expr(testcase_revisions::Column::RequiredCapabilities, Expr::value(firefox)).filter(testcase_revisions::Column::TestcaseId.eq(login)).exec(db).await.unwrap();
-        let milan = save(db, ours, None, body(json!({"testcase_id": login, "interval_minutes": 5, "location": "milan"})), &Capacity::default()).await.unwrap();
+        let milan = save(db, ours, None, body(json!({"testcase_id": login, "interval_minutes": 5, "location": "milan"}))).await.unwrap();
         assert_eq!(codes(&milan.warnings), ["capability_missing"]);
         assert!(milan.warnings[0].message.starts_with("No runner of the tenant at the location \"milan\" has the browser Firefox."), "{}", milan.warnings[0].message);
-        assert!(save(db, ours, None, body(json!({"testcase_id": login, "interval_minutes": 5, "location": "rome"})), &Capacity::default()).await.unwrap().warnings.is_empty());
+        assert!(save(db, ours, None, body(json!({"testcase_id": login, "interval_minutes": 5, "location": "rome"}))).await.unwrap().warnings.is_empty());
         database.drop().await;
     }
 
@@ -553,7 +534,7 @@ mod tests {
         let db = &database.db;
         let ours = tenant(db, "ours").await;
         let (login, head) = testcase(db, ours, "login").await;
-        let schedule = save(db, ours, None, body(json!({"testcase_id": login, "revision_id": head, "interval_minutes": 5, "location": "rome", "parameters": {"city": "Rome"}})), &Capacity::default()).await.unwrap().schedule.id;
+        let schedule = save(db, ours, None, body(json!({"testcase_id": login, "revision_id": head, "interval_minutes": 5, "location": "rome", "parameters": {"city": "Rome"}}))).await.unwrap().schedule.id;
 
         let ask = run_now_of(db, ours, schedule).await.unwrap();
         assert_eq!((ask.tenant_id, ask.testcase_id, ask.revision_id, ask.location.as_deref(), ask.arguments.get("city")), (ours, login, Some(head), Some("rome"), Some(&json!("Rome"))));
@@ -561,7 +542,7 @@ mod tests {
         let sent: RunNow = serde_json::from_value(serde_json::to_value(&ask).unwrap()).unwrap();
 
         // The scheduler of the orchestrator, with no place: the runs wait in its queue.
-        let pool: Places = RunnerPool::new(0, Vec::new());
+        let pool: Places = RunnerPool::default();
         let settings = Settings { tick: Duration::from_secs(3600), time_limit: Duration::from_secs(60), store_screenshots: true };
         let (_store, store) = TempStore::new();
         let (scheduler, _ended) = Scheduler::new(db.clone(), Secrets::new(store), pool, Box::new(|| 0_usize), settings);
@@ -577,19 +558,19 @@ mod tests {
 
         // A test case runs once without a schedule: its head, at any place or at a location of
         // the tenant.
-        let local = Capacity { local_slots: 1, ..Capacity::default() };
-        let once = run_once_of(db, ours, login, None, None).await.unwrap();
+        let once = run_once_of(db, ours, login, None).await.unwrap();
         assert_eq!((once.testcase_id, once.revision_id, once.location.as_deref(), once.arguments.is_empty()), (login, None, None, true));
-        assert_eq!(run_once_of(db, ours, login, Some(LOCAL.to_owned()), Some(&local)).await.unwrap().location.as_deref(), Some(LOCAL));
-        assert_eq!(refused(run_once_of(db, ours, login, Some("oslo".to_owned()), Some(&local)).await), (StatusCode::UNPROCESSABLE_ENTITY, "location_unknown"));
+        runner(db, "rome-1", ours, "rome", &["browser"]).await;
+        assert_eq!(run_once_of(db, ours, login, Some("rome".to_owned())).await.unwrap().location.as_deref(), Some("rome"));
+        assert_eq!(refused(run_once_of(db, ours, login, Some("oslo".to_owned())).await), (StatusCode::UNPROCESSABLE_ENTITY, "location_unknown"));
         assert_eq!(queued(scheduler.run_now(once).await.unwrap(), TESTCASE_NOT_RUNNABLE).unwrap().0, StatusCode::ACCEPTED);
         let others = tenant(db, "others").await;
-        assert_eq!(refused(run_once_of(db, others, login, None, None).await), (StatusCode::NOT_FOUND, "not_found"));
+        assert_eq!(refused(run_once_of(db, others, login, None).await), (StatusCode::NOT_FOUND, "not_found"));
 
         // The test case was deleted: the schedule stays, and cannot run; nor can the test case.
         testcases::Entity::update_many().col_expr(testcases::Column::DeletedAt, Expr::current_timestamp()).filter(testcases::Column::Id.eq(login)).exec(db).await.unwrap();
         assert_eq!(refused(queued(scheduler.run_now(run_now_of(db, ours, schedule).await.unwrap()).await.unwrap(), NOT_RUNNABLE)), (StatusCode::CONFLICT, "testcase_unavailable"));
-        let deleted = run_once_of(db, ours, login, None, None).await.unwrap();
+        let deleted = run_once_of(db, ours, login, None).await.unwrap();
         assert_eq!(refused(queued(scheduler.run_now(deleted).await.unwrap(), TESTCASE_NOT_RUNNABLE)), (StatusCode::CONFLICT, "testcase_unavailable"));
         assert_eq!(refused(queued(Asked::QueueFull, NOT_RUNNABLE)), (StatusCode::SERVICE_UNAVAILABLE, "queue_full"));
         database.drop().await;

@@ -80,7 +80,7 @@ curl --silent --show-error --cacert web.crt --header "Authorization: Bearer $TOK
 | --- | --- |
 | `name` | 1 to 64 letters, digits, `.`, `_` or `-`; unique |
 | `tenant_id` | The only tenant that the runner serves. It cannot be changed later |
-| `location` | Optional, default `default`. A label that a schedule can ask for. Same characters as `name`; `local` is not allowed |
+| `location` | Optional, default `default`. A label that a schedule can ask for. Same characters as `name` |
 | `slots` | 1 to 64: how many runs at the same time |
 
 The answer holds `enrolment.token` and `enrolment.expires_at`. The server keeps only a hash of the

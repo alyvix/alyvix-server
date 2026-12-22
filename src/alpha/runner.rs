@@ -807,7 +807,7 @@ mod tests {
             let root = std::env::temp_dir().join(format!("alyvix-runner-test-{}", uuid::Uuid::new_v4().simple()));
             std::fs::create_dir_all(root.join("spool")).unwrap();
             std::fs::write(root.join("ca.crt"), ca.certificate_pem()).unwrap();
-            let pool: Places = RunnerPool::new(0, Vec::new());
+            let pool: Places = RunnerPool::default();
             let endpoint = Endpoint::with_heartbeat(database.db.clone(), Arc::clone(&ca), pool.clone(), root.join("spool"), REPORT_MAX_BYTES, HEARTBEAT);
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let address = listener.local_addr().unwrap().to_string();
@@ -946,7 +946,6 @@ mod tests {
         let page = testing::archive(testing::page("data:text/html,<title>ok</title><h1>ok</h1>")).await;
         let executed = server.execute(ours, page.clone(), Duration::from_secs(120)).await.unwrap();
         assert_eq!((executed.finished.exit, executed.finished.error_code.as_deref()), (RunExit::Ok, None));
-        assert_eq!(executed.platform, PLATFORM);
         let report = executed.report.expect("the report of the run came back");
         assert!(report.starts_with(server.root.join("spool")) && std::fs::metadata(&report).unwrap().len() > 0);
         std::fs::remove_file(&report).unwrap();

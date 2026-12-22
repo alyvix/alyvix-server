@@ -326,9 +326,8 @@ pub async fn run(overrides: Overrides, on_ready: Option<Box<dyn FnOnce() + Send>
     } else {
         (None, true)
     };
-    // The places that execute the runs. There are no local slots: a local run waits for the
-    // identity of its tenant.
-    let places: Places = RunnerPool::new(0, Vec::new());
+    // The places that execute the runs: the runners, from their first connection.
+    let places: Places = RunnerPool::default();
     // The runner endpoint: the only listener of the orchestrator that other machines reach.
     let runner_listen = &settings.alpha.runner.listen;
     let runner_endpoint = if settings.alpha.enabled && !runner_listen.is_empty() {

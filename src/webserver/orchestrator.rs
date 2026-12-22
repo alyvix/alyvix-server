@@ -207,7 +207,7 @@ impl OrchestratorClient {
         self.get(web::ALPHA_CAPABILITIES).await
     }
 
-    /// The local slots and the connected runners. Only while `alpha.enabled` is true.
+    /// The connected runners. Only while `alpha.enabled` is true.
     pub async fn alpha_capacity(&self) -> Result<Capacity> {
         self.get(web::ALPHA_CAPACITY).await
     }

@@ -94,7 +94,6 @@ web server through the internal endpoint, as every other thing the web server ca
 | Capability | It is there when | Otherwise the reason says |
 | --- | --- | --- |
 | `desktop_sessions` | The process is not in a container, and the system keeps desktops: Windows, or Linux with `xrdp` in `/usr/sbin` or `/usr/local/sbin` | "A container keeps no desktops." or "xrdp is not installed." |
-| `local_runs` | Never in this version: the orchestrator runs no test case itself, on a host too | "Every run goes to a runner." |
 
 - **Nothing is started to find them.** The orchestrator is LocalSystem or root and never starts a
   program from a path that a configuration value chooses. The version of the runtime is read from
@@ -112,7 +111,6 @@ web server through the internal endpoint, as every other thing the web server ca
   ```text
   Capabilities of this machine:
     desktop sessions: yes
-    local runs: no (Every run goes to a runner.)
     runtime: not installed
   ```
 
@@ -126,11 +124,9 @@ a valid token without a role gets 403 `forbidden`.
   "version": "2.9.1",
   "runtime_version": "0.4.0",
   "capabilities": {
-    "desktop_sessions": { "available": true },
-    "local_runs": { "available": false, "reason": "Every run goes to a runner." }
+    "desktop_sessions": { "available": true }
   },
   "capacity": {
-    "local_slots": 0,
     "runners": [
       { "name": "rome-1", "tenant_id": 3, "location": "rome", "slots": 2, "free": 1, "busy": 1 },
       { "name": "office-1", "tenant_id": 5, "location": "default", "slots": 4, "free": 4, "busy": 0 }
@@ -146,8 +142,8 @@ With the switch on, the route is in `/v6/openapi.json` and in the Swagger page t
 (`RunnerPool::capacity`, read through `GET /web/v1/alpha/capacity` of the internal endpoint). It
 takes no slot.
 
-- **`local_slots` is 0 today.** A run on the machine of the server must first have the identity of
-  its tenant, which is not built yet, so the pool of the orchestrator has no local slots yet.
+- **The orchestrator runs no test case itself**, on a host too: every run goes to a runner of
+  its tenant.
 - **`runners`** are the runners with at least one open connection, by name. An administrator
   gets all of them; any other caller gets only the runners of the tenants of its token, so
   one tenant does not learn the machines of another. `free` counts the
@@ -444,10 +440,8 @@ A revision saved before the runners stated engines requires no engine.
 
 **The places of a tenant** are the runners of the tenant in the registry that are not revoked,
 connected or not, with the capabilities they said at their last connection
-(`repositories/runners.rs: of_tenant`); and `local` when the server has local slots, as the
-orchestrator says (`OrchestratorClient::alpha_capacity`). `GET .../locations` lists their labels.
-A runner that is offline counts, so a schedule for it is saved without a warning. The capabilities
-of the local slots are not known to the web server, so they are not checked.
+(`repositories/runners.rs: of_tenant`). `GET .../locations` lists their labels.
+A runner that is offline counts, so a schedule for it is saved without a warning.
 
 **"Run now"** sends the test case, the revision, the location and the parameters of the schedule
 to the scheduler, with the trigger `manual`. The run is not tied to the schedule: a run of the
@@ -487,8 +481,6 @@ sequenceDiagram
     participant O as Orchestrator (endpoint.rs)
     participant S as Scheduler (scheduler.rs)
     E->>W: POST /{tenant_name}/schedules, ScheduleBody
-    W->>O: GET /web/v1/alpha/capacity
-    O-->>W: Capacity (local_slots)
     W->>D: definition: test case and revision of the tenant
     D-->>W: required capabilities, or 422 testcase_unknown
     W->>D: timeperiod_of: timeperiod of the tenant
@@ -1432,18 +1424,19 @@ Python executable of an environment where the runtime and its browser are instal
 ALYVIX_TEST_RUNTIME_HOME=/opt/alyvix-runtime/bin cargo test -- --ignored alpha::session alpha::runs
 ```
 
-## A run on the machine of the server
+## The folder, the process and the report of a run
 
-`src/alpha/runs/` holds what executes a run. **The server starts no run on its own machine yet**:
-such a run must first have the identity of its tenant. Until then `local.rs: execute` is used by
-its tests only, so no test case of a tenant can run with the account of the server, and every run
-of the scheduler goes to a runner. A runner uses the same folder, process and report code (see
-[Runners](#runners)).
+`src/alpha/runs/` holds what executes a run. **The server starts no run on its own machine**:
+every run of the scheduler goes to a runner of its tenant, so no test case runs with the account
+of the server. `local.rs` and `process/` are the parts that a runner uses on its machine (see
+[Runners](#runners)); the session of the run is held by the server, and the runner copies its
+bytes both ways. The tests of `local.rs` put the parts together on one machine, as the diagram
+shows them.
 
 ```mermaid
 flowchart TB
     request["Request: archive, arguments, secrets, files, time limit"]
-    subgraph local ["local.rs: execute"]
+    subgraph local ["local.rs"]
         folder["new folder run-&lt;id&gt;: testcase.alyvix, files, report, tmp, home"]
         converse["converse: Session over the pipes"]
         take["open_report: one plain file, size limit"]
@@ -1468,8 +1461,9 @@ flowchart TB
     take -->|"always, also after a failure"| remove
 ```
 
-_One local run in `local::execute`. The result is `Executed` (runtime version, platform,
-`RunFinished`, path of the report in the spool) or a `Failure` with a stable code._
+_The parts of one run. On a runner the pipes go to the connection of the run in place of
+`converse`, and the report is sent over it. For the server the result is `Executed`
+(`RunFinished`, path of the report in the spool) or a `Failure` with a stable code._
 
 - **On Windows, the job object** (`process/windows.rs`) holds the runtime and everything it
   starts: the browser, its helpers. It has a limit of processes and of memory, and it kills all
@@ -1515,10 +1509,10 @@ _One local run in `local::execute`. The result is `Executed` (runtime version, p
 
 ### Where a run goes
 
-`pool.rs` decides the place of a run: the local slots of the host, or one connected runner. A
-runner opens one connection for each run it can execute at the same time, so an idle connection
-is a free slot of that runner, and the pool gives the connection away with the slot. A runner
-with no connection is no place. Today the pool of the orchestrator has no local slots.
+`pool.rs` decides the place of a run: one connected runner of its tenant. A runner opens one
+connection for each run it can execute at the same time, so an idle connection is a free slot of
+that runner, and the pool gives the connection away with the slot. A runner with no connection
+is no place.
 
 ```mermaid
 flowchart TB
@@ -1529,7 +1523,7 @@ flowchart TB
     none["NoPlace: no_runner_available"]
     missing["NoPlace: capability_missing"]
     wait["Ok(None): the run waits"]
-    slot["Slot: most free slots, then local, then runner name"]
+    slot["Slot: most free slots, then runner name"]
 
     need -->|"RunnerPool::take"| tenant
     tenant -->|"none"| none
@@ -1543,8 +1537,7 @@ flowchart TB
 _`RunnerPool::take`. A `Slot` gives its place back when it is dropped. The location of the slot is
 stored with the run. `endpoint.rs: execute_on` executes a run on the connection of a slot._
 
-- The local slots serve every tenant and have the location `local`. A runner serves one tenant
-  only, the one it was created for.
+- A runner serves one tenant only, the one it was created for.
 - A run that names a location never goes elsewhere: when the places of that location are busy it
   waits.
 - The seats of the license are not counted here: the scheduler does it.
@@ -2270,8 +2263,7 @@ sequenceDiagram
 ```
 
 _From the token to the report of a run. The messages around the session are in `runs/wire.rs`;
-the session itself is the one of the section above, so `run.rs: converse` serves a local run and a
-run on a runner. No heartbeat travels while the lists are prepared: the connection takes no run
+the session itself is the one of the section above, spoken by `run.rs: converse`. No heartbeat travels while the lists are prepared: the connection takes no run
 until the last `prepared`._
 
 The messages have a version (`wire.rs: PROTOCOL_VERSION`), which `enrol` and `hello` say. The
@@ -2320,7 +2312,7 @@ a rule gets 422 (`invalid_request`) with the `details` that say where:
 
 - **`name`** and **`location`**: 1 to 64 letters, digits, `.`, `_` or `-`. They are written in
   logs, in the start-up report and in the tags of the telemetry. A name is unique (409 when it is
-  taken). The location `local` belongs to the slots of the server and is refused.
+  taken).
 - **`slots`**: 1 to 64.
 - **`tenant_id`** is required at the creation and must be the id of a tenant. **A runner serves
   one tenant, and no request gives it another one**: the code of a run can read the key of the
@@ -2457,8 +2449,8 @@ minutes) and ten seconds more._
 
 ### On the machine of the runner
 
-`runner.rs` uses the same code as a local run for the folder, the process and the report
-(`local.rs: start`, `open_report`, `remove_folder`), and copies the bytes of the session both ways
+`runner.rs` uses `local.rs` for the folder, the process and the report (`start`, `open_report`,
+`remove_folder`), and copies the bytes of the session both ways
 instead of speaking it. The files of a run come after the test case file; the runner checks
 their count and sizes against the limits of a run before it reads them (at most 100, each at most
 10 MiB, 64 MiB together), and ends the connection otherwise, as for a test case file that is too
@@ -2761,7 +2753,7 @@ packages. The installer is `install_in` of `runner.rs`; the folder of a list is
   a minute later). The time of an installation before a run is part of the time of the run: the
   run gets what is left.
 - **A failure** ends the run before it starts, with a code of the table in
-  [A run on the machine of the server](#a-run-on-the-machine-of-the-server) and a message that
+  [The folder, the process and the report of a run](#the-folder-the-process-and-the-report-of-a-run) and a message that
   says which of the three it was. What `pip` said is in the log of the runner only.
 - **Limits.**
   - A folder that is there is used as it is: its files are not checked again. Old folders are

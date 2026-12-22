@@ -1,27 +1,21 @@
 // SPDX-FileCopyrightText: 2026 Alan Pipitone
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-//! One run on this machine: a new folder, the process of the runtime, the session with it, the
-//! report file, and the cleanup. Whatever happens, at the end no process of the run is alive and
-//! its folder is gone. The orchestrator uses all of it for a local run; a runner uses the folder,
-//! the process and the report, and relays the session.
-//!
-//! The identity of the tenant is not given here yet: until it is, the orchestrator executes no
-//! local run outside tests, so no test case of a tenant runs with the account of the server.
+//! One run on the machine of a runner: a new folder, the process of the runtime, the report
+//! file, and the cleanup. Whatever happens, at the end no process of the run is alive and its
+//! folder is gone. The runner relays the session of the run to the server, which holds it.
 
 use std::fs::{File, OpenOptions};
-use std::io::{self, Read};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use tokio::io::BufReader;
 use uuid::Uuid;
 
 pub use self::system::PYTHON;
 
 use super::process::{Limits, Pipes, Process, Spec};
-use super::run::{Executed, Failure, REPORT_FOLDER, Request, RunFile, TESTCASE_FILE, converse, file_path};
-use crate::alpha::session::client::Session;
+use super::run::{Failure, REPORT_FOLDER, RunFile, TESTCASE_FILE, file_path};
 
 /// How long the runtime may take to end after `shutdown`, before it is killed.
 pub const SHUTDOWN_GRACE: Duration = Duration::from_secs(10);
@@ -215,23 +209,6 @@ pub fn open_report(folder: &Path, max_bytes: u64) -> Result<Option<(File, u64)>,
     Ok(Some((file, metadata.len())))
 }
 
-/// Copies the report of a run into the spool. `false`: the run wrote no report.
-fn take_report(folder: &Path, target: &Path, max_bytes: u64) -> Result<bool, Failure> {
-    let Some((file, size)) = open_report(folder, max_bytes)? else {
-        return Ok(false);
-    };
-    let copied = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(target)
-        .and_then(|mut spooled| io::copy(&mut file.take(size), &mut spooled));
-    if !matches!(copied, Ok(written) if written == size) {
-        let _ = std::fs::remove_file(target);
-        return Err(Failure::Report("the report file cannot be copied to the spool".to_owned()));
-    }
-    Ok(true)
-}
-
 pub async fn remove_folder(folder: &Path) {
     for attempt in 1..=REMOVE_ATTEMPTS {
         match tokio::fs::remove_dir_all(folder).await {
@@ -244,56 +221,19 @@ pub async fn remove_folder(folder: &Path) {
     }
 }
 
-/// Executes one run and cleans up after it. The report goes into `spool`.
-pub async fn execute(place: &Place, spool: &Path, request: Request) -> Result<Executed, Failure> {
-    let folder = place.new_folder();
-    let outcome = execute_in(place, spool, request, &folder).await;
-    remove_folder(&folder).await;
-    outcome
-}
-
-async fn execute_in(place: &Place, spool: &Path, request: Request, folder: &Path) -> Result<Executed, Failure> {
-    let time_limit = request.time_limit;
-    let (archive, files, options) = request.split();
-    let (process, pipes) = start(place, folder, &archive, &files).await.map_err(Failure::Start)?;
-
-    let mut session = Session::new(BufReader::new(pipes.stdout), pipes.stdin);
-    let conversed = tokio::time::timeout(time_limit, converse(&mut session, options)).await;
-    // After a timeout or an error nothing is waited for: everything is killed at once.
-    let grace = if matches!(conversed, Ok(Ok(_))) { SHUTDOWN_GRACE } else { Duration::ZERO };
-    let ended = process.end(grace).await.map_err(Failure::Start)?;
-    let (runtime, finished) = match conversed {
-        Ok(Ok(done)) => done,
-        Ok(Err(failure)) => {
-            // The standard error of the runtime is its technical log: it says why.
-            tracing::warn!("A run failed ({}): {}", failure.code(), ended.stderr.trim());
-            return Err(failure);
-        }
-        Err(_) => return Err(Failure::TimeLimit(time_limit)),
-    };
-
-    // Every process of the run is dead: the file cannot change while it is copied.
-    let target = spool.join(format!("{}.alyvix-report", finished.run_id.simple()));
-    let (taken_from, copy_to, max_bytes) = (folder.to_owned(), target.clone(), place.report_max_bytes);
-    let found = tokio::task::spawn_blocking(move || take_report(&taken_from, &copy_to, max_bytes))
-        .await
-        .map_err(|error| Failure::Report(error.to_string()))??;
-    Ok(Executed {
-        runtime_version: runtime.runtime_version,
-        platform: runtime.platform,
-        finished,
-        report: found.then_some(target),
-    })
-}
-
 #[cfg(test)]
 pub mod tests {
     use std::collections::BTreeMap;
 
+    use std::io::Read;
+
     use serde_json::Map;
+    use tokio::io::BufReader;
 
     use super::*;
-    use crate::alpha::entities::enums::{Platform, RunExit};
+    use crate::alpha::runs::run::{Executed, Request, converse};
+    use crate::alpha::session::client::Session;
+    use crate::alpha::entities::enums::RunExit;
     use crate::alpha::schemas::FileName;
     use crate::alpha::session::messages::Trigger;
     use crate::alpha::session::testing;
@@ -336,6 +276,61 @@ pub mod tests {
         std::fs::read_dir(folder).unwrap().count()
     }
 
+    /// Copies the report of a run into the spool. `false`: the run wrote no report.
+    fn take_report(folder: &Path, target: &Path, max_bytes: u64) -> Result<bool, Failure> {
+        let Some((file, size)) = open_report(folder, max_bytes)? else {
+            return Ok(false);
+        };
+        let copied = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(target)
+            .and_then(|mut spooled| io::copy(&mut file.take(size), &mut spooled));
+        if !matches!(copied, Ok(written) if written == size) {
+            let _ = std::fs::remove_file(target);
+            return Err(Failure::Report("the report file cannot be copied to the spool".to_owned()));
+        }
+        Ok(true)
+    }
+
+    /// One whole run on this machine, with the session held here: what a runner and the server
+    /// do together, in one place for the tests.
+    async fn execute(place: &Place, spool: &Path, request: Request) -> Result<Executed, Failure> {
+        let folder = place.new_folder();
+        let outcome = execute_in(place, spool, request, &folder).await;
+        remove_folder(&folder).await;
+        outcome
+    }
+
+    async fn execute_in(place: &Place, spool: &Path, request: Request, folder: &Path) -> Result<Executed, Failure> {
+        let time_limit = request.time_limit;
+        let (archive, files, options) = request.split();
+        let (process, pipes) = start(place, folder, &archive, &files).await.map_err(Failure::Start)?;
+
+        let mut session = Session::new(BufReader::new(pipes.stdout), pipes.stdin);
+        let conversed = tokio::time::timeout(time_limit, converse(&mut session, options)).await;
+        // After a timeout or an error nothing is waited for: everything is killed at once.
+        let grace = if matches!(conversed, Ok(Ok(_))) { SHUTDOWN_GRACE } else { Duration::ZERO };
+        let ended = process.end(grace).await.map_err(Failure::Start)?;
+        let (_, finished) = match conversed {
+            Ok(Ok(done)) => done,
+            Ok(Err(failure)) => {
+                // The standard error of the runtime is its technical log: it says why.
+                tracing::warn!("A run failed ({}): {}", failure.code(), ended.stderr.trim());
+                return Err(failure);
+            }
+            Err(_) => return Err(Failure::TimeLimit(time_limit)),
+        };
+
+        // Every process of the run is dead: the file cannot change while it is copied.
+        let target = spool.join(format!("{}.alyvix-report", finished.run_id.simple()));
+        let (taken_from, copy_to, max_bytes) = (folder.to_owned(), target.clone(), place.report_max_bytes);
+        let found = tokio::task::spawn_blocking(move || take_report(&taken_from, &copy_to, max_bytes))
+            .await
+            .map_err(|error| Failure::Report(error.to_string()))??;
+        Ok(Executed { finished, report: found.then_some(target) })
+    }
+
     #[tokio::test]
     #[ignore = "needs ALYVIX_TEST_RUNTIME_HOME"]
     async fn a_run_opens_a_page_in_a_browser_inside_the_job_and_leaves_only_its_report() {
@@ -343,8 +338,6 @@ pub mod tests {
         let archive = testing::archive(testing::page("data:text/html,<title>ok</title><h1>ok</h1>")).await;
         let executed = execute(&place, &spool, request(archive, Duration::from_secs(120))).await.unwrap();
         assert_eq!((executed.finished.exit, executed.finished.error_code.as_deref()), (RunExit::Ok, None));
-        assert_eq!(executed.platform, if cfg!(windows) { Platform::Windows } else { Platform::Linux });
-        assert!(!executed.runtime_version.is_empty());
         let report = executed.report.expect("a run writes its report");
         assert!(report.starts_with(&spool) && std::fs::metadata(&report).unwrap().len() > 0);
         // The folder of the run is gone, with the profile and the temporary files of the browser.

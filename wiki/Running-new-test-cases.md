@@ -154,6 +154,6 @@ of the server (see [Database](Database#size-and-retention)).
 
 ## The state of the server
 
-`GET /alpha/v1/server` gives the version, what this machine can do (`desktop_sessions`,
-`local_runs`, each with the reason when it is not available), the slots of the runners, and the
-runs that wait.
+`GET /alpha/v1/server` gives the version, whether this machine keeps desktops
+(`desktop_sessions`, with the reason when it does not), the slots of the runners, and the runs
+that wait.

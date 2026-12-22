@@ -1,8 +1,8 @@
 // SPDX-FileCopyrightText: 2026 Alan Pipitone
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-//! Where a run goes: the local slots of the host, or one connected runner. The pool decides, and
-//! counts the slots that are taken. A test case says nothing about places.
+//! Where a run goes: one connected runner of its tenant. The pool decides, and counts the slots
+//! that are taken. A test case says nothing about places.
 //!
 //! A runner opens one connection for each run it can execute at the same time, so an idle
 //! connection is a free slot of that runner. The pool keeps the idle connections, whatever they
@@ -14,8 +14,6 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
-/// The location of the local slots of the host.
-pub const LOCAL: &str = "local";
 /// The start of the capability of one browser engine, as `browser:firefox`: a runner states the
 /// engines that it has, and a revision that needs a browser needs the engine of its test case.
 pub const BROWSER_ENGINE: &str = "browser:";
@@ -24,8 +22,6 @@ pub const BROWSER_ENGINE: &str = "browser:";
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Capacity {
-    /// Runs at the same time on the machine of the server.
-    pub local_slots: u32,
     /// The runners with at least one open connection, by name.
     pub runners: Vec<ConnectedRunner>,
 }
@@ -60,12 +56,12 @@ pub struct Runner {
     pub slots: u32,
 }
 
-/// The local slots of the host, or one connected runner.
+/// One connected runner.
 struct Place<C> {
-    /// The name of the runner; `None` is the local slots of the host.
-    runner: Option<String>,
-    /// The only tenant that a runner serves; `None`: the local slots, which serve every tenant.
-    tenant: Option<i32>,
+    /// The name of the runner.
+    runner: String,
+    /// The only tenant that the runner serves.
+    tenant: i32,
     location: String,
     capabilities: Vec<String>,
     slots: u32,
@@ -78,15 +74,12 @@ struct Place<C> {
 
 impl<C> Place<C> {
     fn free(&self) -> u32 {
-        match self.runner {
-            None => self.slots.saturating_sub(self.busy),
-            Some(_) => u32::try_from(self.idle.len()).unwrap_or(u32::MAX),
-        }
+        u32::try_from(self.idle.len()).unwrap_or(u32::MAX)
     }
 
     /// A runner with no connection left is no place: it comes back when it connects again.
     fn is_gone(&self) -> bool {
-        self.runner.is_some() && self.idle.is_empty() && self.busy == 0 && self.reserved == 0
+        self.idle.is_empty() && self.busy == 0 && self.reserved == 0
     }
 }
 
@@ -161,7 +154,7 @@ fn choose<C>(places: &[Place<C>], need: Need<'_>) -> Result<Option<usize>, NoPla
     let allowed: Vec<(usize, &Place<C>)> = places
         .iter()
         .enumerate()
-        .filter(|(_, place)| place.tenant.is_none_or(|tenant| tenant == need.tenant))
+        .filter(|(_, place)| place.tenant == need.tenant)
         .filter(|(_, place)| need.location.is_none_or(|asked| asked == place.location))
         .collect();
     if allowed.is_empty() {
@@ -174,16 +167,16 @@ fn choose<C>(places: &[Place<C>], need: Need<'_>) -> Result<Option<usize>, NoPla
         let missing = allowed.iter().map(|(_, place)| lacks(place)).min_by_key(Vec::len).unwrap_or_default();
         return Err(NoPlace::CapabilityMissing { location: location(), missing });
     }
-    // Most free slots; with equal numbers the local slots first, then the runners by name.
+    // Most free slots; with equal numbers the runners by name.
     Ok(able
         .into_iter()
         .filter(|(_, place)| place.free() > 0)
-        .max_by_key(|(_, place)| (place.free(), Reverse(place.runner.as_deref())))
+        .max_by_key(|(_, place)| (place.free(), Reverse(place.runner.as_str())))
         .map(|(index, _)| index))
 }
 
 struct Places<C> {
-    /// The local slots, when the host has some, and the runners with at least one connection.
+    /// The runners with at least one connection.
     places: Vec<Place<C>>,
     last_connection: u64,
 }
@@ -216,7 +209,7 @@ impl<C> Reserved<C> {
         inner.last_connection += 1;
         let number = inner.last_connection;
         // A runner with a reserved connection keeps its place.
-        if let Some(place) = inner.places.iter_mut().find(|place| place.runner == runner) {
+        if let Some(place) = inner.places.iter_mut().find(|place| Some(&place.runner) == runner.as_ref()) {
             place.reserved = place.reserved.saturating_sub(1);
             place.idle.push((number, connection));
         }
@@ -230,7 +223,7 @@ impl<C> Drop for Reserved<C> {
             return;
         };
         let mut inner = locked(&self.inner);
-        let Some(index) = inner.places.iter().position(|place| place.runner.as_deref() == Some(runner.as_str())) else {
+        let Some(index) = inner.places.iter().position(|place| place.runner == runner) else {
             return;
         };
         inner.places[index].reserved = inner.places[index].reserved.saturating_sub(1);
@@ -243,11 +236,11 @@ impl<C> Drop for Reserved<C> {
 /// One taken slot. Dropping it gives the slot back.
 pub struct Slot<C> {
     inner: Arc<Mutex<Places<C>>>,
-    /// The name of the runner; `None` is the local slots of the host.
-    pub runner: Option<String>,
+    /// The name of the runner.
+    pub runner: String,
     /// Stored with the run, so that series of different locations never mix.
     pub location: String,
-    /// The connection of the runner on which the run goes; `None` for a local slot.
+    /// The connection of the runner on which the run goes; `None` once the run took it.
     pub connection: Option<C>,
 }
 
@@ -256,18 +249,18 @@ fn locked<C>(inner: &Mutex<Places<C>>) -> MutexGuard<'_, Places<C>> {
     inner.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-impl<C> RunnerPool<C> {
-    /// A pool with the local slots of the host. They serve every tenant, each with the identity
-    /// of that tenant. A container has none.
-    pub fn new(local_slots: u32, local_capabilities: Vec<String>) -> Self {
-        let local = Place { runner: None, tenant: None, location: LOCAL.to_owned(), capabilities: local_capabilities, slots: local_slots, busy: 0, idle: Vec::new(), reserved: 0 };
-        let places = if local_slots > 0 { vec![local] } else { Vec::new() };
-        Self { inner: Arc::new(Mutex::new(Places { places, last_connection: 0 })) }
+/// A pool without places: a runner is one from its first connection.
+impl<C> Default for RunnerPool<C> {
+    fn default() -> Self {
+        Self { inner: Arc::new(Mutex::new(Places { places: Vec::new(), last_connection: 0 })) }
     }
+}
 
+impl<C> RunnerPool<C> {
     /// A runner opened a connection and waits for a run on it. The answer is the number of the
     /// connection, for [`RunnerPool::gone`]. The connection comes back when the runner already
     /// has as many as its slots: a runner cannot give itself more work than it was allowed.
+    #[cfg(test)]
     pub fn connected(&self, runner: Runner, connection: C) -> Result<u64, C> {
         match self.reserve(runner) {
             Some(reserved) => Ok(reserved.ready(connection)),
@@ -280,14 +273,14 @@ impl<C> RunnerPool<C> {
     /// slots.
     pub fn reserve(&self, runner: Runner) -> Option<Reserved<C>> {
         let mut inner = locked(&self.inner);
-        let known = inner.places.iter().position(|place| place.runner.as_deref() == Some(runner.name.as_str()));
+        let known = inner.places.iter().position(|place| place.runner == runner.name);
         let index = known.unwrap_or_else(|| {
-            inner.places.push(Place { runner: Some(runner.name.clone()), tenant: None, location: String::new(), capabilities: Vec::new(), slots: 0, busy: 0, idle: Vec::new(), reserved: 0 });
+            inner.places.push(Place { runner: runner.name.clone(), tenant: runner.tenant, location: String::new(), capabilities: Vec::new(), slots: 0, busy: 0, idle: Vec::new(), reserved: 0 });
             inner.places.len() - 1
         });
         let place = &mut inner.places[index];
         // What the registry says now holds for the runs that follow.
-        (place.tenant, place.location, place.capabilities, place.slots) = (Some(runner.tenant), runner.location, runner.capabilities, runner.slots);
+        (place.tenant, place.location, place.capabilities, place.slots) = (runner.tenant, runner.location, runner.capabilities, runner.slots);
         if place.free() + place.busy + place.reserved >= place.slots {
             if place.is_gone() {
                 inner.places.remove(index);
@@ -318,17 +311,14 @@ impl<C> RunnerPool<C> {
     /// The slots of the places as they are now. Nothing is taken or given back.
     pub fn capacity(&self) -> Capacity {
         let inner = locked(&self.inner);
-        let local_slots = inner.places.iter().filter(|place| place.runner.is_none()).map(|place| place.slots).sum();
         let mut runners: Vec<ConnectedRunner> = inner
             .places
             .iter()
-            .filter_map(|place| {
-                Some(ConnectedRunner { name: place.runner.clone()?, tenant_id: place.tenant?, location: place.location.clone(), slots: place.slots, free: place.free(), busy: place.busy })
-            })
+            .map(|place| ConnectedRunner { name: place.runner.clone(), tenant_id: place.tenant, location: place.location.clone(), slots: place.slots, free: place.free(), busy: place.busy })
             .collect();
         drop(inner);
         runners.sort_by(|a, b| a.name.cmp(&b.name));
-        Capacity { local_slots, runners }
+        Capacity { runners }
     }
 
     /// Takes a slot for a run. `Ok(None)`: every place that could take the run is busy.
@@ -339,8 +329,8 @@ impl<C> RunnerPool<C> {
         };
         let place = &mut inner.places[index];
         place.busy += 1;
-        // The connection that waited longest.
-        let connection = if place.runner.is_some() { Some(place.idle.remove(0).1) } else { None };
+        // The connection that waited longest: a chosen place has at least one.
+        let connection = Some(place.idle.remove(0).1);
         Ok(Some(Slot { inner: Arc::clone(&self.inner), runner: place.runner.clone(), location: place.location.clone(), connection }))
     }
 }
@@ -372,8 +362,8 @@ mod tests {
     }
 
     /// A pool whose runners have all their connections open.
-    fn pool(local_slots: u32, runners: Vec<Runner>) -> RunnerPool<()> {
-        let pool = RunnerPool::new(local_slots, browser());
+    fn pool(runners: Vec<Runner>) -> RunnerPool<()> {
+        let pool = RunnerPool::default();
         for runner in runners {
             for _ in 0..runner.slots {
                 pool.connected(runner.clone(), ()).unwrap();
@@ -385,32 +375,34 @@ mod tests {
     const ANY: Need<'static> = Need { tenant: 1, capabilities: &[], location: None };
 
     #[test]
-    fn a_host_without_runners_runs_everything_locally_and_makes_the_rest_wait() {
-        let pool = pool(2, Vec::new());
+    fn a_run_waits_when_every_slot_is_taken() {
+        let pool = pool(vec![runner("only", 1, "default", 2)]);
         let first = pool.take(ANY).unwrap().unwrap();
-        let second = pool.take(Need { tenant: 2, ..ANY }).unwrap().unwrap();
-        assert_eq!((first.runner.as_deref(), first.location.as_str(), first.connection), (None, LOCAL, None));
+        let second = pool.take(ANY).unwrap().unwrap();
+        assert_eq!((first.runner.as_str(), first.location.as_str(), first.connection), ("only", "default", Some(())));
         // Both slots are taken: the third run waits, it does not fail.
         assert!(pool.take(ANY).unwrap().is_none());
+        // A connection carries one run: the runner opens a new one when the run ended.
         drop(second);
+        assert!(pool.take(ANY).unwrap().is_none());
+        pool.connected(runner("only", 1, "default", 2), ()).unwrap();
         assert!(pool.take(ANY).unwrap().is_some());
     }
 
     #[test]
-    fn the_run_goes_to_the_place_with_most_free_slots_then_local_then_by_name() {
-        let pool = pool(2, vec![runner("b", 1, "default", 2), runner("a", 1, "default", 2), runner("big", 1, "default", 3)]);
-        let order: Vec<Slot<()>> = (0..5).map(|_| pool.take(ANY).unwrap().unwrap()).collect();
-        let names: Vec<Option<&str>> = order.iter().map(|slot| slot.runner.as_deref()).collect();
-        // "big" has 3 free slots; after it all have 2: the local slots first, then the runners by name.
-        assert_eq!(names, [Some("big"), None, Some("a"), Some("b"), Some("big")]);
-        assert!(order[0].connection.is_some());
+    fn the_run_goes_to_the_runner_with_most_free_slots_then_by_name() {
+        let pool = pool(vec![runner("b", 1, "default", 2), runner("a", 1, "default", 2), runner("big", 1, "default", 3)]);
+        let order: Vec<Slot<()>> = (0..4).map(|_| pool.take(ANY).unwrap().unwrap()).collect();
+        let names: Vec<&str> = order.iter().map(|slot| slot.runner.as_str()).collect();
+        // "big" has 3 free slots; after it all have 2: the runners by name.
+        assert_eq!(names, ["big", "a", "b", "big"]);
     }
 
     #[test]
     fn a_runner_serves_its_tenant_only() {
-        let both = pool(0, vec![runner("of-7", 7, "default", 1), runner("of-1", 1, "default", 1)]);
-        assert_eq!(both.take(Need { tenant: 1, ..ANY }).unwrap().unwrap().runner.as_deref(), Some("of-1"));
-        let one = pool(0, vec![runner("of-7", 7, "default", 1)]);
+        let both = pool(vec![runner("of-7", 7, "default", 1), runner("of-1", 1, "default", 1)]);
+        assert_eq!(both.take(Need { tenant: 1, ..ANY }).unwrap().unwrap().runner, "of-1");
+        let one = pool(vec![runner("of-7", 7, "default", 1)]);
         let refused = one.take(Need { tenant: 1, ..ANY }).err().unwrap();
         assert_eq!((refused.code(), refused.to_string().as_str()), ("no_runner_available", "No place can run this test case."));
         assert!(one.take(Need { tenant: 7, ..ANY }).unwrap().is_some());
@@ -418,10 +410,10 @@ mod tests {
 
     #[test]
     fn a_location_keeps_only_the_places_with_that_label() {
-        let pool = pool(2, vec![runner("rome", 1, "rome", 1)]);
+        let pool = pool(vec![runner("rome", 1, "rome", 1), runner("default", 1, "default", 2)]);
         let rome = Need { location: Some("rome"), ..ANY };
         let slot = pool.take(rome).unwrap().unwrap();
-        assert_eq!((slot.runner.as_deref(), slot.location.as_str()), (Some("rome"), "rome"));
+        assert_eq!((slot.runner.as_str(), slot.location.as_str()), ("rome", "rome"));
         // The only place of the location is busy: the run waits, it does not go elsewhere.
         assert!(pool.take(rome).unwrap().is_none());
         let refused = pool.take(Need { location: Some("oslo"), ..ANY }).err().unwrap();
@@ -432,14 +424,14 @@ mod tests {
     fn a_place_without_a_required_capability_is_not_chosen() {
         let desktop = ["browser".to_owned(), "desktop".to_owned()];
         let need = Need { capabilities: &desktop, ..ANY };
-        let with_desktop = pool(2, vec![Runner { capabilities: desktop.to_vec(), ..runner("desk", 1, "default", 1) }]);
-        assert_eq!(with_desktop.take(need).unwrap().unwrap().runner.as_deref(), Some("desk"));
+        let with_desktop = pool(vec![runner("plain", 1, "default", 2), Runner { capabilities: desktop.to_vec(), ..runner("desk", 1, "default", 1) }]);
+        assert_eq!(with_desktop.take(need).unwrap().unwrap().runner, "desk");
 
-        let refused = pool(2, Vec::new()).take(need).err().unwrap();
+        let refused = pool(vec![runner("plain", 1, "default", 2)]).take(need).err().unwrap();
         assert_eq!(refused.code(), "capability_missing");
         assert_eq!(refused.to_string(), "No place has what this test case needs: desktop.");
-        // A container has no local slots, and without a runner it has no place.
-        assert_eq!(pool(0, Vec::new()).take(ANY).err().unwrap().code(), "no_runner_available");
+        // Without a runner there is no place.
+        assert_eq!(pool(Vec::new()).take(ANY).err().unwrap().code(), "no_runner_available");
     }
 
     fn texts(capabilities: &[&str]) -> Vec<String> {
@@ -462,7 +454,7 @@ mod tests {
     #[test]
     fn a_missing_engine_is_named_with_what_to_do() {
         let firefox = texts(&["browser", "browser:firefox"]);
-        let chromium_only = pool(0, vec![Runner { capabilities: texts(&["browser", "browser:chromium"]), ..runner("rome-1", 1, "rome", 1) }]);
+        let chromium_only = pool(vec![Runner { capabilities: texts(&["browser", "browser:chromium"]), ..runner("rome-1", 1, "rome", 1) }]);
         let refused = chromium_only.take(Need { capabilities: &firefox, location: Some("rome"), ..ANY }).err().unwrap();
         assert_eq!(refused.code(), "capability_missing");
         assert_eq!(
@@ -470,7 +462,7 @@ mod tests {
             "No runner of the tenant at the location \"rome\" has the browser Firefox. An administrator can add it to a runner (the container image is built with the browsers of BROWSERS, for example \"chromium firefox\"), or the test case can use another browser: its settings, Browser engine."
         );
         // A runner that states no engine takes the run.
-        let unknown = pool(0, vec![runner("oslo-1", 1, "oslo", 1)]);
+        let unknown = pool(vec![runner("oslo-1", 1, "oslo", 1)]);
         assert!(unknown.take(Need { capabilities: &firefox, ..ANY }).unwrap().is_some());
 
         let both = NoPlace::CapabilityMissing { location: None, missing: texts(&["desktop", "browser:webkit"]) }.to_string();
@@ -479,7 +471,7 @@ mod tests {
 
     #[test]
     fn a_runner_is_a_place_while_it_has_a_connection_and_never_more_than_its_slots() {
-        let pool: RunnerPool<&str> = RunnerPool::new(0, browser());
+        let pool: RunnerPool<&str> = RunnerPool::default();
         let first = pool.connected(runner("r", 1, "default", 2), "first").unwrap();
         pool.connected(runner("r", 1, "default", 2), "second").unwrap();
         assert_eq!(pool.connected(runner("r", 1, "default", 2), "third"), Err("third"));
@@ -505,7 +497,7 @@ mod tests {
 
     #[test]
     fn a_reserved_connection_counts_against_the_slots_and_takes_a_run_only_when_it_is_ready() {
-        let pool: RunnerPool<&str> = RunnerPool::new(0, browser());
+        let pool: RunnerPool<&str> = RunnerPool::default();
         let reserved = pool.reserve(runner("r", 1, "default", 2)).unwrap();
         pool.connected(runner("r", 1, "default", 2), "first").unwrap();
         assert!(pool.reserve(runner("r", 1, "default", 2)).is_none());
@@ -532,19 +524,19 @@ mod tests {
 
     #[test]
     fn the_capacity_counts_the_free_and_busy_slots_of_each_place_and_takes_none() {
-        let pool = pool(2, vec![runner("b", 7, "rome", 2), runner("a", 1, "default", 3)]);
+        let pool = pool(vec![runner("b", 7, "rome", 2), runner("a", 1, "default", 3)]);
         pool.connected(runner("c", 1, "oslo", 2), ()).unwrap();
         let slot = pool.take(Need { tenant: 7, location: Some("rome"), ..ANY }).unwrap().unwrap();
         let capacity = pool.capacity();
         let connected = |name: &str, tenant_id, location: &str, slots, free, busy| ConnectedRunner { name: name.to_owned(), tenant_id, location: location.to_owned(), slots, free, busy };
         assert_eq!(
             capacity,
-            Capacity { local_slots: 2, runners: vec![connected("a", 1, "default", 3, 3, 0), connected("b", 7, "rome", 2, 1, 1), connected("c", 1, "oslo", 2, 1, 0)] }
+            Capacity { runners: vec![connected("a", 1, "default", 3, 3, 0), connected("b", 7, "rome", 2, 1, 1), connected("c", 1, "oslo", 2, 1, 0)] }
         );
         // Asking twice changes nothing.
-        assert_eq!((pool.capacity(), pool.free()), (capacity, 2 + 3 + 1 + 1));
+        assert_eq!((pool.capacity(), pool.free()), (capacity, 3 + 1 + 1));
         drop(slot);
-        // A container has no local slots, and without runners nothing at all.
-        assert_eq!(RunnerPool::<()>::new(0, Vec::new()).capacity(), Capacity::default());
+        // Without runners there is nothing at all.
+        assert_eq!(RunnerPool::<()>::default().capacity(), Capacity::default());
     }
 }

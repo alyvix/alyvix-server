@@ -22,7 +22,7 @@ use super::repositories::packages::Allowed;
 use super::tenant_secrets::VALUE_MAX_BYTES;
 use super::repositories::runs::{MeasurePoint, MeasureSummary, Run, RunArtifact, RunFilter, RunSpan, RunValue};
 use super::repositories::testcases::Revision;
-use super::runs::pool::{Capacity, LOCAL};
+use super::runs::pool::Capacity;
 use super::scheduler::Status;
 use crate::platform::identity::hex;
 use crate::secrets::SecretString;
@@ -118,13 +118,7 @@ impl TryFrom<String> for Location {
     type Error = &'static str;
 
     fn try_from(value: String) -> Result<Self, Self::Error> {
-        if !is_label(&value) {
-            Err("A location has 1 to 64 letters, digits, '.', '_' or '-'.")
-        } else if value.eq_ignore_ascii_case(LOCAL) {
-            Err("The location \"local\" is the one of the slots of the server.")
-        } else {
-            Ok(Self(value))
-        }
+        if is_label(&value) { Ok(Self(value)) } else { Err("A location has 1 to 64 letters, digits, '.', '_' or '-'.") }
     }
 }
 
@@ -600,8 +594,8 @@ pub struct ScheduleBody {
     /// A timeperiod of the tenant (`/v6/{tenant_name}/timeperiods`); `null`: always.
     #[serde(default)]
     pub timeperiod_id: Option<i32>,
-    /// Only the places with this label run the schedule: the location of runners, or `local` for
-    /// the slots of the server. `null`: any place. The labels are in `GET .../locations`.
+    /// Only the runners with this location run the schedule. `null`: any runner of the tenant.
+    /// The labels are in `GET .../locations`.
     #[serde(default)]
     #[schema(value_type = Option<String>, example = "rome", pattern = "^[A-Za-z0-9._-]{1,64}$")]
     pub location: Option<PlaceLocation>,
@@ -685,7 +679,7 @@ pub struct ScheduleSaved {
 #[derive(Debug, Serialize, ToSchema)]
 pub struct LocationList {
     /// The labels of the places that the tenant may use, in alphabetical order.
-    #[schema(example = json!(["default", "local", "rome"]))]
+    #[schema(example = json!(["default", "rome"]))]
     pub locations: Vec<String>,
 }
 
@@ -1375,9 +1369,6 @@ mod tests {
         assert!(create(json!({"name": "x".repeat(LABEL_MAX), "tenant_id": 1, "slots": 1})).is_ok());
         for location in ["", "a b", "a;b"] {
             assert!(update(json!({"location": location, "slots": 1})).unwrap_err().contains("A location has"));
-        }
-        for location in ["local", "LOCAL"] {
-            assert!(update(json!({"location": location, "slots": 1})).unwrap_err().contains("the slots of the server"));
         }
     }
 

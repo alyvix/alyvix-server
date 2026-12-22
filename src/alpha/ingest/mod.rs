@@ -179,8 +179,8 @@ async fn stored(db: &DatabaseConnection, server: &Server, ended: &Ended, report:
         return Ok(None);
     }
     let place = ended.place.as_ref();
-    let runner_id = match place.and_then(|place| place.runner.as_deref()) {
-        Some(name) => runners::id_by_name(db, name).await?,
+    let runner_id = match place {
+        Some(place) => runners::id_by_name(db, &place.runner).await?,
         None => None,
     };
     let origin = Origin {
@@ -285,7 +285,7 @@ mod tests {
 
     use super::*;
     use crate::alpha::db::testing::TestDatabase;
-    use crate::alpha::entities::enums::{Platform, RevisionOrigin, RunExit};
+    use crate::alpha::entities::enums::{RevisionOrigin, RunExit};
     use crate::alpha::entities::{testcase_revisions, testcases};
     use crate::alpha::packages::{Pin, Refused};
     use crate::alpha::repositories::runners::NewRunner;
@@ -356,7 +356,7 @@ mod tests {
             request: None,
         };
         let finished = RunFinished { run_id: Uuid::new_v4(), exit: RunExit::Failed, state: 3, duration_us: 7, error_code: None, error_message: None, report_path: None };
-        let end = End::Executed(Executed { runtime_version: "1.0.0".to_owned(), platform: Platform::Linux, finished, report: Some(path.clone()) });
+        let end = End::Executed(Executed { finished, report: Some(path.clone()) });
         (Ended { run, place: None, started_at: Utc::now(), end }, path)
     }
 
@@ -483,7 +483,7 @@ mod tests {
             queued_at: reported_start,
             request: None,
         };
-        let on_runner = || Some(Placed { runner: Some("rome-1".to_owned()), location: "rome".to_owned() });
+        let on_runner = || Some(Placed { runner: "rome-1".to_owned(), location: "rome".to_owned() });
         let executed = |run_id: Uuid, error_code: Option<&str>, report: Option<&str>| {
             let report = report.map(|name| {
                 let path = spool.join(name);
@@ -491,7 +491,7 @@ mod tests {
                 path
             });
             let finished = RunFinished { run_id, exit: RunExit::Failed, state: 3, duration_us: 7, error_code: error_code.map(str::to_owned), error_message: None, report_path: None };
-            End::Executed(Executed { runtime_version: "1.0.0".to_owned(), platform: Platform::Linux, finished, report })
+            End::Executed(Executed { finished, report })
         };
         let ended = [
             // It never had a place.
@@ -630,7 +630,7 @@ mod tests {
             request: None,
         };
         let finished = RunFinished { run_id: manifest.run_id, exit: RunExit::Failed, state: 3, duration_us: 7, error_code: None, error_message: None, report_path: None };
-        let executed = End::Executed(Executed { runtime_version: "1.0.0".to_owned(), platform: Platform::Linux, finished, report: Some(report) });
+        let executed = End::Executed(Executed { finished, report: Some(report) });
         let no_place = End::NoPlace(NoPlace::NoRunnerAvailable { location: Some("rome".to_owned()) });
         let (sender, receiver) = mpsc::channel(2);
         // Both were asked with "run now".

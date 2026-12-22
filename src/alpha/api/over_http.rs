@@ -346,7 +346,7 @@ async fn the_routes_answer_over_http_only_to_who_may_ask() {
     assert_eq!(refused(server.get("/alpha/v1/ours/testcases", &signed(&provider_key, Some("k1"), &claims("another-client"))).await).0, StatusCode::UNAUTHORIZED);
 
     // A route that needs the orchestrator: the error says nothing of the inside of the server.
-    let (status, body) = server.get("/alpha/v1/ours/locations", &editor).await;
+    let (status, body) = server.get("/alpha/v1/server", &editor).await;
     assert!(status == StatusCode::INTERNAL_SERVER_ERROR && body["code"] == "internal_error" && body.get("details").is_none() && !body["message"].as_str().unwrap().contains("127.0.0.1"), "{body}");
     server.stop().await;
 }

@@ -63,7 +63,7 @@ pub struct Settings {
 }
 
 /// How many headless runs may go at the same time: the seats of the license that the desktop
-/// sessions do not hold, and never more than the slots of the server. An invalid license has no
+/// sessions do not hold, and never more than the slots of the runners. An invalid license has no
 /// sessions, so it gives zero.
 pub fn parallel_runs(slots: u32, licensed_sessions: usize, desktop_sessions: usize) -> usize {
     licensed_sessions.saturating_sub(desktop_sessions).min(usize::try_from(slots).unwrap_or(usize::MAX))
@@ -142,8 +142,8 @@ pub struct Wanted {
 /// Where a run went.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Placed {
-    /// The name of the runner; `None` is the local slots of the host.
-    pub runner: Option<String>,
+    /// The name of the runner.
+    pub runner: String,
     pub location: String,
 }
 
@@ -199,7 +199,7 @@ pub enum Asked {
 #[serde(deny_unknown_fields)]
 pub struct Status {
     /// The headless runs that the license lets go at the same time, as counted at the last pass.
-    /// The license is the limit when this is lower than the slots of the server.
+    /// The license is the limit when this is lower than the slots of the runners.
     pub seats: usize,
     /// The runs that wait for a seat or for a free slot.
     pub waiting: usize,
@@ -526,8 +526,7 @@ impl Scheduler {
         let licensed = (self.licensed_sessions)();
         // The first sessions by id hold a seat, also when idle.
         let desktop = agents::licensed_ids(&self.db, licensed).await?.len();
-        let capacity = self.pool.capacity();
-        let slots = capacity.local_slots + capacity.runners.iter().map(|runner| runner.slots).sum::<u32>();
+        let slots = self.pool.capacity().runners.iter().map(|runner| runner.slots).sum::<u32>();
         let seats = parallel_runs(slots, licensed, desktop);
         self.seats.store(seats, Ordering::Relaxed);
         let limited = (seats < usize::try_from(slots).unwrap_or(usize::MAX)).then_some((seats, slots));
@@ -582,9 +581,7 @@ impl Scheduler {
     }
 
     async fn execute(&self, run: &Wanted, connection: Option<oneshot::Sender<Job>>) -> Result<Executed, Failure> {
-        // The pool of the orchestrator has no local slots until a local run has the identity of
-        // its tenant.
-        let connection = connection.ok_or_else(|| Failure::Start(io::Error::other("a run on the machine of the server has no tenant identity yet")))?;
+        let connection = connection.ok_or_else(|| Failure::Start(io::Error::other("the slot of the run has no connection of a runner")))?;
         let archive = schedules::archive(&self.db, run.revision_id).await.map_err(|error| Failure::Start(io::Error::other(error)))?;
         let archive = archive.ok_or_else(|| Failure::Start(io::Error::new(io::ErrorKind::NotFound, "the revision of the run is not in the database")))?;
         // The store is opened only for a test case that declares a secret. A declared secret that
@@ -651,7 +648,7 @@ mod tests {
 
     use super::*;
     use crate::alpha::db::testing::TestDatabase;
-    use crate::alpha::entities::enums::{Platform, RevisionOrigin, RunExit};
+    use crate::alpha::entities::enums::{RevisionOrigin, RunExit};
     use crate::alpha::entities::{schedules as schedule_rows, testcase_revisions, testcases};
     use crate::alpha::run_requests::RequestState;
     use crate::alpha::runs::pool::{Runner, RunnerPool};
@@ -779,7 +776,7 @@ mod tests {
             let database = TestDatabase::with_alpha().await;
             let (_store, store) = TempStore::new();
             let secrets = Secrets::new(store);
-            let pool: Places = RunnerPool::new(0, Vec::new());
+            let pool: Places = RunnerPool::default();
             let settings = Settings { tick: Duration::from_secs(3600), time_limit: Duration::from_secs(60), store_screenshots: true };
             let (scheduler, ended) = Scheduler::new(database.db.clone(), secrets.clone(), pool.clone(), Box::new(move || licensed_sessions), settings);
             Self { database, _store, secrets, pool, scheduler, ended }
@@ -921,7 +918,7 @@ mod tests {
         assert_eq!((request.arguments.get("city"), request.time_limit, request.store_screenshots), (Some(&json!("rome")), Duration::from_secs(60), true));
         let ended = fixture.next_ended().await;
         assert_eq!((ended.run.schedule_id, ended.run.tenant_id, ended.run.testcase_id), (Some(schedule), ours, testcase));
-        assert_eq!(ended.place, Some(Placed { runner: Some("rome-1".to_owned()), location: "default".to_owned() }));
+        assert_eq!(ended.place, Some(Placed { runner: "rome-1".to_owned(), location: "default".to_owned() }));
         assert!(matches!(ended.end, End::Failed(Failure::RunnerLost)));
         assert_eq!(fixture.counts(), (0, 0));
 
@@ -930,7 +927,7 @@ mod tests {
         fixture.scheduler.pass().await.unwrap();
         let run_id = Uuid::new_v4();
         let finished = RunFinished { run_id, exit: RunExit::Ok, state: 0, duration_us: 1, error_code: None, error_message: None, report_path: None };
-        let executed = Executed { runtime_version: "1.0.0".to_owned(), platform: Platform::Linux, finished, report: None };
+        let executed = Executed { finished, report: None };
         assert_eq!(taken(second, Ok(executed)).await.testcase_name, "login");
         let ended = fixture.next_ended().await;
         let End::Executed(executed) = &ended.end else { panic!("the run failed: {:?}", ended.end) };
