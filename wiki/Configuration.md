@@ -5,8 +5,8 @@ SPDX-License-Identifier: AGPL-3.0-or-later
 
 # Configuration
 
-This page lists every file of the server, every key of `config.json` and `runner.json`, and the
-environment variables. It also says which program writes each file.
+This page lists every file of the server, every key of `config.json` and `runner.json`, the
+format of `runners.json`, and the environment variables. It also says which program writes each file.
 
 ## Folders
 
@@ -28,6 +28,7 @@ variables of the machine.
 | `config.json` | Configuration | You: with `--setup`, `--configure` or an editor. The orchestrator replaces the clear database password with `encrypted_password` | The settings below |
 | `mapping.json` | Configuration | You | How the claims of a signed token become roles and tenants (see [APIs and sign-in](APIs-and-sign-in)) |
 | `runner.json` | Configuration | You | The settings of a runner (see [Add a runner](Add-a-runner#the-settings-of-a-runner)) |
+| `runners.json` | Configuration | You, `start.sh` of Compose, or the Helm chart | The runners that the runner endpoint accepts: name, tenant, location, slots and the SHA-256 of the token of each. Read at the start of the orchestrator and every 15 seconds (see [Add a runner](Add-a-runner#step-2-declare-the-runner-in-runnersjson)) |
 | `certs/jwt/public.pem` | Configuration | You, or NetEye | The RSA public key that checks the signed tokens |
 | `certs/webserver/from_ca/cert.crt`, `cert.key` | Configuration | You | The HTTPS certificate and key of the web server, from your certificate authority. They win over the self-signed ones |
 | `certs/webserver/self_signed/cert.crt`, `cert.key` | Configuration | The orchestrator, once, when no certificate is there | A self-signed certificate for the name of the machine, its full name, `localhost` and `127.0.0.1`, valid 10 years |
@@ -198,7 +199,7 @@ The new test cases. Nothing of them exists while `enabled` is `false`.
 | `enabled` | `false` | Turns on `/alpha/v1`, the schema `alpha` of the database, the scheduler and the runner endpoint |
 | `runtime_home` | empty | The folder of the Python of the Alyvix runtime on the server machine. Today it is only read to report the version of the runtime: the server runs no test case on its own machine |
 | `run_time_limit_minutes` | `30` | The longest time of one run. After it the run is killed and stored as failed |
-| `runner.listen` | empty | Address and port of the runner endpoint, for example `0.0.0.0:7444`. Empty: no runner can connect |
+| `runner.listen` | empty | Address and port of the runner endpoint, for example `0.0.0.0:7444`. Empty: no runner can connect. The runners that may connect are the ones of `runners.json` |
 | `identity_provider` | none | An OpenID Connect provider for `/alpha/v1`: `issuer`, `jwks_url` (HTTPS), `audience`, `mapping` (written like `mapping.json`). See [APIs and sign-in](APIs-and-sign-in#an-identity-provider) |
 
 A complete example:

@@ -175,6 +175,7 @@ Details: [docs/desktop.md](docs/desktop.md#status-written-to-the-database) and
 | `alyvix-server --setup` | Asks the same keys one by one in the console (elevated / root): Enter takes the value in brackets (the current one, else one found on the machine, else the default), the password is typed without showing it. Shows the changes, asks to confirm, then writes as `--configure` does. Refused when the input is not a console. |
 | `alyvix-server --install-service` / `--uninstall-service` | Windows: installs / removes the two services. The installation also removes the services of the previous versions, the older `Alyvix Service` included (stopped first, its program folder kept) with its scheduled task `alyvix_check_service`; the tasks `alyvix_client_*` stay, the orchestrator rewrites them. The removal keeps the configuration, the data and the values left for the installer in the registry. |
 | `alyvix-server --install-runner-service` / `--uninstall-runner-service` | Windows, elevated: installs / removes the service `AlyvixRunner`, a runner under its own virtual account. The installation checks `runner.json` and protects the folders it names; the removal keeps them. Not part of `--install-service`. See [A runner on a host](docs/alpha.md#a-runner-on-a-host). |
+| `alyvix-server --new-runner-token FILE` | Writes a new enrolment token of a runner into `FILE`, a new file or an empty one (mode `0600` on Linux; on Windows the permissions of its folder), and prints the line `"token_sha256": "…"` for its entry in `runners.json` on the server; the token itself is never printed. Run it on the runner machine, as the runner account on Linux. See [Runners](docs/alpha.md#runners). |
 | `alyvix-server --fix-permissions` | Applies again the permissions of every file and folder of Alyvix. |
 | `alyvix-server --db-tls-init DIR` | Certificates and configuration lines to turn TLS on in a local PostgreSQL. In the printed `pg_hba.conf` lines (`hostssl` for `<alyvix_server_db_name>`, `postgres` and, only until `--migrate-legacy` is done, `<alyvix_service_old_db_name>`, on `127.0.0.1/32` and `::1/128`), `<db_username>` is `server.database.username` of `config.json`, `<alyvix_server_db_name>` is `server.database.name` (default `alyvix_server`) and `<alyvix_service_old_db_name>` is `alyvix_service`. Details: [SECURITY.md](SECURITY.md#9-database). |
 | `alyvix-server --new-master-key` | Encrypts every secret again under a new master key (orchestrator stopped). |
@@ -271,7 +272,7 @@ Write it with `alyvix-server --setup` or `--configure` (below), or by hand.
 | `alpha.runtime_home` | empty | Folder of the Python executable of the runtime of the new test cases, apart from `system.python_home`. Today it is only read to report the version of the runtime: the server runs no new test case on its own machine, every run goes to a runner. |
 | `alpha.run_time_limit_minutes` | `30` | The longest time of one run of a new test case. After it the run is killed and stored as failed. See [The scheduler](docs/alpha.md#the-scheduler). |
 | `alpha.identity_provider` | missing | An identity provider (OpenID Connect) whose tokens the routes of the new test cases take too: `issuer`, `jwks_url`, `audience`, `mapping`. See [A second issuer of signed tokens](docs/alpha.md#a-second-issuer-of-signed-tokens). |
-| `alpha.runner.listen` | empty | Address and port where the orchestrator listens for runners of the new test cases. Empty: no runner can connect. The callers that the endpoint turns away are not logged one by one at the default level: the log gets one `error` line every ten minutes with their count, and each caller is a line at the level `debug`. See [Runners](docs/alpha.md#runners). |
+| `alpha.runner.listen` | empty | Address and port where the orchestrator listens for runners of the new test cases. Empty: no runner can connect. Only the runners declared in `runners.json`, next to `config.json`, are accepted. The callers that the endpoint turns away are not logged one by one at the default level: the log gets one `error` line every ten minutes with their count, and each caller is a line at the level `debug`. See [Runners](docs/alpha.md#runners). |
 
 `agents` was called `sessions` before: that name is still read. `server.jwt_bypass_address` no
 longer exists (every request needs a token); when it is still in the file, it is ignored with a
@@ -368,7 +369,9 @@ Before the first start: enable TLS on PostgreSQL and write `config.json` with `-
 
 A runner of the new test cases on a host that is not a container is a service of its own:
 `--install-runner-service` on Windows, [alyvix-runner.service](packaging/linux/alyvix-runner.service)
-on Linux. The steps are in [A runner on a host](docs/alpha.md#a-runner-on-a-host).
+on Linux. The server accepts only the runners that `runners.json` of its configuration folder
+declares, each with the SHA-256 of a token that `--new-runner-token` makes on the runner machine;
+there is no step in the API. The steps are in [A runner on a host](docs/alpha.md#a-runner-on-a-host).
 
 ## Containers
 
@@ -377,7 +380,8 @@ executable: `alyvix-server` (the orchestrator and the web server) and `alyvix-ru
 the runtime and its browser). [compose.yaml](packaging/container/compose.yaml) starts PostgreSQL 18
 with TLS, the server and one runner; the Helm chart is in [packaging/helm/alyvix](packaging/helm/alyvix/README.md).
 The short way needs no compiler: edit [packaging/container/images.env](packaging/container/images.env),
-then run `build-images.sh` and `sudo start.sh` of the same folder.
+then run `build-images.sh` and `sudo start.sh` of the same folder; with `RUNNER_TENANT` set,
+`start.sh` also makes the token of the runner and declares it to the server.
 How to build, configure and start them, how a runner is enrolled, which volumes to protect and what
 the workflow `containers.yml` checks: [docs/containers.md](docs/containers.md).
 

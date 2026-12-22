@@ -30,7 +30,7 @@ password, its own client certificate and its HTTPS key.
 | API clients | Web server | HTTPS, and a valid token on every request (see [APIs and sign-in](APIs-and-sign-in)) |
 | Web server, agents | Orchestrator `127.0.0.1:7443` | TLS with the internal authority; the caller is identified by the operating system, and on Windows it also shows a secret that only its account can read; loopback only |
 | Orchestrator, web server | Agent | TLS; the agent asks for a client certificate of the internal authority; the caller accepts only the certificate that the agent registered |
-| Runner | Runner endpoint | TLS 1.3; enrolment with a one-time token, then a client certificate of 30 days, renewed by itself |
+| Runner | Runner endpoint | TLS 1.3; only the runners declared in `runners.json`. Enrolment with a token that works once and whose SHA-256 is in `runners.json`, then a client certificate of 30 days, renewed by itself |
 | Orchestrator | Desktops | RDP to `127.0.0.2`. Windows: Network Level Authentication only, so the password goes only to a server that already knows it, and only when every program that listens on port 3389 runs as a service account of Windows. Linux: TLS, and only when the program that listens on port 3389 belongs to the system |
 | Orchestrator, web server | PostgreSQL | TLS with `verify-full` |
 | Orchestrator | NATS | TLS required, client certificate of the channel |
@@ -73,9 +73,13 @@ new one, and the runners must then get the new `ca.crt` and enrol again.
 - The orchestrator binds every request of an agent to its own agent and tenant: it uses the
   account of the process, not what the agent says. It refuses and logs everything else.
 - One account in two tenants gets no tenant folder.
-- A runner serves exactly one tenant, chosen when it is created. The code of a run can read what
-  the runner account reads, including the key of the runner; so a runner never serves two tenants.
-  Revoke a runner when a test case that ran on it is in doubt.
+- A runner serves exactly one tenant, the one of its entry in `runners.json`. The code of a run
+  can read what the runner account reads, including the key of the runner; so a runner never
+  serves two tenants. Revoke a runner when a test case that ran on it is in doubt.
+- The runner endpoint accepts only the runners that `runners.json` declares, a file that only the
+  Administrators or root can change. The web server can read it, not change it: who takes over
+  the web server cannot add a runner of their own and receive the runs of a tenant (see
+  [Add a runner](Add-a-runner)).
 - Measures go only to the channels of their own tenant.
 
 ## Files and permissions
@@ -85,7 +89,7 @@ The orchestrator sets these at every start, and `--fix-permissions` sets them at
 | Item | Windows | Linux |
 | --- | --- | --- |
 | Data folder, the `certs` folders | Administrators full, Users read | root `0755` |
-| `config.json`, `mapping.json`, `certs/jwt`, `certs/webserver` | Administrators full, web server read | `root:alyvix-web` `0640` (folders `0750`) |
+| `config.json`, `mapping.json`, `runners.json`, `certs/jwt`, `certs/webserver` | Administrators full, web server read | `root:alyvix-web` `0640` (folders `0750`) |
 | `server_id` | Registry value that users read | `root:alyvix-web` `0640` |
 | `certs/internal/ca.crt` | Administrators full, Users read | root `0644` |
 | `secrets/`, `license/`, `certs/local/`, logs of the orchestrator | Administrators only | root `0700` / `0600` |
@@ -102,8 +106,10 @@ otherwise.
    the master key and the store. On Linux and in containers it is the key to every secret.
 2. **The export file of the secrets and its passphrase**, apart from each other.
 3. **The private key of your tokens** (`jwt.key`), when you sign your own tokens.
-4. **The state folder of each runner** (`identity.json`): whoever holds it can connect as that
-   runner and receive the runs of its tenant, with their secrets.
+4. **The state folder of each runner** (`identity.json`), and its token file until it has
+   enrolled: whoever holds them can connect as that runner and receive the runs of its tenant,
+   with their secrets. And **`runners.json`** of the server: whoever can change it decides which
+   runners get the runs of a tenant.
 5. **The folders of the programs**: the installation folder, the Python of Alyvix 4, the runtime
    and the browsers of the runners. Whoever can change them runs code as the agents, the runners or
    the orchestrator.

@@ -15,7 +15,7 @@ SPDX-License-Identifier: AGPL-3.0-or-later
 | **Channel** | Where the measures of a tenant are sent: a NATS server (line protocol) or an OpenTelemetry collector (OTLP). A tenant may have several |
 | **Control** | What an agent should do: `play`, `break`, `manual` or `stop` |
 | **Desktop keeper** | The job of the orchestrator that keeps the desktop of each licensed agent connected |
-| **Enrolment token** | A one-time secret that lets a new runner get its certificate. It works once and for one hour |
+| **Enrolment token** | A secret in a file of a new runner that lets it get its certificate, made by `alyvix-server --new-runner-token`. It works once, and only while `runners.json` on the server has its SHA-256 |
 | **Identity provider** | An OpenID Connect service where users sign in; its tokens are accepted by `/alpha/v1` |
 | **Internal authority** | The certificate authority that the orchestrator makes for itself. It signs the certificates of the web server, the orchestrator and the runners |
 | **Location** | A label of a runner. A schedule may ask for a location, so that its runs happen in a given place |
@@ -29,7 +29,7 @@ SPDX-License-Identifier: AGPL-3.0-or-later
 | **Report** | The file (`.report.alyvix`) that a runner sends back at the end of a run |
 | **Revision** | A saved version of a new test case. A schedule runs the head revision or a fixed one |
 | **Run** | One execution of a test case |
-| **Runner** | The role of `alyvix-server` that executes new test cases. A service on a host or a container. It serves one tenant |
+| **Runner** | The role of `alyvix-server` that executes new test cases. A service on a host or a container. It serves one tenant, and is declared in `runners.json` of the server |
 | **Runner endpoint** | The TLS port of the orchestrator where the runners connect (`alpha.runner.listen`) |
 | **Schedule** | When and where a new test case runs: an interval, a time period, a location |
 | **Seat** | A unit of the license. Each agent holds one; each run of a new test case in progress holds one |

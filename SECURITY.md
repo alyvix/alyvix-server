@@ -85,8 +85,9 @@ authenticated. Only the orchestrator reads the secrets store.*
 Trust boundaries, from the most to the least exposed:
 
 1. **The network** reaches the web server's HTTPS port and, when runners are on
-   (`alpha.runner.listen`), the runner endpoint of the orchestrator, which takes an enrolment
-   with a one-time token and otherwise only the certificate of an enrolled runner. Compose does
+   (`alpha.runner.listen`), the runner endpoint of the orchestrator, which takes only the runners
+   that `runners.json` declares: an enrolment with a token whose SHA-256 is in that file, which
+   works once, and otherwise only the certificate of an enrolled runner. Compose does
    not publish the runner endpoint on the host, and in the Helm chart only the runner pods of the
    release reach it (see [Containers](#containers)).
 2. **The web server** is assumed to be the first target. It runs without administrator rights and
@@ -668,7 +669,7 @@ on demand. `<data>` is `%ProgramData%\Alyvix` on Windows; on Linux the configura
 | Item | Windows | Linux |
 | --- | --- | --- |
 | Data folders themselves | SYSTEM, Administrators full; Users read; owner Administrators | `root 0755` |
-| `config.json`, `mapping.json`, `certs/jwt/`, `certs/webserver/` | SYSTEM, Administrators full; web server account read | `root:alyvix-web 0640` (folders `0750`) |
+| `config.json`, `mapping.json`, `runners.json`, `certs/jwt/`, `certs/webserver/` | SYSTEM, Administrators full; web server account read | `root:alyvix-web 0640` (folders `0750`) |
 | `server_id` (a file on Linux only) | a registry value that every user reads | `root:alyvix-web 0640` |
 | [Values left for the installer](#the-values-left-for-the-installer) (Windows only) | `HKLM\SOFTWARE\Alyvix\Server\Setup`, readable by every user, no secret | none |
 | `certs/` (configuration and state), the folder itself | as the data folders | `root 0755` |
@@ -682,9 +683,10 @@ on demand. `<data>` is `%ProgramData%\Alyvix` on Windows; on Linux the configura
 | Tenant folders | see [section 10](#10-tenant-isolation) | see [section 10](#10-tenant-isolation) |
 
 Every DACL is protected (no inheritance from the parent) and replaces what was there: a folder
-somebody opened up is closed again at the next start. `config.json` and `mapping.json` are only
-**read** by the web server, so an attacker inside it cannot change `test_case_path`, `python_home`
-or the role mapping.
+somebody opened up is closed again at the next start. `config.json`, `mapping.json` and
+`runners.json` are only **read** by the web server, so an attacker inside it cannot change
+`test_case_path`, `python_home`, the role mapping or the runners that the runner endpoint
+accepts.
 
 Code that every service and every agent runs must be writable only by administrators / root: the
 install folder (executable, `static`, `alyvix_client`) and `python_home` with its `site-packages`.
@@ -894,7 +896,10 @@ The images, `compose.yaml` and the Helm chart are described in
 - **Secrets as files only.** The database password (`server.database.password_file`, root, `0400`
   or `0600`) and the enrolment token of a runner come from mounted secret files, never from the
   environment. In Kubernetes the password Secret uses `defaultMode: 0400` and the server pod has
-  no `fsGroup`, which would open the file to a group. No value of the Helm chart holds a secret.
+  no `fsGroup`, which would open the file to a group. No value of the Helm chart holds a secret:
+  the chart makes the token Secret of each runner (with `lookup`, so an upgrade keeps it) and
+  gives the server only the SHA-256 of each token, in `runners.json`. `start.sh` of Compose makes
+  the token file of its runner the same way, never printed.
 - **The state volume** (`/var/lib/alyvix`) holds the raw master key: whoever reads it, or a backup
   of it, can decrypt every secret. The configuration volume holds the server id, to which the
   license is bound together with the host name of the container.
@@ -903,8 +908,8 @@ The images, `compose.yaml` and the Helm chart are described in
   its own that only the server joins; in the Helm chart a NetworkPolicy lets a runner pod reach
   DNS, the runner endpoint and every address but the blocked ranges (by default the link-local
   ones, where the metadata service of a cloud node answers), and lets only the runner pods of
-  the release reach the runner endpoint. Each runner is one row of the registry with
-  its own one-time token and its own volume, and serves one tenant; a runner is never scaled with
+  the release reach the runner endpoint. Each runner is one entry of `runners.json` with
+  its own token and its own volume, and serves one tenant; a runner is never scaled with
   copies. Its filter of system calls is the default one of Docker plus `chroot`, `clone`, `setns`
   and `unshare`, so that the browser keeps its sandbox without `CAP_SYS_ADMIN`.
 - **One-time admin commands** (`--new-master-key`, `--import-secrets`, …) run in a container on
@@ -925,11 +930,15 @@ The images, `compose.yaml` and the Helm chart are described in
   (a process that is not the web server called a web route), `TenantFolders` (folders that could not
   be protected), `Permissions` (files that could not be protected, shared code writable by others).
 - **The runner endpoint** (`docs/alpha.md`) writes what its callers cause as warnings: a TLS
-  handshake that failed, an enrolment with a token that is unknown, used or expired, a
-  certificate of a revoked runner, a runner of another protocol version. With the default
+  handshake that failed, an enrolment with a token that is not declared or used, a
+  certificate of a revoked runner or of a runner that `runners.json` does not declare for its
+  tenant, a runner of another protocol version. With the default
   `log_level` (`error`) a warning is written nowhere, on purpose here: a caller can cause these
   at will, also one without a certificate, and they would fill the `log` table. Set `log_level`
   to `debug` to see them; the registry of the runners shows when each runner was last seen.
+  What the orchestrator does when it reads `runners.json` (a runner registered, revoked because
+  it is no longer declared, a file that is not valid, a name of another tenant) is written once
+  for each change, at the level that says how much it matters.
 - **What a runner sends is not trusted** also in the log and in the database: the code of a
   failed run is stored only when it is a short word, and its message is cut at 2000 characters.
   The same holds for the codes and the messages inside a report file, of the run and of each
@@ -1020,6 +1029,7 @@ Windows installer give it on the standard input with `--configure -`.
 | `--install-service` | Windows: installs the two services and removes the old ones (see [section 12](#12-services)). |
 | `--uninstall-service` | Windows: removes the two services and the logon tasks of the agents (`alyvix_client_*`). The configuration, the data and the [values left for the installer](#the-values-left-for-the-installer) stay. |
 | `--install-runner-service` / `--uninstall-runner-service` | Windows: installs / removes the service of a runner (see [section 12](#12-services)). |
+| `--new-runner-token FILE` | Writes a new enrolment token of a runner into a new or empty `FILE` (mode `0600` on Linux; on Windows the permissions of its folder) and prints only its SHA-256, for `runners.json`. It refuses a file that is not empty. It needs no administrator: on Linux it runs as the runner account, so the file is that account's. |
 | `--fix-permissions` | Applies the permissions of [section 11](#11-file-and-folder-permissions) now. |
 | `--db-tls-init DIR` | Certificates and configuration lines for PostgreSQL TLS. The key is born closed: mode `0600` on Linux; on Windows (elevated prompt only) the system and the Administrators, whatever the permissions of `DIR`, and the administrator gives the account of PostgreSQL the right to read it after the move. On Windows the highest folder it creates gets the permissions of a data folder, so a `DIR` in the data folder does not leave that folder open. |
 | `--new-master-key` | Encrypts every secret and `encrypted_password` again under a new master key. It writes the new key as `master.key.next` first, so an interrupted run can simply be repeated. The orchestrator must be stopped. |
@@ -1064,10 +1074,23 @@ volume is protected and backed up like the master key it holds.
   read tenant folders. It can write the table of the agents, and that alone gives it none of
   these: a key goes only to a port that the account of the row listens on, and the account of
   the web server is never taken as the account of an agent (section 6).
-  For the test cases that run on runners this does not hold: the API lets an administrator
-  enrol a runner for a tenant, so who is inside the web server can enrol one of its own and
-  is then given the runs of that tenant, with their secrets. Every runner is in the table of
-  the runners with its tenant, and every enrolment in the log with the address it came from.
+  The runners are declared in `runners.json`, a file of the configuration folder that the web
+  server can read and not change: each entry has the name of the runner, the name of its tenant
+  and the SHA-256 of its token, and the orchestrator reads the file every 15 seconds. The runner
+  endpoint keeps the declared list in memory and decides by it alone: an enrolment needs a token
+  whose SHA-256 is declared, for a tenant that exists, and a connection with a certificate needs
+  a row with a declared name and the tenant of the declaration. The API no longer creates or
+  changes runners. So who is inside the web server **cannot enrol a runner of its own** and be
+  given the runs of a tenant. What stays possible for it, by writing the database or through the
+  API: to revoke a runner or break its row (the runs of its tenant wait; nothing is disclosed); to
+  rename tenants so that a declared name points to another tenant (the runs of that tenant then go
+  to a runner that the administrator of the server installed, not to one of the attacker); to
+  bind the certificate of a runner whose key it holds to the row of another declared runner,
+  which needs that key first (the code of a test case can read the key of its own runner, see
+  below); and, as before, **to save a test case of a tenant that sends the secrets of its runs
+  elsewhere, because the API lets an editor save test cases**. The declared runners close the
+  enrolment of a foreign runner, not this last way. Every runner is in the table of the runners
+  with its tenant, and every enrolment is in the log with the address it came from.
 - **Audit of the accesses to the secrets store** (SACL and Security log events on Windows, an audit
   rule and the netlink audit socket on Linux, `AUDIT` rows and a webhook): planned, not implemented
   yet.
@@ -1113,7 +1136,8 @@ volume is protected and backed up like the master key it holds.
   orchestrator as that runner and be given the runs of the tenant that the runner serves, with
   their secrets and their files; and the code of a run can change the folder of the Python
   packages for the runs after it. **For this reason a runner serves one tenant only**: the
-  tenant is set when the runner is created, no request changes it, and no runner serves every
+  tenant is the one of its entry in `runners.json`, no request changes it, a name that the
+  registry has for another tenant is not accepted, and no runner serves every
   tenant, so the runs, secrets and files that the code of a run can reach through its runner
   belong to its own tenant. What else it reaches is of no tenant and is not closed by this: the
   network of the runner (the address of the metadata service of a cloud machine too, unless it
@@ -1121,7 +1145,8 @@ volume is protected and backed up like the master key it holds.
   the machine that every account may read, and the settings of the account of the runner, such
   as the address and the credentials of its package index. A runner is
   revoked, which closes its connections and refuses its certificate, when a test case that ran
-  on it is in doubt; a machine that passes to another tenant is revoked and created again.
+  on it is in doubt; a machine that passes to another tenant is declared again under a new name,
+  with a new token and an empty state folder.
 - **Verification on real machines**: the assumptions this design relies on were checked on Windows
   Server 2019 (LocalSystem reading other users' processes, socket owner lookup, a non-admin virtual
   account on port 443, DPAPI machine scope, RDP with NLA only). The Linux checks (`tools/verify/

@@ -35,8 +35,9 @@ The rules that stay the same everywhere:
   database address. In Compose its network does not reach the database; in Kubernetes the
   address of the database goes into the blocked ranges of the runners (see
   [The network of the runners](#the-network-of-the-runners)).
-- A runner serves one tenant. Each runner is one row of the runner registry, with its own one-time
-  token and its own volume.
+- A runner serves one tenant. Each runner is one entry of `runners.json` on the server, with the
+  SHA-256 of its own token, and has its own volume. The server accepts only the declared runners
+  (see [docs/alpha.md](alpha.md#runners)); no step in the API makes one.
 - The orchestrator never starts a program from a path that a configuration value chooses.
 
 ## One file and two commands
@@ -56,6 +57,8 @@ value:
 | `EXTRA_PYTHON_PACKAGES` | More Python packages in the runtime of the runner image, as pip writes them | build |
 | `RUNNER_MEMORY` | The memory of the runner container, `4g` by default (see [Limits of a runner](#limits-of-a-runner)) | start |
 | `HOST_FILES_DIR` | The folder of the host for the database password, the authority certificate and the token of the runner (default `/srv/alyvix`) | start |
+| `RUNNER_TENANT` | The name of the tenant of the runner. Empty (the default): no runner is declared or started | start |
+| `RUNNER_NAME`, `RUNNER_LOCATION`, `RUNNER_SLOTS` | The name (default `runner-1`), the location (default `default`) and the slots (default `1`) of the runner in `runners.json` | start |
 | `MAPPING_FILE`, `JWT_PUBLIC_KEY_FILE` | The role mapping and the public key of the signed tokens | start |
 
 Until a release is published, the `.deb` is the artifact `alyvix-server-linux-packages` of the
@@ -83,7 +86,8 @@ flowchart LR
         images["docker build twice:<br/>SERVER_IMAGE, RUNNER_IMAGE"]
     end
     subgraph start["start.sh (root)"]
-        files["HOST_FILES_DIR:<br/>db-password (made, root 0600),<br/>authority.crt, runner-token (10001 0400)"]
+        files["HOST_FILES_DIR:<br/>db-password (made, root 0600),<br/>authority.crt, runner-token (made, 10001 0400)"]
+        declared["runners.json:<br/>RUNNER_NAME, RUNNER_TENANT,<br/>SHA-256 of runner-token"]
         dotenv[".env next to compose.yaml"]
         compose["docker compose:<br/>postgres, server, then runner"]
     end
@@ -94,6 +98,9 @@ flowchart LR
     context -->|"build context"| images
     env -->|"folder, files, image names"| start
     keys -->|"tar into the volume alyvix-config"| compose
+    env -->|"RUNNER_TENANT and the runner"| declared
+    files -->|"token, hashed"| declared
+    declared -->|"tar into the volume alyvix-config"| compose
     files -->|"file paths"| dotenv
     dotenv -->|"read by every docker compose command"| compose
     images -->|"image names"| compose
@@ -123,22 +130,27 @@ Windows folder shared with Docker Desktop does not keep. That is why there is no
 2. In `HOST_FILES_DIR` it makes the database password when the file is missing or empty (24
    random bytes as hex; it is never printed), owner root, mode `0600`. It refuses to make a new
    one when the database volume already exists, because the old database would not open with it.
-   It creates `authority.crt` and `runner-token` empty, and gives the token file to user 10001
-   with mode `0400`.
+   It creates `authority.crt` empty. With `RUNNER_TENANT` set it fills `runner-token`, when it
+   is missing or empty, with 32 random bytes as hex (never printed); it gives the token file to
+   user 10001 with mode `0400`. A token that is there is kept.
 3. It writes `.env` next to `compose.yaml`, so every `docker compose` command run in that folder
    finds the same files and images.
 4. It starts PostgreSQL, and stops when the database was made by an earlier `compose.yaml`
    (see [A database made by an earlier compose.yaml](#a-database-made-by-an-earlier-composeyaml)).
    It puts `mapping.json` and the key into the configuration volume with a
-   one-time container, starts (or replaces) the server container and waits for HTTPS on
+   one-time container, and with `RUNNER_TENANT` set also `runners.json`, which declares the runner
+   `RUNNER_NAME` of that tenant with `RUNNER_LOCATION`, `RUNNER_SLOTS` and the SHA-256 of the
+   token. Without `RUNNER_TENANT` it leaves `runners.json` of the volume as it is, so that an
+   administrator may declare more runners there. It starts (or replaces) the server container and waits for HTTPS on
    `127.0.0.1:8443`. A replaced container keeps its license: the host name and the volumes stay.
 5. It copies the certificate of the internal authority into `authority.crt`.
-6. When `runner-token` holds a token, it starts the runner too. Otherwise it prints the next
-   steps: the license, the tenant and the runner in the API, and the token in its file. Then run
-   `sudo ./start.sh` again.
+6. With `RUNNER_TENANT` set it starts the runner too, which enrols by itself once a tenant with
+   that name exists, and prints how to create the tenant. Otherwise it prints the next steps: the
+   license, `RUNNER_TENANT` in `images.env` and `sudo ./start.sh` again, and the tenant.
 
-Running it again is safe: it keeps the password and the volumes, and it puts `mapping.json` and
-the key in again, so a changed mapping is read by the new server container.
+Running it again is safe: it keeps the password, the token and the volumes, and it puts
+`mapping.json`, the key and `runners.json` in again, so a changed mapping or runner is read by the
+new server container.
 
 The steps by hand, below, stay valid and show what the scripts do.
 
@@ -176,7 +188,7 @@ flowchart LR
     orchestrator -->|"OTLP/HTTP traces and gauges"| otel
     files -.->|"secrets mounted in /run/secrets"| server
     files -.->|"secrets mounted in /run/secrets"| runner
-    config -.- server
+    config -.-|"runners.json: the runners that the orchestrator accepts"| server
     state -.- server
     rstate -.- runner
     pg -.- postgres
@@ -316,12 +328,12 @@ keys are described in [docs/alpha.md](alpha.md#on-the-machine-of-the-runner).
 | --- | --- | --- |
 | `DB_PASSWORD_FILE` | The password of the database role `alyvix`, which is no superuser. PostgreSQL takes it when it makes its cluster, the orchestrator at every start | root, `0600` or `0400`: the orchestrator refuses any other |
 | `AUTHORITY_FILE` | The certificate of the internal authority of the server. Not a secret, but nobody may change it | readable by user 10001 |
-| `RUNNER_TOKEN_FILE` | The one-time enrolment token of the runner | user 10001, `0400` |
+| `RUNNER_TOKEN_FILE` | The enrolment token of the runner. The server knows only its SHA-256, from `runners.json` | user 10001, `0400` |
 
 Compose mounts a file of the host as it is: the owner and the mode that the container sees are
 those of the host file. Compose refuses to start any service while one of the three variables is
-missing, so create the two files of the runner empty before the first start, and fill them in place
-later (a bind mount keeps the file, not its name).
+missing, so create the authority file empty before the first start, and fill it in place later (a
+bind mount keeps the file, not its name).
 
 Optional variables: `ALYVIX_SERVER_IMAGE` and `ALYVIX_RUNNER_IMAGE` (the images, default
 `alyvix-server:latest` and `alyvix-runner:latest`), `ALYVIX_LOG_LEVEL` (default `error`),
@@ -333,23 +345,29 @@ Optional variables: `ALYVIX_SERVER_IMAGE` and `ALYVIX_RUNNER_IMAGE` (the images,
 Run the commands from `packaging/container`, as root or with `sudo` where a file must belong to
 root.
 
-1. **Files.** Write the database password into a file of root with mode `0600`; create the
-   authority file and the token file, empty.
+1. **Files.** Write the database password into a file of root with mode `0600`, and the token of
+   the runner (32 random bytes as hex, as `alyvix-server --new-runner-token` makes them) into a
+   file of user 10001 with mode `0400`; create the authority file empty.
 
    ```bash
    export DB_PASSWORD_FILE=/srv/alyvix/db-password AUTHORITY_FILE=/srv/alyvix/authority.crt RUNNER_TOKEN_FILE=/srv/alyvix/runner-token
    sudo install -d -m 0755 /srv/alyvix
    openssl rand -hex 24 | sudo install -m 0600 -o root -g root /dev/stdin "$DB_PASSWORD_FILE"
-   sudo touch "$AUTHORITY_FILE" "$RUNNER_TOKEN_FILE"
+   openssl rand -hex 32 | tr --delete '\n' | sudo install -m 0400 -o 10001 -g 10001 /dev/stdin "$RUNNER_TOKEN_FILE"
+   sudo touch "$AUTHORITY_FILE"
    ```
 
 2. **Database.** `docker compose up --detach --wait postgres`.
-3. **The key of the signed tokens and the role mapping.** A new installation has no
-   `mapping.json` and no `certs/jwt/public.pem`: until they are given, every request gets 401. Put
-   them into the configuration volume with a one-time container, before the first start of the
-   server (here they are in `seed/etc/alyvix/`):
+3. **The key of the signed tokens, the role mapping and the runner.** A new installation has no
+   `mapping.json` and no `certs/jwt/public.pem`: until they are given, every request gets 401.
+   `runners.json` declares the runner: its name, the name of its tenant (which may be created
+   later) and the SHA-256 of its token. Put the three files into the configuration volume with a
+   one-time container, before the first start of the server (here they are in
+   `seed/etc/alyvix/`):
 
    ```bash
+   sha256=$(sudo cat "$RUNNER_TOKEN_FILE" | sha256sum | cut --delimiter ' ' --fields 1)
+   printf '{"runners": [{"name": "runner-1", "tenant": "demo", "slots": 2, "token_sha256": "%s"}]}\n' "$sha256" > seed/etc/alyvix/runners.json
    tar --create --file - --directory seed etc |
        docker compose run --rm --no-deps -T --entrypoint tar server \
            --extract --file - --no-same-owner --no-overwrite-dir --directory /
@@ -359,23 +377,22 @@ root.
    internal authority and the server id at its first start.
 5. **License.** See [The license](#the-license). Without a valid license the scheduler starts no
    run.
-6. **Tenant and runner.** In the API, as an administrator: create the tenant
-   (`POST /v6/super-admin/tenants`), its channels, then the runner
-   (`POST /alpha/v1/super-admin/runners` with `name`, `tenant_id`, `slots`). The answer holds the
-   enrolment token, shown once. It works once and only for one hour.
-7. **Give the token and the authority to the runner.**
+6. **The authority for the runner.**
 
    ```bash
-   jq --raw-output --join-output '.enrolment.token' answer.json | sudo tee "$RUNNER_TOKEN_FILE" > /dev/null
-   sudo chown 10001:10001 "$RUNNER_TOKEN_FILE" && sudo chmod 0400 "$RUNNER_TOKEN_FILE"
    docker compose exec -T server cat /var/lib/alyvix/certs/internal/ca.crt | sudo tee "$AUTHORITY_FILE" > /dev/null
    ```
 
-8. **Runner.** `docker compose up --detach runner`. It enrols with the token, keeps its key and
-   its certificate in its volume, and connects one time for each slot.
+7. **Runner.** `docker compose up --detach runner`. While its tenant does not exist the
+   orchestrator answers its enrolment with `enrolment_waiting`, and the runner tries again by
+   itself, with a pause of at most 30 seconds, and says why in its log once.
+8. **Tenant.** In the API, as an administrator: create the tenant `demo`
+   (`POST /v6/super-admin/tenants`) and its channels. The orchestrator reads `runners.json`
+   every 15 seconds and registers the runner for the tenant; the runner enrols with its token,
+   keeps its key and its certificate in its volume, and connects one time for each slot.
    `GET /alpha/v1/super-admin/runners` shows it as `enrolled`, with `open_connections`. A runner
-   that cannot reach the server yet tries again by itself; one whose token is refused ends, and
-   the restart policy starts it again.
+   that cannot reach the server yet tries again by itself; one whose token is not declared, or
+   used, ends, and the restart policy starts it again.
 
 ```mermaid
 sequenceDiagram
@@ -385,10 +402,16 @@ sequenceDiagram
     participant R as Runner container
     participant C as Runtime and browser (runner container)
     participant T as OpenTelemetry collector
-    A->>W: POST /alpha/v1/super-admin/runners (name, tenant_id, slots)
-    W-->>A: 201 with the one-time enrolment token
-    A->>R: token file (user 10001, mode 0400) and authority file, then docker compose up runner
+    participant F as runners.json (alyvix-config volume)
+    A->>R: token file (user 10001, mode 0400) and authority file
+    A->>F: name, tenant name, slots, SHA-256 of the token (start.sh with RUNNER_TENANT)
+    O->>F: read at the start and every 15 seconds
+    A->>R: docker compose up runner
     R->>O: TLS 1.3 to server:7444 without a certificate, enrol (token, certificate request)
+    O-->>R: enrolment_waiting while the tenant does not exist: the runner tries again
+    A->>W: POST /v6/super-admin/tenants (the name of runners.json)
+    O->>O: next read of runners.json: the runner is registered for the tenant
+    R->>O: enrol again (token, certificate request)
     O-->>R: enrolled (client certificate, 30 days), kept in /var/lib/alyvix-runner
     R->>C: alyvix browsers check, once when the runner starts
     R->>O: TLS 1.3 with the client certificate, hello (versions, capabilities, browser_sandbox)
@@ -405,7 +428,8 @@ sequenceDiagram
     O->>T: trace of the run and gauge alyvix.measure.duration (OTLP/HTTP)
 ```
 
-_The enrolment of the runner container and one scheduled run on it. The messages between the
+_The enrolment of the runner container and one scheduled run on it. The runner is declared before
+its tenant exists and waits for it; no step in the API makes the runner. The messages between the
 orchestrator and the runner are described in [docs/alpha.md](alpha.md#runners)._
 
 ## Volumes and what to protect
@@ -413,8 +437,8 @@ orchestrator and the runner are described in [docs/alpha.md](alpha.md#runners)._
 | Volume | Path | What it holds | Protect |
 | --- | --- | --- | --- |
 | `alyvix-state` | `/var/lib/alyvix` | `secrets/master.key` (**the raw master key**: on Linux there is no protection bound to the machine), the secrets store, the license and its local key, the internal authority | **The most sensitive volume.** Whoever reads it can decrypt every secret of the server. Restrict access to it and to its backups; export the secrets as well (below). |
-| `alyvix-config` | `/etc/alyvix` | `config.json` (no password), `mapping.json`, the JWT key, `server_id` | Back it up: the license is bound to `server_id`. |
-| `runner-state` | `/var/lib/alyvix-runner` | `identity.json` (the key and the certificate of the runner), the Python packages of the test cases | Whoever holds the key can connect as that runner and receive the runs of its tenant. If it is lost or in doubt, revoke the runner, or give it a new token. |
+| `alyvix-config` | `/etc/alyvix` | `config.json` (no password), `mapping.json`, `runners.json`, the JWT key, `server_id` | Back it up: the license is bound to `server_id`. Whoever can change `runners.json` decides which runners get the runs of a tenant. |
+| `runner-state` | `/var/lib/alyvix-runner` | `identity.json` (the key and the certificate of the runner), the Python packages of the test cases | Whoever holds the key can connect as that runner and receive the runs of its tenant. If it is lost or in doubt, revoke the runner (take it out of `runners.json`, or `DELETE` it in the API), or give it a new token. |
 | `pgdata` | `/var/lib/postgresql` | The database | Database backups as usual. |
 | `pgtls` | `/pgtls` | The key and the certificates of PostgreSQL, `pg_hba.conf` | Read-only for the server. |
 
@@ -486,7 +510,7 @@ endpoint of the server and the applications under test, and nothing that would g
 
 ```mermaid
 flowchart LR
-    subgraph default["Network default"]
+    subgraph defaultnet["Network default"]
         runner["runner"]
         server["server<br/>(on both networks)"]
     end
@@ -665,10 +689,13 @@ takes a list of runners and makes one workload with one replica and one volume f
 each runner has its own token and its own key. The password Secret is mounted with
 `defaultMode: 0400` and the server pod has no `fsGroup`, so the file belongs to root as the
 orchestrator asks. No value of the chart holds a secret, only names of existing Secrets and
-ConfigMaps. `mapping.json` and the key of the signed tokens come from the ConfigMap of
-`server.jwtConfigMap`; an init container copies them into the configuration volume at every start
-of the server pod, because the orchestrator sets the owner and the mode of both files and a mounted
-ConfigMap is read-only. The filter of the runners must be copied to the nodes. NetworkPolicies
+ConfigMaps. The chart makes the token Secret of each runner itself (read back with `lookup` at
+every upgrade, so the token is kept) and a Secret with `runners.json`, which declares the runners
+of the list with the SHA-256 of their tokens. `mapping.json` and the key of the signed tokens come
+from the ConfigMap of `server.jwtConfigMap`; an init container copies them and `runners.json` into
+the configuration volume at every start of the server pod, because the orchestrator sets the owner
+and the mode of these files and a mounted ConfigMap or Secret is read-only. The checksum of
+`runners.json` is an annotation of the server pod, so a new list of runners starts it again. The filter of the runners must be copied to the nodes. NetworkPolicies
 limit the network of the runner pods and of the runner endpoint (see
 [The network of the runners](#the-network-of-the-runners)).
 
@@ -690,8 +717,8 @@ token of the checks is made at run time. It also runs `helm lint` and `helm temp
 chart, and the job "Helm chart in a cluster" runs
 [check/kubernetes.sh](../packaging/container/check/kubernetes.sh) with the same images: in a
 cluster of one node made with kind it installs PostgreSQL with TLS and the chart with the commands
-of the wiki page "Install with containers", imports the license, adds one runner and runs a test
-case with the browser on it. The nodes of kind are containers, so their pods run without AppArmor;
+of the wiki page "Install with containers", imports the license, adds one runner to the list of
+the chart and runs a test case with the browser on it. The nodes of kind are containers, so their pods run without AppArmor;
 on the Ubuntu 24.04 machine of the job, where `kernel.apparmor_restrict_unprivileged_userns` is 1,
 the browser of such a pod gets no user namespace and starts only without its sandbox. The script
 therefore sets that kernel setting to 0 on the machine before it makes the cluster, and then
@@ -702,9 +729,9 @@ tried.
 | Point | State |
 | --- | --- |
 | The images built by `build-images.sh` from `images.env` as it is in the repository, with the server taken out of a `.deb` | Tried |
-| `start.sh` from `images.env`: PostgreSQL and the server start; the database password is made, root `0600`, and is not in the output; the token file is user 10001, `0400`; the next steps are printed | Tried |
+| `start.sh` from `images.env`: PostgreSQL and the server start; the database password is made, root `0600`, and is not in the output; without `RUNNER_TENANT` no runner starts and the next steps say to set it | Tried |
 | `start.sh` puts `mapping.json` and the key into the configuration volume: a token signed with that key is accepted | Tried |
-| `start.sh` run again with the token in its file starts the runner, which enrols and connects | Tried |
+| `start.sh` run again with `RUNNER_TENANT`: the token is made (user 10001, `0400`, 64 characters, not in the output), `runners.json` declares the runner with its SHA-256, the runner waits while its tenant does not exist and enrols and connects once it is created; a third run keeps the token | Tried |
 | `build-images.ps1` on Windows with Docker Desktop | **Not tried** |
 | `SERVER_PACKAGE` as an `https://` address | **Not tried**: no release is published yet (an address without `SERVER_PACKAGE_SHA256` is refused before any download: tried) |
 | `SERVER_PACKAGE_SHA256`: a package with a wrong checksum is refused, the right checksum builds | Tried with `build-images.sh`; `build-images.ps1` **not tried** |
@@ -718,9 +745,9 @@ tried.
 | The server container: every capability dropped but six, `no-new-privileges`, its own process namespace | Tried |
 | The password file is root's with mode `0600`; `config.json` holds no password | Tried |
 | `/var/lib/alyvix` holds the raw master key (`secrets/master.key`, root `0600`): the volume to protect | Tried |
-| An administrator token made from a key and a mapping given at run time; tenant, OpenTelemetry channel, secret, test case and runner created in the API | Tried |
+| An administrator token made from a key and a mapping given at run time; tenant, OpenTelemetry channel, secret and test case created in the API; the runner declared in `runners.json` before its tenant exists, and registered by the server once it does | Tried |
 | The allow list of the Python packages of the tenant is sent and read back as a requirements file with hashes, with the `curl` options of [docs/packages.md](packages.md), and comes back the same; it is read as JSON too, and a list with a wrong line is refused with the number of the line; the empty list is put back after | Tried |
-| The runner enrols with its one-time token and connects; it reports its runtime, the capability `browser`, the browser engine `browser:chromium`, and a browser that starts with its sandbox (`browser_sandbox`) | Tried |
+| The runner enrols with its token and connects; it reports its runtime, the capability `browser`, the browser engine `browser:chromium`, and a browser that starts with its sandbox (`browser_sandbox`) | Tried |
 | The runner runs as 10001 with no capability, `no-new-privileges`, a system call filter, a read-only root, no listening port; its key is in its volume, mode `0600` | Tried |
 | The runner container reaches `server:7444` and not the database, neither by the name `postgres` nor at the address of its container | Tried |
 | The runner container has its limits: 2048 processes, 4 GiB of memory, no swap, a `/tmp` of 2 GiB | Tried (the settings; a run that reaches a limit is not tried) |
@@ -744,6 +771,7 @@ tried.
 | A read-only mount of `config.json` | **Not tried**, avoided by design: the entry point writes the file into the configuration volume |
 | Docker secrets other than a file of the host (Swarm, external secrets) | **Not tried** |
 | The Helm chart in a cluster of one node made with kind, with the commands of the wiki: password Secret `0400` with no `fsGroup`, the init container that copies `mapping.json` and the key, `--license-request` and `--import-license` in the server pod, the runner with the filter on the node enrols, connects and runs a test case with the browser | Tried |
+| The chart makes the token Secret of the runner and `runners.json` of the server with its SHA-256, which starts the server again; a second `helm upgrade` with the same list keeps the token and does not start the server again | Tried |
 | The NetworkPolicies of the chart in kind: a pod that is not a runner reaches HTTPS of the server, and not its runner endpoint (through the Service and at the address of the pod) | Tried |
 | The Service of HTTPS has port 8443 only; the runner endpoint has a `ClusterIP` Service of its own, which the runners dial | Tried |
 | The egress rules of the runner pods: the blocked ranges are refused | **Not tried**: a cluster of kind has no metadata service; the runner reaches its server and the page of the test case through these rules |

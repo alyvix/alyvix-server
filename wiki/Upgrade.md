@@ -73,6 +73,19 @@ than that and must keep it, raise `server.tenant_storage_quota_mb` in `config.js
 its own later with `PUT /alpha/v1/super-admin/tenants/{tenant_id}/storage`. See
 [Configuration](Configuration#storage-quota-of-a-tenant).
 
+**The runners made in the API.** A version that reads `runners.json` accepts only the runners
+declared there, and no longer creates runners in the API. Declare every runner that you created
+with `POST /alpha/v1/super-admin/runners` in `runners.json` **before the first start of the new
+version**: the same name, the name of its tenant, its location and slots, and the `token_sha256`
+of a new token (`alyvix-server --new-runner-token`, see
+[Add a runner](Add-a-runner#step-2-declare-the-runner-in-runnersjson)). Such a runner keeps its
+certificate and works at once; the new token is needed only if it loses its state folder. A
+runner that is not declared is revoked at the first start; it comes back, with its certificate,
+once it is declared. With Compose, set `RUNNER_TENANT` (and `RUNNER_NAME`, `RUNNER_LOCATION`,
+`RUNNER_SLOTS` as the runner was created) in `images.env` and run `start.sh`. With Helm, give each
+entry of `runners` its `tenant`, and either `tokenSha256` with its `tokenSecret` or no
+`tokenSecret`, so that the chart makes a new token.
+
 ## From the old Python server or the C# service
 
 The old installations kept their data in the database **`alyvix_service`**, their secrets in clear

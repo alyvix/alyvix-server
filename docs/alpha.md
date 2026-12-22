@@ -45,12 +45,12 @@ As every key, they can be set with a variable: `ALYVIX_ALPHA__ENABLED=true`,
 | `src/alpha/retention.rs` | What the cleaner deletes of the new test cases (`pass`): expired months and runs, pictures that no run shows, leases that ended. See [Retention](#retention) |
 | `migration/src/alpha/` | The migrations of the schema `alpha`, a list apart from the ones of the public schema |
 | `src/alpha/session/` | The session protocol spoken with the process of a run: `framing.rs`, `client.rs` (`Session`), `messages.rs` |
-| `src/alpha/runs/` | Executing a run: `run.rs` (`Request`, `Failure`, `converse`), `process/` (`Process`: a job object on Windows, a process group on Linux), `local.rs` (`execute`), `pool.rs` (`RunnerPool`), `wire.rs`, `endpoint.rs` (`Endpoint`) and `remote.rs` for runners |
+| `src/alpha/runs/` | Executing a run: `run.rs` (`Request`, `Failure`, `converse`), `process/` (`Process`: a job object on Windows, a process group on Linux), `local.rs` (`execute`), `pool.rs` (`RunnerPool`), `wire.rs`, `endpoint.rs` (`Endpoint`), `declared.rs` (`Declarations`: `runners.json`) and `remote.rs` for runners |
 | `src/alpha/scheduler.rs` | When a run starts: the schedules that are due, the queue, the seats of the license, "run now" (`Scheduler`, `parallel_runs`) |
 | `src/alpha/ingest/` | Storing a run: `mod.rs` takes every run that leaves the scheduler (`run`), `report.rs` reads a report file or a test case file as untrusted input (`read`, `read_testcase`, `Report`, `Invalid`), `store.rs` writes its rows in one transaction (`store`, `store_failed`) |
 | `src/alpha/publication.rs` | What a stored run sends to the channels of its tenant: `StoredRun`, the lines of version 2 of the line protocol (`line_protocol_v2`), the trace (`record_trace`), the points of the gauge (`duration_points`) and the export to an OpenTelemetry channel (`export`). `src/services/publication.rs: schedule_run` starts it after the commit |
 | `src/alpha/runner.rs` | The role `runner` of the executable, with the installation of the Python packages of a run |
-| `src/alpha/repositories/runners.rs` | The registry of the runners: enrolment token, fingerprint of the certificate, renewal, changes, revocation; the runners that a tenant may use (`of_tenant`) |
+| `src/alpha/repositories/runners.rs` | The registry of the runners: the rows of the declared runners (`declare`, `new_token`, `restore`), enrolment, fingerprint of the certificate, renewal, changes, revocation (`revoke`, `retire`); the runners that a tenant may use (`of_tenant`) |
 | `src/alpha/repositories/schedules.rs` | The schedules that are due and their next time; the revision and the archive of a run; the schedules of a tenant as the API reads and changes them |
 | `src/alpha/repositories/runs.rs` | The rows of the partitioned tables of a run: written as JSON, read as typed rows for the API, and the measures of a test case (`trend`, `summary`); every read takes the tenant |
 | `src/alpha/repositories/packages.rs`, `parameters.rs` | The allow list of the Python packages of a tenant, and its parameters that are not secret |
@@ -256,7 +256,7 @@ _Where an error of `/alpha/v1` gets its body. The route does not know the reques
 | `not_found` | 404 | No such address, or nothing of the tenant there: a test case, a run, a picture or an artifact of another tenant is not found |
 | `request_unknown` | 404 | See [Schedules in the API](#schedules-in-the-api) |
 | `method_not_allowed` | 405 | The address does not take the method |
-| `name_taken`, `testcase_exists`, `lease_held`, `runner_revoked`, `testcase_unavailable`, `run_exists`, `report_missing`, `report_too_large` | 409 | See the routes |
+| `name_taken`, `testcase_exists`, `lease_held`, `testcase_unavailable`, `run_exists`, `report_missing`, `report_too_large` | 409 | See the routes |
 | `head_changed` | 412 | See [Saving a new head](#saving-a-new-head) |
 | `too_large` | 413 | The body is over the limit of the route |
 | `range_not_satisfiable` | 416 | See [Runs in the API](#runs-in-the-api) |
@@ -2162,8 +2162,8 @@ round or in the next one.
 run shows, or the base of one, also through a chain of delta frames; a picture of the last hour
 or one that the ingest holds; test cases, revisions and schedules. The personal access tokens
 stay: the list of the tokens shows the expired and the revoked ones too. The runners stay with
-their enrolment token: the row is the runner, the list of the runners shows the revoked ones, and
-a used or expired token is already refused by `enrol`. The files, the parameters and the allow
+the hash of their enrolment token: the row is the runner, the list of the runners shows the
+revoked ones, and a used token is already refused by `enrol`. The files, the parameters and the allow
 list of a tenant are not touched.
 
 ```mermaid
@@ -2349,14 +2349,18 @@ The image `alyvix-runner`, its enrolment in Compose and the Helm chart are in
 ```mermaid
 sequenceDiagram
     participant A as Administrator
+    participant F as runners.json (configuration folder)
+    participant D as Declarations (declared.rs)
     participant O as Orchestrator (endpoint.rs: Endpoint)
     participant R as Runner (runner.rs)
     participant C as Runtime (alyvix session --stdio)
-    A->>O: POST /alpha/v1/super-admin/runners, through the web server (repositories/runners.rs: create)
-    O-->>A: one-time enrolment token, shown once
-    A->>R: token file, ca.crt, runner.json
+    A->>R: alyvix-server --new-runner-token (token file), ca.crt, runner.json
+    A->>F: name, tenant, location, slots, token_sha256
+    D->>F: read at the start and every 15 seconds (Declarations::pass)
+    D->>D: rows of alpha.runners made to match (repositories/runners.rs: declare, new_token, restore, revoke)
+    D->>O: Endpoint::accept (the declared runners, with their tenants)
     R->>O: TLS 1.3 without a certificate: enrol (token, certificate request)
-    O-->>R: enrolled (client certificate, 30 days)
+    O-->>R: enrolled (client certificate, 30 days), or refused enrolment_waiting while the tenant does not exist
     loop one connection for each slot
         R->>O: TLS 1.3 with the client certificate: hello (versions, capabilities, browser_sandbox)
         O-->>R: welcome (name, slots, heartbeat)
@@ -2381,7 +2385,8 @@ sequenceDiagram
     end
 ```
 
-_From the token to the report of a run. The messages around the session are in `runs/wire.rs`;
+_From the token to the report of a run. The administrator declares the runner in a file of the
+server; nothing in the API makes it. The messages around the session are in `runs/wire.rs`;
 the session itself is the one of the section above, spoken by `run.rs: converse`. No heartbeat travels while the lists are prepared: the connection takes no run
 until the last `prepared`._
 
@@ -2394,9 +2399,9 @@ cannot read. Version 4 adds `prepare` and `prepared`, and `browser_sandbox` in `
 
 | Message | From | Holds |
 | --- | --- | --- |
-| `enrol` | runner | protocol version, one-time token, certificate request |
+| `enrol` | runner | protocol version, the token of its token file, certificate request |
 | `enrolled` | orchestrator | client certificate and its end |
-| `refused` | orchestrator | code and message, then the connection is closed |
+| `refused` | orchestrator | code and message, then the connection is closed. To `enrol`, the code `enrolment_waiting` says to try again later (the server has read no valid `runners.json` yet, or the tenant of the runner does not exist): the runner waits, at most 30 seconds, and enrols again. Every other code ends the runner |
 | `hello` | runner | protocol version, versions of the executable and of the runtime, platform, capabilities (with `browser:<engine>` for each installed browser engine), `browser_sandbox` (`true`, `false`, or `null` when the browser does not start or there is no runtime) |
 | `welcome` | orchestrator | name, slots, heartbeat |
 | `prepare` | orchestrator | one package list: name, version and hashes of each package, as in `start` |
@@ -2412,39 +2417,80 @@ most 256 KiB: the orchestrator reads `enrol` before it knows who sent it. A mess
 orchestrator is at most 16 MiB: the largest `start`, with 500 packages of 256 hashes and 100
 files, is under 9 MiB, and a runner reads only from the server that it verified.
 
+### The declared runners
+
+The runner endpoint accepts only the runners of `runners.json`, a file of the configuration
+folder next to `config.json` (`Paths::runners_file`). Only the Administrators or root can change
+it; the orchestrator gives the web server read access at every start, as to `config.json`. The
+web server writes the table `alpha.runners`, so the table is not what decides: the declared list
+in the memory of the orchestrator is.
+
+```json
+{
+  "runners": [
+    { "name": "rome-1", "tenant": "rome", "location": "rome", "slots": 2, "token_sha256": "<64 hexadecimal characters>" }
+  ]
+}
+```
+
+`declared.rs: read` checks the file when it is read: unknown keys are refused, `name` and
+`location` have 1 to 64 letters, digits, `.`, `_` or `-` (they are written in logs, in the
+start-up report and in the tags of the telemetry), `location` is `default` and `slots` is 1 when
+they are missing, `slots` is 1 to 64, `tenant` is the name of a tenant and not empty,
+`token_sha256` is 64 hexadecimal characters, and a name comes once. A file that breaks a rule is
+refused whole, and the message names the entry (`runner 2 ("rome-1")`). A missing file declares
+no runner.
+
+`Declarations` (only with `alpha.enabled` and `alpha.runner.listen`) reads the file when the
+orchestrator starts, before the endpoint takes callers, and then every 15 seconds. A file that is
+not valid is written in the log once, and the last valid list stays; before a first valid list the
+endpoint accepts no runner. Each pass makes the table match the list, and logs each change once:
+
+| The table has | The pass does |
+| --- | --- |
+| No tenant with the name of the entry | Nothing in the table. The runner is not accepted, and waits; a warning says so |
+| No row with the name | A row for the tenant, with the hash of the token (`declare`) |
+| A row with the name for another tenant | Nothing: the row is not accepted, and an error says so. A key never passes from one tenant to another |
+| A row whose hash is not the declared one | The new hash, as unused, and the row is no longer revoked (`new_token`). Its certificate keeps working: a runner that lost its state folder enrols again with the new token |
+| A revoked row with the declared hash and a certificate | The row is no longer revoked (`restore`): a runner declared again connects with its certificate |
+| A revoked row with the declared hash and no certificate | Nothing: it stays revoked, and a warning says to make a new token. So a `DELETE` holds until the administrator gives a new token |
+| A row whose location or slots differ | The new values (`change`), and its connections are closed |
+| A row that is not revoked and whose name is not declared | The row is revoked (`revoke`), it keeps its certificate, and its connections are closed. The log says how to bring it back |
+
+Then the pass gives the endpoint the declared list with the tenant of each name
+(`Endpoint::accept`) and closes the connections of the runners that changed or are no longer
+accepted (`Endpoint::disconnect`). The endpoint decides by that list alone:
+
+- **An enrolment** needs a token whose SHA-256 is declared, for a tenant that exists; then the row
+  of that name and tenant, with that hash, unused and not revoked, is signed
+  (`repositories/runners.rs: enrol`). A token whose runner waits for its tenant gets
+  `enrolment_waiting`; an unknown or used token gets `enrolment_refused`.
+- **A connection with a certificate** needs a row with that fingerprint, not revoked, with a
+  declared name, and whose `tenant_id` is the tenant of the declaration (`Endpoint::accepts`, at
+  `hello`, when a connection becomes a slot, and at every heartbeat). The tenant of the place in
+  the pool is the one of the declaration.
+
+**A runner serves one tenant, and nothing gives it another one**: the code of a run can read the
+key of the runner (see "Limits and open items" of `SECURITY.md`), so a key must never pass from a
+tenant to another. A machine that changes tenant is declared again under a new name, with a new
+token and an empty state folder, which gives it a new key. No runner serves every tenant.
+
 ### The registry in the API
 
 Administrators only (`src/alpha/api/runners.rs`). An unknown runner is 404; the errors have the
-body of [Errors of `/alpha/v1`](#errors-of-alphav1) (`name_taken`, `runner_revoked`,
-`tenant_unknown`).
+body of [Errors of `/alpha/v1`](#errors-of-alphav1). The API makes and changes no runner: that is
+`runners.json`.
 
 | Route | Does |
 | --- | --- |
-| `GET /alpha/v1/super-admin/runners` | Every runner, revoked ones too, by name: id, name, `tenant_id`, location, slots, `enrolled`, `certificate_expires_at`, the versions, capabilities and `browser_sandbox` it said at its last connection, `last_seen_at`, `revoked_at`, and `open_connections` now (`null` when the orchestrator could not be asked). Never a token or a hash. The other routes answer with the same fields of the runner, without `open_connections`. |
-| `POST /alpha/v1/super-admin/runners` | Creates a runner: `name`, `tenant_id`, `location` (default `default`), `slots`. The answer (201) holds the one-time enrolment token, shown once. |
-| `PUT /alpha/v1/super-admin/runners/{runner_id}` | Sets `location` and `slots`, both, then closes the open connections of the runner. The tenant of a runner cannot be changed. 409 for a revoked runner. |
-| `POST /alpha/v1/super-admin/runners/{runner_id}/enrolment-token` | A new one-time token, for a runner that lost its state folder. The token before it stops working; the certificate in use keeps working until the runner enrols with the new token. 409 for a revoked runner. |
-| `DELETE /alpha/v1/super-admin/runners/{runner_id}` | Revokes the runner, then closes its open connections. Sent again, it closes them again. |
-
-What a body must hold is checked when it is read (`src/alpha/schemas.rs`), and a body that breaks
-a rule gets 422 (`invalid_request`) with the `details` that say where:
-
-- **`name`** and **`location`**: 1 to 64 letters, digits, `.`, `_` or `-`. They are written in
-  logs, in the start-up report and in the tags of the telemetry. A name is unique (409 when it is
-  taken).
-- **`slots`**: 1 to 64.
-- **`tenant_id`** is required at the creation and must be the id of a tenant. **A runner serves
-  one tenant, and no request gives it another one**: the code of a run can read the key of the
-  runner (see "Limits and open items" of `SECURITY.md`), so a key must never pass from a tenant
-  to another. A machine that changes tenant is revoked and created again, which gives it a new
-  key. No runner serves every tenant.
-- Unknown fields are refused.
+| `GET /alpha/v1/super-admin/runners` | Every runner, revoked ones too, by name: id, name, `tenant_id`, location, slots, `enrolled`, `certificate_expires_at`, the versions, capabilities and `browser_sandbox` it said at its last connection, `last_seen_at`, `revoked_at`, and `open_connections` now (`null` when the orchestrator could not be asked). Never a token or a hash. |
+| `DELETE /alpha/v1/super-admin/runners/{runner_id}` | Revokes the runner, forgets its certificate and marks its token as used (`retire`), then closes its open connections; the answer has the same fields of the runner, without `open_connections`. While it stays in `runners.json` it comes back only with a new token there. Sent again, it closes the connections again. |
 
 **Closing the connections.** The registry is changed first. Then the web server asks the
 orchestrator, through the internal endpoint, to close the connections of the runner
 (`POST /web/v1/alpha/runners/{id}/disconnect`, `Endpoint::disconnect`). A revoked runner is then
-refused at its next connection; a changed runner connects again, and the pool takes the new
-location and slots. **A run in progress on the runner ends too**, as `runner_lost`.
+refused at its next connection. **A run in progress on the runner ends too**, as `runner_lost`.
+A change of `runners.json` closes the connections from the orchestrator itself, the same way.
 
 ```mermaid
 sequenceDiagram
@@ -2455,7 +2501,7 @@ sequenceDiagram
     participant E as Runner endpoint (runs/endpoint.rs: Endpoint)
     participant R as Runner
     A->>W: DELETE /alpha/v1/super-admin/runners/{runner_id}
-    W->>D: repositories/runners.rs: revoke (revoked_at = now)
+    W->>D: repositories/runners.rs: retire (revoked_at, token used, no certificate)
     W->>O: OrchestratorClient::disconnect_runner, loopback HTTPS
     O->>E: Endpoint::disconnect(runner_id)
     E-xR: the token of the runner is cancelled: every connection closes, a run in progress ends as runner_lost
@@ -2466,17 +2512,18 @@ sequenceDiagram
     E-xR: closed, nothing is read
 ```
 
-_Revoking a runner, from the route to the closed connection. A change (`PUT`) takes the same way
-with `repositories/runners.rs: change`; the runner is then found again at its next connection and
-gets the new values in `welcome`._
+_Revoking a runner, from the route to the closed connection. A change of `runners.json` closes the
+connections from `Declarations::pass` with the same `Endpoint::disconnect`; a changed runner is
+then found again at its next connection and gets the new values in `welcome`._
 
-When the orchestrator cannot be reached, the change in the registry still holds: the answer is 200
+When the orchestrator cannot be reached, the revocation still holds: the answer is 200
 with `connections_closed: false` and a `warning` that says to send the request again or to restart
 the orchestrator. The details are in the log of the web server.
 
 The message is not the only guard. The endpoint reads the registry again when a connection
 becomes a slot, and at every heartbeat of an idle connection (`Endpoint::registered`): a revoked
-runner, or one whose tenant, location or slots changed, loses its idle connections within one
+runner, one that the declared list no longer accepts, or one whose tenant, location or slots
+changed, loses its idle connections within one
 heartbeat even when the message was lost. Only a run that was in progress at that moment goes on
 to its end, and its connection closes after it.
 
@@ -2490,8 +2537,9 @@ flowchart TB
     caller["A caller dials alpha.runner.listen"]
     handshake{"TLS 1.3 handshake"}
     certificate{"Client certificate?"}
-    registry{"Fingerprint in alpha.runners, not revoked"}
-    enrol["One message is read: enrol with a one-time token"]
+    registry{"Fingerprint in alpha.runners, not revoked, declared name and tenant"}
+    enrol["One message is read: enrol with a token"]
+    declared{"SHA-256 of the token in the declared list, tenant exists"}
     hello{"hello: same protocol version, a slot of the runner left"}
     closed["Closed, nothing is read"]
     refused["refused (code and message), closed"]
@@ -2504,9 +2552,14 @@ flowchart TB
     handshake -->|"passed"| certificate
     certificate -->|"none"| enrol
     certificate -->|"of the internal authority"| registry
-    enrol -->|"token unknown, used, expired, or of a revoked runner"| refused
-    enrol -->|"token good: it is used up, then the request is signed"| signed
-    registry -->|"unknown or revoked"| closed
+    waiting["refused enrolment_waiting: the runner tries again"]
+    enrol --> declared
+    declared -->|"no valid runners.json yet, or the tenant does not exist"| waiting
+    declared -->|"not declared"| refused
+    declared -->|"declared: the row of that name and tenant"| row{"Row unused and not revoked"}
+    row -->|"no: used, or revoked"| refused
+    row -->|"yes: the token is used up, then the request is signed"| signed
+    registry -->|"unknown, revoked, or not declared for its tenant"| closed
     registry -->|"known"| hello
     hello -->|"no"| refused
     hello -->|"yes: RunnerPool::reserve"| prepare
@@ -2593,7 +2646,7 @@ Its settings are the file `runner.json` of the configuration folder, and variabl
 | --- | --- | --- |
 | `orchestrator` | required | The runner endpoint of the server, `host:port` |
 | `authority_file` | required | The certificate of the internal authority of the server (`certs/internal/ca.crt` of the server), copied to the runner |
-| `token_file` | none | The file with the one-time enrolment token. It is read only while the runner has no certificate |
+| `token_file` | none | The file with the enrolment token, made by `alyvix-server --new-runner-token`. It is read only while the runner has no certificate |
 | `state_dir` | required | Where the runner keeps its key and certificate (`identity.json`), and the Python packages of the test cases (`packages`). Only the account of the runner may read it |
 | `runtime_home` | required | Folder of the Python executable of the runtime |
 | `browsers` | required | Folder of the browsers of the runtime |
@@ -2602,7 +2655,8 @@ Its settings are the file `runner.json` of the configuration folder, and variabl
 | `max_memory_mb` | 2048 | Memory of all the processes of one run |
 | `max_report_mb` | 64 | A larger report is not sent |
 
-If the state folder is lost, the runner is enrolled again with a new token.
+If the state folder is lost, the runner is enrolled again with a new token: a new token file and
+its new `token_sha256` in `runners.json`.
 
 The runner image has these settings in its own `runner.json`, and takes only
 `ALYVIX_RUNNER_ORCHESTRATOR` from the environment (see
@@ -2679,8 +2733,10 @@ of the runner; nothing runs with the rights of the administrator who installed i
    ```
 
 4. `& "C:\Program Files\Alyvix\server\alyvix-server.exe" --install-runner-service`
-5. Write the one-time enrolment token into the file of `token_file`, inside `state_dir`, which
-   the installation has just closed to everybody but the runner, the Administrators and SYSTEM.
+5. Make the token in the file of `token_file`, inside `state_dir`, which the installation has
+   just closed to everybody but the runner, the Administrators and SYSTEM:
+   `alyvix-server.exe --new-runner-token C:\ProgramData\AlyvixRunner\state\token.txt`. Put the
+   line that it prints into the entry of the runner in `runners.json` of the server.
 6. `Start-Service AlyvixRunner`. The registry of the runners shows it, with `browser_sandbox`.
 
 What `--install-runner-service` does (`commands.rs: install_runner_service`):
@@ -2718,7 +2774,7 @@ is going is killed with every process of its job, and the server stores it as `r
 A runner dials again, with a pause of 30 seconds at most, until the orchestrator answers,
 also when it has no certificate yet and must enrol: a machine may start before its server.
 It ends with an error only when it cannot work at all, for example when the orchestrator
-refuses its token.
+refuses its token as not declared or used. While its tenant does not exist it waits.
 
 **Linux**, as root:
 
@@ -2737,8 +2793,11 @@ refuses its token.
    namespace and starts only without its sandbox; the runner then reports `browser_sandbox`
    `false` and its log names the setting (wiki page "Add a runner", "The sandbox of the browser
    on Linux").
-4. Write the token: `install -d -o alyvix-runner -g alyvix-runner -m 0700 /var/lib/alyvix-runner`,
-   then the token into `/var/lib/alyvix-runner/token`, owner `alyvix-runner`, mode `0600`.
+4. Make the token: `install -d -o alyvix-runner -g alyvix-runner -m 0700 /var/lib/alyvix-runner`,
+   then, as the runner account,
+   `runuser -u alyvix-runner -- alyvix-server --new-runner-token /var/lib/alyvix-runner/token`
+   (owner `alyvix-runner`, mode `0600`). Put the line that it prints into the entry of the
+   runner in `runners.json` of the server.
 5. `systemctl enable --now alyvix-runner`; its log is `journalctl -u alyvix-runner`.
 
 The unit runs `alyvix-server --runner` as the system user `alyvix-runner`, with no capability
@@ -2777,7 +2836,10 @@ administrator in the API.
   so that a protection that takes the sandbox away is named; its limits (`TasksMax`,
   `MemoryMax`, `MemorySwapMax`) as the unit sets them; a stop with the result
   `success` and no restart.
-- Both: the runner is created in the API, enrols with the one-time token from its file, connects,
+- Both: the token is made with `--new-runner-token` in the file of the runner (on Linux as the
+  runner account: owner `alyvix-runner`, mode `0600`, 64 characters), the printed line goes into
+  `runners.json` of the server, the server registers the runner by itself with one slot and not
+  enrolled, and the runner enrols with that token, connects,
   and reports its runtime, Chromium and `browser_sandbox`; one run of a test case that opens a
   page of a site on the machine and fills a field with a secret is asked with "run now", happens
   on that runner with Chromium and ends well; the job fails unless the runner reports a browser
@@ -2891,12 +2953,19 @@ packages. The installer is `install_in` of `runner.rs`; the folder of a list is
 ```sh
 ALYVIX_TEST_DATABASE_URL=postgres://postgres:secret@127.0.0.1:5432/postgres \
 ALYVIX_TEST_RUNTIME_HOME=/opt/alyvix-runtime/bin \
-cargo test -- --ignored alpha::runner alpha::repositories::runners alpha::api::runners
+cargo test -- --ignored alpha::runner alpha::repositories::runners alpha::api::runners alpha::runs::declared
 ```
 
+The tests of `alpha::runs::declared` read `runners.json` files (every rule of an entry, a missing
+file, a file that is not a list) and, with the database, make each line of the table of
+[The declared runners](#the-declared-runners) happen and check the table and the declared list
+after each pass, and that a file that is not valid keeps the last valid list.
 The tests of `alpha::runner` start the endpoint on a free port of the loopback address and a real
-runner in the same process: enrolment, a run with a browser, a run with the file of a file
-parameter that the test case gives to a page, the time limit, a revoked runner, a
+runner in the same process, declared in a `runners.json` that the test writes: enrolment, a run
+with a browser, a run with the file of a file parameter that the test case gives to a page, the
+time limit, a runner left out of the file (revoked and disconnected, back when it is declared
+again; after a `DELETE` back only with a new token), a runner whose tenant is created after it
+starts (it waits and enrols by itself), a
 changed runner that connects again with its new values, a runner that is killed during a run, the
 renewal of a certificate, callers that are not runners, the state of the browser sandbox that a
 runner says and the routes show, and the packages: a runner that connects installs the list of a
@@ -2905,9 +2974,11 @@ schedule of its tenant from a folder of built packages made by the test (`PIP_NO
 warns about a list that the folder does not have and still takes runs, and the run of the first
 list finds it installed (its file is taken from the folder first); then a file of another hash
 and a package that the folder does not have. The time limit of an installation, and two runs that wait for the same installation,
-are not tried. The tests of `alpha::api::runners`
-need the database only: they check the answers of the registry routes (unknown tenant, a name
-that is taken, a revoked runner) without the web server and the orchestrator.
+are not tried. The callers that are not runners include a token that the table has and the file
+does not, a certificate of a row that the file does not declare, and a row whose tenant was
+changed in the table. The tests of `alpha::api::runners`
+need the database only: they check that a `DELETE` revokes the runner and forgets its certificate
+and its token, without the web server and the orchestrator.
 
-A runner in its own container, enrolled through the API and given a scheduled run, is checked by
+A runner in its own container, declared in `runners.json` and given a scheduled run, is checked by
 the workflow `containers.yml` (see [docs/containers.md](containers.md#what-the-workflow-checks)).

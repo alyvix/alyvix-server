@@ -15,25 +15,34 @@ What every runner needs:
 - The **Alyvix runtime** (the Python package `alyvix_alpha`) with its browsers, in a folder that
   only administrators or root can change. The runner starts its programs.
 - The **certificate of the internal authority** of the server, to know the server.
-- A **one-time enrolment token**, made by the server for this runner.
+- An **enrolment token** in a file of the runner, made by `alyvix-server --new-runner-token`.
+- An **entry in `runners.json`** on the server: the name of the runner, its tenant, and the
+  SHA-256 of its token.
 - A network path to the **runner endpoint** of the server (`alpha.runner.listen`).
 
-A runner serves **one tenant**, chosen when it is created. It has no listening port: it only
-connects to the server.
+A runner serves **one tenant**, the one of its entry in `runners.json`. It has no listening port:
+it only connects to the server. There is no step in the API: the server accepts exactly the
+runners that `runners.json` declares, and nothing that the web server writes can add one.
 
 ## How a runner joins the server
 
 ```mermaid
 sequenceDiagram
     participant A as Administrator
-    participant W as Web server
-    participant O as Orchestrator (runner endpoint)
     participant R as Runner
-    A->>W: POST /alpha/v1/super-admin/runners (name, tenant_id, location, slots)
-    W-->>A: the runner and its enrolment token (shown once, valid 1 hour, works once)
-    A->>R: runner.json, ca.crt and the token file, then start the service
+    participant F as runners.json (server)
+    participant O as Orchestrator (runner endpoint)
+    A->>R: alyvix-server --new-runner-token (token file)
+    R-->>A: the line "token_sha256" (the token stays in its file)
+    A->>F: an entry: name, tenant, location, slots, token_sha256
+    O->>F: read at its start and every 15 seconds
+    O->>O: registers the runner once its tenant exists
+    A->>R: runner.json and ca.crt, then start the service
     R->>R: alyvix browsers check, once at each start
     R->>O: TLS 1.3, no certificate yet: enrol (token, certificate request)
+    opt the tenant does not exist yet
+        O-->>R: enrolment_waiting: the runner tries again by itself
+    end
     O-->>R: a client certificate valid 30 days, kept in identity.json of state_dir
     R->>O: TLS 1.3 with the client certificate: hello (versions, capabilities, browser sandbox)
     O-->>R: welcome (slots, heartbeat), then the package lists of the tenant
@@ -44,9 +53,12 @@ sequenceDiagram
     end
 ```
 
-_Enrolment happens once. After it the token file is not read again, and the runner renews its
+_The administrator makes the token on the runner and copies only its hash to the server. The
+orchestrator reads `runners.json` and registers the runner by itself. Enrolment happens once:
+after it the token works no more, the token file is not read again, and the runner renews its
 certificate by itself. It opens one connection for each slot, and tries again by itself, with a
-pause of at most 30 seconds, when the server cannot be reached._
+pause of at most 30 seconds, when the server cannot be reached or its tenant does not exist
+yet._
 
 ## Step 1: open the runner endpoint on the server
 
@@ -65,27 +77,44 @@ Restart the orchestrator and the web server. Use `127.0.0.1:7444` when the only 
 server machine. Otherwise let the runner machines reach port 7444 through the firewall. The
 containers of [Install with containers](Install-with-containers) have this already.
 
-## Step 2: create the runner and its token
+## Step 2: declare the runner in runners.json
 
-With an administrator token (see [APIs and sign-in](APIs-and-sign-in)):
+`runners.json` is in the configuration folder of the server, next to `config.json`:
+`C:\ProgramData\Alyvix\runners.json` or `/etc/alyvix/runners.json`. It has one entry for each
+runner:
 
-```bash
-curl --silent --show-error --cacert web.crt --header "Authorization: Bearer $TOKEN" \
-    --header "Content-Type: application/json" \
-    --data '{"name": "rome-1", "tenant_id": 1, "location": "rome", "slots": 2}' \
-    https://alyvix.example.com/alpha/v1/super-admin/runners
+```json
+{
+  "runners": [
+    {
+      "name": "rome-1",
+      "tenant": "rome",
+      "location": "rome",
+      "slots": 2,
+      "token_sha256": "<the value that alyvix-server --new-runner-token printed>"
+    }
+  ]
+}
 ```
 
 | Field | Rule |
 | --- | --- |
-| `name` | 1 to 64 letters, digits, `.`, `_` or `-`; unique |
-| `tenant_id` | The only tenant that the runner serves. It cannot be changed later |
+| `name` | 1 to 64 letters, digits, `.`, `_` or `-`; unique in the file |
+| `tenant` | The name of the only tenant that the runner serves. The tenant may be created later: the runner waits for it |
 | `location` | Optional, default `default`. A label that a schedule can ask for. Same characters as `name` |
-| `slots` | 1 to 64: how many runs at the same time |
+| `slots` | Optional, default 1. From 1 to 64: how many runs at the same time |
+| `token_sha256` | The SHA-256 of the token of the runner, 64 hexadecimal characters. The token is made in step 4 (4a, 4b or 4c), on the runner machine: put this entry in place then |
 
-The answer holds `enrolment.token` and `enrolment.expires_at`. The server keeps only a hash of the
-token: copy it now. If it expires or is lost, make a new one:
-`POST /alpha/v1/super-admin/runners/{runner_id}/enrolment-token`.
+The orchestrator reads the file when it starts and then every 15 seconds: no restart is needed.
+A missing file declares no runner. A file that is not valid is refused as a whole, its log names
+the entry and what is wrong with it, and the runners declared before stay as they were until it
+is corrected. Only the Administrators or root may change the file: the orchestrator sets its
+permissions at every start (the web server may only read it).
+
+The server keeps only the hash: the token never leaves the runner machine. With Compose,
+`start.sh` writes the file for the runner of `images.env`; with Kubernetes the chart writes it
+(see [Install with containers](Install-with-containers)). What the server does when the file
+changes is in [Change, renew, remove](#change-renew-remove).
 
 ## Step 3: install the runtime
 
@@ -178,14 +207,17 @@ The service is `AlyvixRunner` ("Alyvix Runner"). It runs as the virtual account
    a protected permission list (the runner may modify; the Administrators and SYSTEM have full
    control), and registers the service with automatic start and a restart 60 seconds after a
    crash. It does not start it. Run it again after a change: it sets everything again.
-5. Write the token into the file of `token_file`, inside `state_dir`, which only the runner, the
+5. Make the token in the file of `token_file`, inside `state_dir`, which only the runner, the
    Administrators and SYSTEM can now read:
 
    ```powershell
-   Set-Content -NoNewline -Encoding ascii "C:\ProgramData\AlyvixRunner\state\token.txt" "<enrolment token>"
+   & "C:\Program Files\Alyvix\server\alyvix-server.exe" --new-runner-token "C:\ProgramData\AlyvixRunner\state\token.txt"
    ```
 
-6. Start it: `Start-Service AlyvixRunner`.
+   It prints one line, `"token_sha256": "..."`: put it into the entry of the runner in
+   `runners.json` on the server (step 2). The token itself is not printed.
+6. Start it: `Start-Service AlyvixRunner`. If the server has not read the entry yet, the runner
+   ends and the service starts it again after 60 seconds.
 
 Its messages are in `C:\ProgramData\Alyvix\logs\runner\YYYYMMDD_AlyvixService.log`. When it cannot
 start at all, the reason is in the Application event log, source `AlyvixRunner`. To remove it:
@@ -234,14 +266,18 @@ after a failure.
 
 4. On Ubuntu 23.10 and later: the AppArmor profile of the browsers, see
    [The sandbox of the browser on Linux](#the-sandbox-of-the-browser-on-linux).
-5. The token:
+5. The token, made as the user of the runner, so that the file is its own with mode `0600`:
 
    ```bash
    install -d -o alyvix-runner -g alyvix-runner -m 0700 /var/lib/alyvix-runner
-   printf '%s' '<enrolment token>' | install -o alyvix-runner -g alyvix-runner -m 0600 /dev/stdin /var/lib/alyvix-runner/token
+   runuser -u alyvix-runner -- /usr/lib/alyvix/server/alyvix-server --new-runner-token /var/lib/alyvix-runner/token
    ```
 
+   It prints one line, `"token_sha256": "..."`: put it into the entry of the runner in
+   `runners.json` on the server (step 2). The token itself is not printed.
 6. Start it: `systemctl enable --now alyvix-runner`. Its messages: `journalctl -u alyvix-runner`.
+   If the server has not read the entry yet, the runner ends and the unit starts it again after
+   5 seconds.
 
 On Linux, `--install-runner-service` does nothing but print the `systemctl` command.
 
@@ -252,11 +288,16 @@ The runner image has its settings in `/etc/alyvix/runner.json`: the authority in
 `/var/lib/alyvix-runner`, and the runs in `/tmp/alyvix-runs`. It takes only the address of the
 server from the environment, `ALYVIX_RUNNER_ORCHESTRATOR`.
 
-With Compose, use the service `runner` of `packaging/container/compose.yaml` and its three files
-(see [Install with containers](Install-with-containers#first-start-step-by-step)). For a runner on
-another Docker host, the same settings with `docker run`:
+With Compose, `start.sh` makes the token, declares the runner and starts the service `runner` of
+`packaging/container/compose.yaml` when `RUNNER_TENANT` is set (see
+[Install with containers](Install-with-containers#the-short-way-one-file-two-commands)). For a runner on
+another Docker host, make its token and its line for `runners.json` there (64 hexadecimal
+characters, without a new line, as `--new-runner-token` makes them), then start it with
+`docker run`:
 
 ```bash
+(umask 0077 && openssl rand -hex 32 | tr --delete '\n' > runner-token)
+printf '"token_sha256": "%s"\n' "$(sha256sum runner-token | cut --delimiter ' ' --fields 1)"
 sudo chown 10001:10001 runner-token && sudo chmod 0400 runner-token
 docker run --detach --name alyvix-runner-rome-1 --restart unless-stopped \
     --read-only --tmpfs /tmp:mode=1777 --shm-size 1g \
@@ -270,7 +311,8 @@ docker run --detach --name alyvix-runner-rome-1 --restart unless-stopped \
 ```
 
 Each runner needs its own volume: it holds the key of that runner. With Kubernetes, add one entry
-to `runners` of the chart (see [Install with containers](Install-with-containers#kubernetes-with-helm)).
+to `runners` of the chart, which makes the token and the entry of `runners.json` by itself (see
+[Install with containers](Install-with-containers#kubernetes-with-helm)).
 
 ## Step 5: check the runner
 
@@ -333,7 +375,7 @@ can be overridden by a variable `ALYVIX_RUNNER_<KEY>` (for example
 | --- | --- | --- |
 | `orchestrator` | required | The runner endpoint of the server, `host:port` |
 | `authority_file` | required | The certificate of the internal authority of the server |
-| `token_file` | none | The enrolment token. Read only while the runner has no certificate |
+| `token_file` | none | The enrolment token, made by `alyvix-server --new-runner-token`. Read only while the runner has no certificate |
 | `state_dir` | required | The key and certificate of the runner (`identity.json`) and the Python packages of the test cases. Only the runner may read it |
 | `runtime_home` | required | The folder of the Python executable of the runtime (`Scripts` or `bin`) |
 | `browsers` | required | The folder of the browsers of the runtime |
@@ -359,9 +401,18 @@ starts one more fails.
 
 ## Change, renew, remove
 
+Every change is a change of `runners.json`, read within 15 seconds. The log of the orchestrator
+says what it did.
+
 | Task | How |
 | --- | --- |
-| Change the location or the slots | `PUT /alpha/v1/super-admin/runners/{runner_id}` with `location` and `slots`. The open connections are closed, and the runner connects again with the new values |
-| The state folder was lost | Make a new token (`POST .../runners/{runner_id}/enrolment-token`), write it into the token file, restart the runner |
-| Revoke a runner | `DELETE /alpha/v1/super-admin/runners/{runner_id}`. Its connections are closed and its certificate is refused from then on |
+| Change the location or the slots | Change them in the entry. The open connections are closed, and the runner connects again with the new values |
+| The state folder was lost | Empty the token file, or give a new one, and run `--new-runner-token` again; put the new line into the entry and restart the runner. The certificate of the old state folder keeps working until the runner is removed |
+| Take a runner out for a while | Remove its entry. The runner is revoked and its connections are closed, but it keeps its certificate: put the same entry back (same name and tenant) and it connects again by itself |
+| Revoke a runner for good | Remove its entry, or `DELETE /alpha/v1/super-admin/runners/{runner_id}`, which also forgets its certificate and its token at once. Its connections are closed. After the `DELETE` it comes back only with a new token in its entry |
+| Move a runner to another tenant | Not possible: the key of a runner never passes from one tenant to another. Declare it under a new name, with a new token, and empty its state folder |
 | A run is going when the runner stops | The run is killed, and the server stores it as failed with the code `runner_lost` |
+
+A runner whose tenant does not exist (not yet, or renamed) is not accepted: it waits, and enrols
+or connects again once a tenant with that name exists. A name that the registry already has for
+another tenant is not accepted, and the log says so.

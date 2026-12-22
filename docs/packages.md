@@ -81,8 +81,8 @@ and the runner installs only files that have one of them._
   that installation is part of the time of the run.
 
 A new list therefore reaches a runner that is connected only with its first run. To have it
-installed before, connect the runner again: restart it, or change it with
-`PUT /alpha/v1/super-admin/runners/{runner_id}`, which closes its connections.
+installed before, connect the runner again: restart it, or change its location or its slots in
+`runners.json` of the server, which closes its connections.
 
 ## What you need
 

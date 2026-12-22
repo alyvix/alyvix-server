@@ -11,11 +11,11 @@ SPDX-License-Identifier: AGPL-3.0-or-later
 | --- | --- | --- | --- |
 | **Export of the secrets** | A file that you make with `--export-secrets` | The only way to bring the secrets to another machine | Encrypted with your passphrase. Keep the file and the passphrase apart |
 | Database | PostgreSQL, database `alyvix_server` | Configuration, measures, runs, log | `pg_dump`, as for any database. It holds no secret, but it holds measures and screenshots |
-| Configuration folder | `C:\ProgramData\Alyvix` or `/etc/alyvix`, volume `alyvix-config` | `config.json`, `mapping.json`, token key, web certificates, `server_id` (Linux) | |
+| Configuration folder | `C:\ProgramData\Alyvix` or `/etc/alyvix`, volume `alyvix-config` | `config.json`, `mapping.json`, `runners.json`, token key, web certificates, `server_id` (Linux) | `runners.json` holds only the SHA-256 of the tokens of the runners |
 | State folder | `C:\ProgramData\Alyvix` or `/var/lib/alyvix`, volume `alyvix-state` | The store, the license, the local key, the internal authority | On Linux it holds the raw master key: protect the backup like the secrets themselves |
 | Server id (Windows) | Registry `HKLM\Software\Alyvix\server_id` | The license is bound to it | `reg export HKLM\Software\Alyvix alyvix.reg` |
 | Test case folders | `<test_case_path>/tenants` | The `.alyvix` files of the Alyvix 4 test cases | |
-| State of each runner | `state_dir`, volume of the runner | Its key and certificate, and its packages | Optional: a runner can enrol again with a new token |
+| State of each runner | `state_dir`, volume of the runner | Its key and certificate, and its packages | Optional: a runner can enrol again with a new token and its new line in `runners.json` |
 | PostgreSQL TLS files | `root.crt`, `server.crt`, `server.key` | The database connection | Or make new ones with `--db-tls-init` |
 
 On Windows the master key is bound to the machine (DPAPI): a copy of the `secrets` folder works only
@@ -56,7 +56,7 @@ flowchart TD
     license{"Same full name, server_id and local key?"}
     keep["The license stays valid"]
     newlic["Ask for a new license"]
-    runners["Runners: give them the new ca.crt and a new token"]
+    runners["Runners: give them the new ca.crt and a new token,<br/>and its line in runners.json"]
     lost -->|"step 1"| install -->|"step 2"| db -->|"step 3"| export
     export -->|"yes"| import -->|"step 4"| license
     export -->|"no"| again -->|"step 4"| license
@@ -77,10 +77,16 @@ alyvix-server --import-secrets /safe/place/alyvix-secrets.export
 - Restore `server_id` (the file on Linux, the registry value on Windows), and `certs/local/` and
   `license/` of the state folder, before the first start, to keep the license on a machine with
   the same full name (or import the license file again with `--import-license`).
+- Put `runners.json` back in the configuration folder (or write it again), before the first
+  start: a runner that it does not declare is revoked at that start.
 - The new machine makes a new internal authority. For each runner: copy the new
-  `certs/internal/ca.crt` to it, make a new enrolment token
-  (`POST /alpha/v1/super-admin/runners/{runner_id}/enrolment-token`), write it into its token
-  file, delete its `identity.json` in `state_dir`, and restart it.
+  `certs/internal/ca.crt` to it, empty its token file and run
+  `alyvix-server --new-runner-token <token file>` there, put the line that it prints into the
+  entry of the runner in `runners.json` of the server, delete its `identity.json` in `state_dir`,
+  and restart it (see [Add a runner](Add-a-runner#change-renew-remove)). With Compose,
+  `start.sh` makes the token and the entry again once the token file is empty; with Kubernetes,
+  delete the token Secret of the runner and upgrade the release. In both cases `identity.json`
+  in the volume of the runner must go too.
 - The agents register again by themselves when their desktop opens.
 
 ## A new master key

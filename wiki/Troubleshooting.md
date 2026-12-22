@@ -78,7 +78,13 @@ time of the search, and `server.access_log` to `true` to see every request of th
 | Symptom or message | What to do |
 | --- | --- |
 | `--install-runner-service` says `... can be changed by ...` | Let only the Administrators own and change `runner.json`, the authority file, `runtime_home` and `browsers` |
-| The runner is not `enrolled` | The token works once and for one hour: make a new one, write it into the token file, restart the runner. Check the address in `orchestrator` and the firewall of port 7444 |
+| The runner is not in `GET /alpha/v1/super-admin/runners` | `runners.json` does not declare it, its tenant does not exist (the log of the orchestrator says `waits for a tenant named ...`), or the file is not valid (the log names the entry and what is wrong). The server reads the file every 15 seconds |
+| The runner is not `enrolled` | Check the address in `orchestrator` and the firewall of port 7444, then the log of the runner (below) |
+| `The runner cannot enrol yet: ...` in the log of the runner | It waits by itself: its tenant does not exist yet, or the server has not read a valid `runners.json` yet. Create the tenant, or correct the file |
+| `the orchestrator refused the enrolment (enrolment_refused): The token is not declared in runners.json ...` | The SHA-256 of the token in the token file is not in `runners.json`, or the server has not read it yet: put the line of `--new-runner-token` into the entry of the runner. The service starts the runner again by itself |
+| `the orchestrator refused the enrolment (enrolment_refused): The token was used before, or the runner is revoked ...` | The token works once, and the runner has no certificate any more (lost state folder), or it was revoked with `DELETE`: empty the token file, run `alyvix-server --new-runner-token` again, put the new line into `runners.json`, restart the runner |
+| `... is declared for the tenant ..., but the registry has a runner with this name for another tenant` in the log of the orchestrator | A runner never passes from one tenant to another: give the entry a new name and a new token |
+| `... is not in runners.json, and is revoked` in the log of the orchestrator | Its entry was removed or renamed. Put it back with the same name and tenant: the runner comes back with its certificate |
 | `This server speaks version N of the runner protocol.` | Give the runner and the server the same version |
 | `browser_sandbox` is `false` | In a container: start it with `runner-seccomp.json`. On a host: check that unprivileged user namespaces are allowed (on Ubuntu, AppArmor may restrict them) |
 | `browser_sandbox` is `null`, or `The browser of the test cases does not start on this runner` | The runtime or its browsers are missing, or `browsers` points to another folder: `alyvix browsers install` |
@@ -110,7 +116,7 @@ time of the search, and `server.access_log` to `true` to see every request of th
 | `alyvix-server --rdp-sessions` | The desktop sessions as the orchestrator sees them |
 | `alyvix-server --client-rdp ... --show` | One RDP connection with a window: what the keeper does, but visible |
 | `GET /alpha/v1/server` | Version, what the machine can do and why not, slots, waiting runs |
-| `GET /alpha/v1/super-admin/runners` | Each runner: enrolled, connections, runtime, browser sandbox, certificate |
+| `GET /alpha/v1/super-admin/runners` | Each runner of the registry, revoked ones too: enrolled, connections, runtime, browser sandbox, certificate |
 | `GET /v6/super-admin/license_status` | The license |
 | `tools/verify/verify_windows.ps1` | On a test machine: the Windows features that the server relies on (service accounts, socket owners, DPAPI, RDP, the Python of the agents). It creates temporary users and services and removes them at the end |
 | `tools/verify/verify_linux.sh` | The same on Linux (POSIX ACLs, `/proc`, the web server unit, `hidepid`, `xrdp.ini`). Run as root |

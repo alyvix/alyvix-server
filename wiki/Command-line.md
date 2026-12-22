@@ -44,6 +44,7 @@ The options with two words that earlier versions had also take an underscore, as
 | `--uninstall-service` | admin (Windows) | Windows: removes the two services and the logon tasks of the agents (`alyvix_client_*`); the configuration and the data stay. Linux: prints the `systemctl disable` command |
 | `--install-runner-service` | admin (Windows) | Windows: checks `runner.json`, protects the folders of the runner, installs `AlyvixRunner` (not started). See [Add a runner](Add-a-runner#step-4a-the-runner-as-a-windows-service). Linux: prints the `systemctl` command |
 | `--uninstall-runner-service` | admin (Windows) | Windows: stops and removes `AlyvixRunner`, keeps its folders |
+| `--new-runner-token FILE` | anyone who can write `FILE`; on Linux run it as the runner account | Writes a new enrolment token (32 random bytes in hexadecimal) into `FILE`, a new file or an empty one; on Linux the file gets mode `0600`, on Windows the permissions of its folder. Refuses a file that is not empty, since it may hold the token of a runner. Prints the line `"token_sha256": "..."` for the entry of the runner in `runners.json` on the server, never the token. See [Add a runner](Add-a-runner#step-2-declare-the-runner-in-runnersjson) |
 | `--fix-permissions` | admin | Applies the permissions of every file and folder now (see [Security](Security#files-and-permissions)). The tenant folders follow at the next start of the orchestrator |
 
 ## License
