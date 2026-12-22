@@ -70,8 +70,13 @@ pub use unix_impl::{agent_account, current_process_is_admin, web_server_account}
 
 /// The account exists, but no agent may use it.
 #[derive(Debug, thiserror::Error)]
-#[error("it is not the account of a user, it is an account of the system, or its name holds a slash: an agent cannot use it")]
-pub struct NotForAgents;
+pub enum NotForAgents {
+    #[error("it is not the account of a user, it is an account of the system, or its name holds a slash: an agent cannot use it")]
+    NotAUser,
+    #[cfg(windows)]
+    #[error("it is an administrator or a backup operator of this machine, so its test cases could read what only the system may read: use the account of a standard user, or set \"allow_administrators\" to true in the section \"agents\" of config.json")]
+    Administrator,
+}
 
 /// The domain and the name of an account are two values. A name with a slash in it would be
 /// a second way to name the account of another row, and on Windows a logon task in a folder
@@ -85,6 +90,7 @@ mod windows_impl {
     use anyhow::{Context, Result, bail};
     use sha1::{Digest, Sha1};
     use windows::Win32::Foundation::ERROR_INSUFFICIENT_BUFFER;
+    use windows::Win32::NetworkManagement::NetManagement::{LG_INCLUDE_INDIRECT, LOCALGROUP_USERS_INFO_0, MAX_PREFERRED_LENGTH, NERR_Success, NetApiBufferFree, NetUserGetLocalGroups};
     use windows::Win32::Security::{CheckTokenMembership, LookupAccountNameW, PSID, SID_NAME_USE, SidTypeUser};
     use windows::core::{HSTRING, PCWSTR, PWSTR};
 
@@ -92,22 +98,74 @@ mod windows_impl {
     use crate::platform::ownership::{self, ADMINISTRATORS_SID, OwnedSid, sid_to_string};
 
     pub const USERS_SID: &str = "S-1-5-32-545";
+    /// The groups of the machine whose members can read every file: Administrators and Backup
+    /// Operators.
+    const POWERFUL_GROUPS: [&str; 2] = [ADMINISTRATORS_SID, "S-1-5-32-551"];
 
     /// The account of an agent: a user of this machine or of its domain.
     ///
     /// The account of an agent is let into the folder of its tenant and is sent the key of its
     /// test cases. A group would let in every member, and a service of the system must get
     /// neither: the web server is one, and it can write the row of an agent.
-    pub fn agent_account(domain: &str, username: &str) -> Result<AccountId> {
+    ///
+    /// A test case runs as the account of its agent. An administrator or a backup operator of
+    /// the machine can read the secrets of every tenant, so such an account is refused unless
+    /// `allow_administrators` (`agents.allow_administrators` of `config.json`) is set.
+    pub fn agent_account(domain: &str, username: &str, allow_administrators: bool) -> Result<AccountId> {
         // A SID in place of a name is not looked up, and would be the user of a logon task.
         if !plain_names(domain, username) || OwnedSid::parse(username).is_ok() {
-            bail!(NotForAgents);
+            bail!(NotForAgents::NotAUser);
         }
         let (account, kind) = lookup_account(domain, username)?;
         if kind != SidTypeUser {
-            bail!(NotForAgents);
+            bail!(NotForAgents::NotAUser);
+        }
+        if !allow_administrators && in_powerful_group(&account)? {
+            bail!(NotForAgents::Administrator);
         }
         Ok(account)
+    }
+
+    /// The answer of `NetUserGetLocalGroups`, freed when it goes out of scope.
+    struct GroupList(*mut u8);
+
+    impl Drop for GroupList {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: the buffer was allocated by NetUserGetLocalGroups and is freed once.
+                unsafe { NetApiBufferFree(Some(self.0.cast_const().cast())) };
+            }
+        }
+    }
+
+    /// Whether the account is a member of one of `POWERFUL_GROUPS`, by itself or through a
+    /// group of its domain. A domain account needs its domain controller.
+    fn in_powerful_group(account: &AccountId) -> Result<bool> {
+        // The name with its domain: a bare name is looked for among the accounts of this
+        // machine only.
+        let name = account_name(account);
+        let wide = HSTRING::from(name.as_str());
+        let mut list = GroupList(std::ptr::null_mut());
+        let (mut read, mut total) = (0u32, 0u32);
+        // SAFETY: the three pointers are valid for the call; the system allocates the buffer,
+        // which `list` frees.
+        let status = unsafe { NetUserGetLocalGroups(PCWSTR::null(), &wide, 0, LG_INCLUDE_INDIRECT, &raw mut list.0, MAX_PREFERRED_LENGTH, &raw mut read, &raw mut total) };
+        if status != NERR_Success {
+            bail!("the groups of the account {name} cannot be read (error {status})");
+        }
+        if list.0.is_null() {
+            return Ok(false);
+        }
+        // SAFETY: on success the buffer holds `read` entries of level 0, each one pointer wide.
+        let groups = unsafe { std::slice::from_raw_parts(list.0.cast::<LOCALGROUP_USERS_INFO_0>(), read as usize) };
+        for group in groups {
+            // SAFETY: the name of a group is a string with a final zero inside the buffer.
+            let group = unsafe { group.lgrui0_name.to_string() }.with_context(|| format!("a group of the account {name} has a name that is not text"))?;
+            if lookup_account("", &group).is_ok_and(|(sid, _)| POWERFUL_GROUPS.contains(&sid.0.as_str())) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// `domain\username` (or `username`) to its SID and to what it names (a user, a group, ...).
@@ -201,7 +259,7 @@ mod windows_impl {
 
     #[cfg(test)]
     mod tests {
-        use super::{AccountId, NotForAgents, USERS_SID, account_name, agent_account, runner_service_account, virtual_account_sid};
+        use super::{AccountId, NotForAgents, USERS_SID, account_name, agent_account, current_process_is_admin, runner_service_account, virtual_account_sid};
         use crate::platform::ownership::{SYSTEM_SID, TRUSTED_INSTALLER_SID};
 
         #[test]
@@ -210,13 +268,25 @@ mod windows_impl {
             for sid in [SYSTEM_SID, TRUSTED_INSTALLER_SID, USERS_SID] {
                 let name = account_name(&AccountId(sid.to_owned()));
                 let (domain, username) = name.split_once('\\').unwrap_or(("", &name));
-                assert!(agent_account(domain, username).unwrap_err().is::<NotForAgents>(), "{name}");
+                assert!(agent_account(domain, username, true).unwrap_err().is::<NotForAgents>(), "{name}");
             }
             // The user who runs the tests, and the same user with the domain inside the name.
             let me = std::env::var("USERNAME").unwrap();
-            assert!(agent_account("", &me).unwrap().0.starts_with("S-1-5-21-"), "{me}");
-            assert!(agent_account("", &format!(".\\{me}")).unwrap_err().is::<NotForAgents>(), "{me}");
-            assert!(agent_account("", SYSTEM_SID).unwrap_err().is::<NotForAgents>());
+            assert!(agent_account("", &me, true).unwrap().0.starts_with("S-1-5-21-"), "{me}");
+            assert!(agent_account("", &format!(".\\{me}"), true).unwrap_err().is::<NotForAgents>(), "{me}");
+            assert!(agent_account("", SYSTEM_SID, true).unwrap_err().is::<NotForAgents>());
+        }
+
+        #[test]
+        fn an_administrator_is_the_account_of_an_agent_only_when_it_is_allowed() {
+            let me = std::env::var("USERNAME").unwrap();
+            match agent_account("", &me, false) {
+                // A standard user. A process with the rights of an administrator is never one.
+                Ok(account) => assert!(!current_process_is_admin() && account.0.starts_with("S-1-5-21-"), "{me}"),
+                // A member of the group, also when this process does not have its rights.
+                Err(refused) => assert!(matches!(refused.downcast_ref(), Some(NotForAgents::Administrator)), "{me}: {refused:#}"),
+            }
+            assert!(agent_account("", &me, true).is_ok(), "{me}");
         }
 
         #[test]
@@ -255,16 +325,17 @@ mod unix_impl {
     ///
     /// The account of an agent is let into the folder of its tenant and is sent the key of its
     /// test cases, which then run as that account. The web server must get neither, and it can
-    /// write the row of an agent.
-    pub fn agent_account(domain: &str, username: &str) -> Result<AccountId> {
+    /// write the row of an agent. `allow_administrators` is a setting of Windows: here root is
+    /// never accepted.
+    pub fn agent_account(domain: &str, username: &str, _allow_administrators: bool) -> Result<AccountId> {
         // xrdp reads a domain that starts with `_` as the address of another machine to connect
         // the session to, and would send the password of the account there.
         if !plain_names(domain, username) || domain.starts_with('_') {
-            anyhow::bail!(NotForAgents);
+            anyhow::bail!(NotForAgents::NotAUser);
         }
         let account = resolve_account(domain, username)?;
         if account.0 < FIRST_USER_ID || web_server_account().is_ok_and(|web| web == account) {
-            anyhow::bail!(NotForAgents);
+            anyhow::bail!(NotForAgents::NotAUser);
         }
         Ok(account)
     }
@@ -307,7 +378,7 @@ mod unix_impl {
         #[test]
         fn an_account_of_the_system_is_not_the_account_of_an_agent() {
             for (domain, name) in [("", "root"), ("", "daemon"), ("", "a/root"), ("_192.0.2.1", "root")] {
-                assert!(agent_account(domain, name).unwrap_err().is::<NotForAgents>(), "{domain} {name}");
+                assert!(agent_account(domain, name, false).unwrap_err().is::<NotForAgents>(), "{domain} {name}");
             }
         }
     }

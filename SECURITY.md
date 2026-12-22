@@ -370,6 +370,14 @@ other's certificate.*
   starts with `_` (xrdp would read it as the address of another machine and send the password
   there). Such a row gets no tenant folder, no key, no logon entry, no desktop and no request
   on the internal endpoint, and the API refuses to create it.
+- **On Windows the account of an agent is not an administrator.** A test case runs as the
+  account of its agent, and a member of the Administrators or of the Backup Operators of the
+  machine can read the secrets store, so it could read the secrets of every tenant. Such an
+  account, by itself or through a group of its domain, is refused like the rows above. An
+  administrator of the machine who accepts this can allow it with
+  `agents.allow_administrators` in `config.json`, which only the administrators can write.
+  The groups of a domain account are asked to its domain controller: while it does not
+  answer, an account that was accepted before stays accepted, and a new one waits.
 - **What an agent answers** is read up to 1 MiB (64 MiB for a screenshot): an agent runs the
   test cases of a tenant and is treated as a process that can be taken over.
 - **Proof of the account (Windows)**: the agent reads the file that the orchestrator names in its

@@ -3,8 +3,9 @@
 
 //! `domain\username` of the agents resolved to OS accounts (SID / uid), with a short cache: a
 //! domain lookup can take a while, and the same accounts are resolved by every agent request and
-//! every folder sync. An account that no agent may use (a group, a service, root) is not
-//! resolved: its row gets no tenant folder, no key and no request.
+//! every folder sync. An account that no agent may use (a group, a service, root, on Windows an
+//! administrator of the machine unless `config.json` allows it) is not resolved: its row gets no
+//! tenant folder, no key and no request.
 
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
@@ -26,17 +27,23 @@ enum Lookup {
     Refused,
 }
 
-#[derive(Default)]
 pub struct AccountCache {
     entries: std::sync::Mutex<HashMap<Key, (Lookup, Instant)>>,
+    /// `agents.allow_administrators` of `config.json`.
+    allow_administrators: bool,
 }
 
 impl AccountCache {
-    fn cached(&self, key: &Key) -> Option<Lookup> {
+    pub fn new(allow_administrators: bool) -> Self {
+        Self { entries: std::sync::Mutex::default(), allow_administrators }
+    }
+
+    /// The last answer for the account, and whether it is still fresh.
+    fn stored(&self, key: &Key) -> Option<(Lookup, bool)> {
         let entries = self.entries.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let (lookup, stored) = entries.get(key)?;
         let ttl = if matches!(lookup, Lookup::Found(_)) { FOUND_TTL } else { MISSING_TTL };
-        (stored.elapsed() < ttl).then(|| lookup.clone())
+        Some((lookup.clone(), stored.elapsed() < ttl))
     }
 
     /// The account of an agent, `None` when the OS does not know it or no agent may use it.
@@ -56,11 +63,13 @@ impl AccountCache {
 
     async fn lookup(&self, domain: &str, username: &str) -> Lookup {
         let key = (domain.to_lowercase(), username.to_lowercase());
-        if let Some(lookup) = self.cached(&key) {
-            return lookup;
-        }
-        let (lookup_domain, lookup_user) = (domain.to_owned(), username.to_owned());
-        let resolved = match tokio::task::spawn_blocking(move || identity::agent_account(&lookup_domain, &lookup_user)).await {
+        let previous = match self.stored(&key) {
+            Some((lookup, true)) => return lookup,
+            Some((lookup, false)) => Some(lookup),
+            None => None,
+        };
+        let (lookup_domain, lookup_user, allow_administrators) = (domain.to_owned(), username.to_owned(), self.allow_administrators);
+        let resolved = match tokio::task::spawn_blocking(move || identity::agent_account(&lookup_domain, &lookup_user, allow_administrators)).await {
             Ok(Ok(account)) => Lookup::Found(account),
             Ok(Err(err)) => {
                 tracing::error!(domain, username, class_name = "AccountCache", "Unable to resolve the agent account: {err:#}");
@@ -70,6 +79,12 @@ impl AccountCache {
                 tracing::error!("Account lookup task failed: {err}");
                 Lookup::Unknown
             }
+        };
+        // A domain controller that is away for a while takes nothing from an account that it
+        // answered for before.
+        let resolved = match (resolved, previous) {
+            (Lookup::Unknown, Some(found @ Lookup::Found(_))) => found,
+            (resolved, _) => resolved,
         };
         self.entries
             .lock()

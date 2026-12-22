@@ -93,7 +93,9 @@ What you must provide:
 
 - **Windows:** Remote Desktop enabled, listening on the loopback addresses (the default). Each
   agent account must be allowed to log on through
-  Remote Desktop (for example as a member of "Remote Desktop Users"). The machine must accept one
+  Remote Desktop (for example as a member of "Remote Desktop Users"), and must be a standard
+  user: an account of the Administrators or of the Backup Operators is refused (see
+  `allow_administrators` in [Configuration](Configuration#agents)). The machine must accept one
   session at the same time for each agent: on Windows Server more than two sessions need the
   Remote Desktop Session Host role and its client access licenses from Microsoft. The server does
   not set any of this up.

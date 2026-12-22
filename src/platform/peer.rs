@@ -425,9 +425,9 @@ mod own_process_tests {
         // The same account under its name, as the row of an agent gives it: this is how the
         // worker knows that an agent listens on the port that was registered for it.
         #[cfg(windows)]
-        let named = identity::agent_account(&std::env::var("USERDOMAIN").unwrap(), &std::env::var("USERNAME").unwrap());
+        let named = identity::agent_account(&std::env::var("USERDOMAIN").unwrap(), &std::env::var("USERNAME").unwrap(), true);
         #[cfg(unix)]
-        let named = identity::agent_account("", &identity::account_name(&peer.account));
+        let named = identity::agent_account("", &identity::account_name(&peer.account), true);
         // Root is the account of no agent.
         if cfg!(windows) || !peer.is_admin {
             assert_eq!(named.unwrap(), peer.account);

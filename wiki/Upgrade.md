@@ -13,6 +13,13 @@ runner and its server must speak the same version of the runner protocol, so upg
 Before you start, back up the database and the state folder (see
 [Backup and restore](Backup-and-restore)).
 
+**Windows: check the accounts of the agents first.** From this version an account that is a
+member of the Administrators or of the Backup Operators of the machine gets no desktop and no
+test case, because its test cases could read the secrets of every tenant. Take the agent
+accounts out of those groups before the upgrade (they need only "Remote Desktop Users"), or,
+if the test cases need an administrator, add `"allow_administrators": true` to the section
+`agents` of `config.json` (see [Configuration](Configuration#agents)).
+
 **Windows, with the installer:** open the `.msi` of the new version (or run it without pages:
 `msiexec /i alyvix-server-<version>-x64.msi /qn`). It stops the services, replaces the files and
 starts the services again; a runner service on the same machine is stopped and started with them.

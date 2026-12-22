@@ -69,7 +69,7 @@ pub async fn create_session(
     State(state): State<AppState>,
     CreateJson(payload): CreateJson<SessionCreate>,
 ) -> AppResult<Json<SuccessId>> {
-    let session_id = service::create(&state.db, &state.orchestrator, &tenant, payload).await?;
+    let session_id = service::create(&state.db, &state.orchestrator, &tenant, payload, state.settings.agents.allow_administrators).await?;
     Ok(Json(SuccessId::new(session_id)))
 }
 

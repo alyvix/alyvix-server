@@ -70,8 +70,9 @@ When a settings PUT changes one of the three retention periods, the orchestrator
 `/v6/{tenant_name}/sessions`. List, read, create (admin), update, delete (admin), screenshot.
 
 The create answers 422 when the account exists and is not the account of a user (a group, a
-service of the system, root): the orchestrator never serves such an account. An account that
-the system does not know yet is accepted.
+service of the system, root), and on Windows when it is an administrator or a backup operator
+of the machine and `agents.allow_administrators` of `config.json` is not set: the orchestrator
+never serves such an account. An account that the system does not know yet is accepted.
 
 The update can change session fields, the list of enabled test cases (`test_case_list`), and `control`. Domain, username, and tenant cannot be changed. The password only when the caller is an admin. Control details: [scheduler](scheduler.md#the-four-control-values).
 

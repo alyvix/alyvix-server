@@ -119,20 +119,29 @@ pub async fn create(
     orchestrator: &OrchestratorClient,
     tenant: &tenants::Model,
     payload: SessionCreate,
+    allow_administrators: bool,
 ) -> AppResult<i32> {
     // The orchestrator never serves such an account: the session would stay disconnected
-    // without a word. An account that the system does not know yet is accepted.
+    // without a word. An account that the system does not know yet, or cannot tell about now,
+    // is accepted.
     if let Some(username) = payload.username.clone() {
         let (domain, name) = (payload.domain.clone().unwrap_or_default(), username.clone());
-        let refused = tokio::task::spawn_blocking(move || identity::agent_account(&domain, &name).is_err_and(|err| err.is::<NotForAgents>()));
-        if refused.await.unwrap_or(false) {
-            return Err(AppError::unprocessable(vec![ValidationDetail::new(
-                "value_error",
-                vec![json!("body"), json!("username")],
-                "This account cannot be used for a session: it must be the account of a user (not a group, a service or the system), \
-                 and its domain and its user name must be two plain names, the domain in its own field",
-                json!(username),
-            )]));
+        let refusal = tokio::task::spawn_blocking(move || identity::agent_account(&domain, &name, allow_administrators).err().and_then(|err| err.downcast::<NotForAgents>().ok()));
+        if let Ok(Some(refusal)) = refusal.await {
+            let message = match refusal {
+                NotForAgents::NotAUser => {
+                    "This account cannot be used for a session: it must be the account of a user (not a group, a service or the system), \
+                     and its domain and its user name must be two plain names, the domain in its own field"
+                }
+                #[cfg(windows)]
+                NotForAgents::Administrator => {
+                    "This account cannot be used for a session: it is an administrator or a backup operator of the machine of the server, \
+                     so its test cases could read what only the system may read. Use the account of a standard user that may log on \
+                     through Remote Desktop. An administrator of the machine can allow such accounts with \"allow_administrators\" \
+                     in the section \"agents\" of config.json"
+                }
+            };
+            return Err(AppError::unprocessable(vec![ValidationDetail::new("value_error", vec![json!("body"), json!("username")], message, json!(username))]));
         }
     }
     let row = agents::ActiveModel {

@@ -396,7 +396,7 @@ pub async fn run(overrides: Overrides, on_ready: Option<Box<dyn FnOnce() + Send>
         uploads: std::sync::Mutex::default(),
         #[cfg(windows)]
         proofs,
-        accounts: Arc::new(AccountCache::default()),
+        accounts: Arc::new(AccountCache::new(settings.agents.allow_administrators)),
         folders: Arc::clone(&folders),
         license: Arc::clone(&license),
         supervisor: SupervisorHandle::new(),

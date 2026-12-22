@@ -69,6 +69,11 @@ pub struct AgentsConfig {
     pub rdp_disconnection_check_period: u64,
     #[serde(default)]
     pub delay_start: u64,
+    /// Windows: an account that is an administrator or a backup operator of the machine may be
+    /// the account of an agent. Off by default: a test case of such an agent could read what
+    /// only the system may read.
+    #[serde(default)]
+    pub allow_administrators: bool,
 }
 
 fn seconds_or(value: u64, default: u64) -> Duration {

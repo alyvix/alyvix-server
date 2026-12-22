@@ -180,6 +180,7 @@ The name `sessions` of earlier versions is still read.
 | `rdp_disconnection_check_attempts` | `3` | How many checks say "disconnected" before the desktop is taken over again |
 | `rdp_disconnection_check_period` | `2` | Seconds between those checks |
 | `delay_start` | `3` | Seconds between the first connections of two desktops |
+| `allow_administrators` | `false` | Windows only. `true`: an account that is a member of the Administrators or of the Backup Operators of the machine can be the account of an agent. Leave it `false`: the test cases of such an agent could read the secrets of every tenant. Restart the services after a change |
 
 ### orchestrator
 
