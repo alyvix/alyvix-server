@@ -768,7 +768,7 @@ its hash; a test case whose code node asks for another package is refused when i
 one that imports the package of the list runs once on the runner, which installs it from that
 index. No public index is used. The documentation of Studio
 (`docs/desktop.md`, "The check with a real server") shows the steps. The job runs on a push to
-`main` or to a branch `ci/end-to-end...`, every night and on demand, and needs the license secret.
+`main` or to a branch `ci/end-to-end...`, and on demand, and needs the license secret.
 When it fails, the artifact `end-to-end-evidence` holds a picture of the window and of the screen
 at the failed step, the logs of the containers and the file of the collector.
 

@@ -54,9 +54,6 @@ on:
       studio_ref:
         description: The branch, tag or commit of Alyvix Studio for the job "End to end with Studio"
         default: main
-  schedule:
-    # Every night: Studio changes on its own repository too.
-    - cron: "17 2 * * *"
 
 permissions:
   contents: read
