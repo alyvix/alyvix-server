@@ -448,3 +448,56 @@ async fn parameters_secrets_files_and_packages_answer_over_http_and_no_secret_co
     assert_eq!(answer(create("allowed", "numpy==2.0.0\n")).await.0, StatusCode::CREATED);
     server.stop().await;
 }
+
+#[tokio::test]
+#[ignore = "needs ALYVIX_TEST_DATABASE_URL"]
+async fn only_an_administrator_sets_the_storage_quota_and_a_tenant_without_room_stores_nothing() {
+    let (_, provider_public) = signing_key("k1");
+    let server = Server::start(&serve(Provider::with(&[&provider_public])).await).await;
+    let db = &server.database.db;
+    // The report of the fixtures is older than the retention of a new database.
+    db.execute_raw(statement("UPDATE settings SET failed_retention_period = 1000000", [])).await.unwrap();
+    let (admin, editor) = (server.token("root", "admin", &[]), server.token("anna", "editor", &["ours"]));
+    let storage = format!("/alpha/v1/super-admin/tenants/{}/storage", server.ours);
+    let set = |token: &str, body: Value| answer(server.request(Method::PUT, &storage, Some(token)).json(&body));
+
+    // Only an administrator reads and sets the quota of a tenant.
+    assert_eq!(refused(server.get(&storage, &editor).await), (StatusCode::FORBIDDEN, "forbidden".to_owned()));
+    assert_eq!(refused(set(&editor, json!({"quota_mb": 1})).await), (StatusCode::FORBIDDEN, "forbidden".to_owned()));
+    assert_eq!(server.get(&storage, &admin).await, (StatusCode::OK, json!({"quota_mb": null, "effective_quota_mb": 51200, "used_bytes": 0})));
+    assert_eq!(refused(server.get("/alpha/v1/super-admin/tenants/2147483647/storage", &admin).await), (StatusCode::NOT_FOUND, "not_found".to_owned()));
+    for wrong in [json!({"quota_mb": -1}), json!({"quota_mb": 1_073_741_825_i64}), json!({"quota_mb": "1"}), json!({"limit": 1})] {
+        assert_eq!(refused(set(&admin, wrong).await), (StatusCode::UNPROCESSABLE_ENTITY, "invalid_request".to_owned()));
+    }
+
+    // The file of a new test case is counted.
+    let created = answer(server.request(Method::POST, "/alpha/v1/ours/testcases?name=portal_login", Some(&editor)).body(fixture("portal_login.alyvix"))).await;
+    assert_eq!(created.0, StatusCode::CREATED, "{}", created.1);
+    let used = server.get(&storage, &admin).await.1["used_bytes"].as_i64().unwrap();
+    assert!(used > 0 && Some(used) == created.1["head"]["size_bytes"].as_i64(), "{used}");
+    assert_eq!(set(&admin, json!({"quota_mb": 1})).await, (StatusCode::OK, json!({"quota_mb": 1, "effective_quota_mb": 1, "used_bytes": used})));
+
+    // The tenant uses 2 MiB of its 1 MiB: a new test case, a revision, a file and a run are refused.
+    db.execute_raw(statement("UPDATE tenants SET storage_used_bytes = 2097152 WHERE id = $1", [server.ours.into()])).await.unwrap();
+    let (testcase, head) = (created.1["id"].as_str().unwrap(), created.1["head"]["content_sha256"].as_str().unwrap());
+    let writes = [
+        server.request(Method::POST, "/alpha/v1/ours/testcases?name=copy", Some(&editor)).body(fixture("portal_login.alyvix")),
+        server.request(Method::PUT, &format!("/alpha/v1/ours/testcases/{testcase}/head"), Some(&editor)).header(header::IF_MATCH, head).body(fixture("portal_login.alyvix")),
+        server.request(Method::PUT, "/alpha/v1/ours/files/data?file_name=data.csv", Some(&editor)).body("x"),
+        server.request(Method::POST, "/alpha/v1/ours/runs", Some(&editor)).body(report_file(Uuid::new_v4())),
+    ];
+    for write in writes {
+        let (status, error) = answer(write).await;
+        assert_eq!(refused((status, error.clone())), (StatusCode::UNPROCESSABLE_ENTITY, "storage_full".to_owned()));
+        let message = error["message"].as_str().unwrap();
+        assert!(message.contains("(2 of 1 MiB)") && message.contains("an administrator of the server can raise the storage quota"), "{message}");
+    }
+
+    // Without a limit the run is stored; with the default of the server again, the tenant has room.
+    assert_eq!(set(&admin, json!({"quota_mb": 0})).await.1["effective_quota_mb"], 0);
+    assert_eq!(answer(server.request(Method::POST, "/alpha/v1/ours/runs", Some(&editor)).body(report_file(Uuid::new_v4()))).await.0, StatusCode::CREATED);
+    let (status, back) = set(&admin, json!({"quota_mb": null})).await;
+    assert_eq!((status, &back["quota_mb"], &back["effective_quota_mb"]), (StatusCode::OK, &Value::Null, &json!(51200)));
+    assert!(back["used_bytes"].as_i64().unwrap() > 2_097_152, "{back}");
+    server.stop().await;
+}

@@ -7,6 +7,7 @@ pub mod alpha;
 mod m0001_baseline;
 mod m0002_agents;
 mod m0003_drop_secret_columns;
+mod m0004_tenant_storage;
 
 pub struct Migrator;
 
@@ -17,6 +18,7 @@ impl MigratorTrait for Migrator {
             Box::new(m0001_baseline::Migration),
             Box::new(m0002_agents::Migration),
             Box::new(m0003_drop_secret_columns::Migration),
+            Box::new(m0004_tenant_storage::Migration),
         ]
     }
 }

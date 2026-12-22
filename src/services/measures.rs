@@ -13,6 +13,7 @@ use crate::entities::{tenants, testcases, timeperiods};
 use crate::error::{AppError, AppResult};
 use crate::integrations::timeperiods::{TimeperiodVerdict, evaluate_now};
 use crate::repositories;
+use crate::repositories::storage;
 use crate::schemas::catalog::{Measures, RunsPage};
 
 const MEASURES_DATE_FORMAT: &str = "%Y%m%d%H%M%S";
@@ -28,10 +29,15 @@ fn timestamp_ns(value: Option<&str>, default: i64) -> i64 {
         .unwrap_or(default)
 }
 
-/// Store the measures; return `false` when they are discarded (outside of the timeperiod).
+/// Store the measures and count their pictures in the storage of `tenant_id`; return `false`
+/// when they are discarded (outside of the timeperiod). A tenant without room under its storage
+/// quota (`default_quota_mb` when it has none of its own) keeps its measures, which do not count,
+/// and loses only their pictures.
 pub async fn ingest(
     db: &DatabaseConnection,
     testcase_id: i32,
+    tenant_id: Option<i32>,
+    default_quota_mb: u32,
     performances: &[Map<String, Value>],
 ) -> AppResult<bool> {
     let timeperiod = match testcases::Entity::find_by_id(testcase_id).one(db).await? {
@@ -62,10 +68,20 @@ pub async fn ingest(
     if performances.is_empty() {
         return Ok(true);
     }
-    let rows = performances.iter().map(performances::coerce_row).collect();
+    let mut rows: Vec<performances::Row> = performances.iter().map(performances::coerce_row).collect();
+    if let Some(tenant_id) = tenant_id
+        && let Err(full) = storage::room(db, tenant_id, default_quota_mb).await?
+    {
+        rows.iter_mut().for_each(performances::drop_pictures);
+        crate::services::storage::pictures_dropped(tenant_id, full);
+    }
+    let picture_bytes = rows.iter().map(performances::picture_bytes).sum();
     let transaction = db.begin().await?;
     performances::ensure_table(&transaction, testcase_id).await?;
     performances::insert_rows(&transaction, testcase_id, rows).await?;
+    if let Some(tenant_id) = tenant_id {
+        storage::add(&transaction, tenant_id, picture_bytes).await?;
+    }
     transaction.commit().await?;
     Ok(true)
 }

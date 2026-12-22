@@ -118,7 +118,8 @@ One run, in a transaction:
 
 1. Deletes from `log` the rows whose `date` is older than `log_retention_period` hours.
 2. For each `performances_<id>`: deletes successful runs (`test_case_exit = 'true'`) older than `successful_retention_period` hours, and failed runs older than `failed_retention_period` hours. The unit of deletion is the whole `test_case_execution_code`: when the newest still-expired row belongs to a run, that entire run is deleted, including newer rows of the same code.
-3. After the commit, on a blocking thread, deletes log files named `YYYYMMDD_AlyvixService.log` or `YYYYMMDDHHMMSS_AlyvixService.log` whose date is within the cutoff. The current day's file does not match a past date, so it stays.
-4. Only when called with `vacuum = true` (a retention change): `VACUUM (FULL, ANALYZE)` outside the transaction.
+3. After the commit, the storage quota of the tenants (`src/services/storage.rs: pass`, see [Storage quota of a tenant](alpha.md#storage-quota-of-a-tenant)): counts again what each tenant stores into `tenants.storage_used_bytes`, and removes the oldest runs of a tenant above 90 % of its quota, of the new test cases and of the measures. It logs its own failure and never stops the steps below.
+4. On a blocking thread, deletes log files named `YYYYMMDD_AlyvixService.log` or `YYYYMMDDHHMMSS_AlyvixService.log` whose date is within the cutoff. The current day's file does not match a past date, so it stays.
+5. Only when called with `vacuum = true` (a retention change): `VACUUM (FULL, ANALYZE)` outside the transaction.
 
 Retention values are integer hours, on the `settings` row.

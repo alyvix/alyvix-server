@@ -11,7 +11,7 @@
 
 use chrono::{DateTime, Duration, Utc};
 use futures_util::future::BoxFuture;
-use sea_orm::{ColumnTrait, ConnectionTrait, DatabaseConnection, DatabaseTransaction, DbErr, EntityTrait, QueryFilter, TransactionTrait};
+use sea_orm::{ColumnTrait, ConnectionTrait, DatabaseConnection, DatabaseTransaction, DbErr, EntityTrait, QueryFilter, TransactionTrait, Value};
 
 use crate::alpha::entities::edit_leases;
 use crate::alpha::ingest::within_retention;
@@ -36,6 +36,11 @@ const BATCH_LIMITS: &str = "SET LOCAL lock_timeout = '5s'; SET LOCAL statement_t
 const EXPIRED_RUNS: &str = "DELETE FROM alpha.runs WHERE (id, started_at) IN ( \
      SELECT id, started_at FROM alpha.runs \
      WHERE (exit <> 'failed' AND started_at < $1) OR (exit = 'failed' AND started_at < $2) LIMIT $3)";
+
+/// The runs of the tenant `$1` that started before `$2`, at most `$3`, that one statement deletes
+/// to make room under the storage quota of the tenant.
+const RUNS_OF_TENANT_BEFORE: &str = "DELETE FROM alpha.runs WHERE (id, started_at) IN ( \
+     SELECT id, started_at FROM alpha.runs WHERE tenant_id = $1 AND started_at < $2 LIMIT $3)";
 
 /// The pictures that one statement deletes: older than `$2`, below the id `$1`, the newest first,
 /// at most `$3`, that no screenshot of a run shows and that are not the base of another picture.
@@ -125,10 +130,30 @@ async fn drop_months(db: &DatabaseConnection, now: DateTime<Utc>, longer_hours: 
 /// transaction of its own; answers how many runs.
 async fn delete_runs(db: &DatabaseConnection, now: DateTime<Utc>, row: &settings::Model) -> Result<u64, DbErr> {
     let (successful, failed) = (cutoff(now, row.successful_retention_period), cutoff(now, row.failed_retention_period));
+    delete_batches(db, EXPIRED_RUNS, &[successful.into(), failed.into()]).await
+}
+
+/// Deletes the runs of the tenant that started before `before`, with everything of theirs but
+/// their pictures, which the next sweep takes; answers how many runs. This makes room under the
+/// storage quota of the tenant (`services::storage`).
+pub(crate) async fn delete_runs_before(db: &DatabaseConnection, tenant_id: i32, before: DateTime<Utc>) -> Result<u64, DbErr> {
+    delete_batches(db, RUNS_OF_TENANT_BEFORE, &[tenant_id.into(), before.into()]).await
+}
+
+/// When the oldest run of the tenant started.
+pub(crate) async fn oldest_run(db: &DatabaseConnection, tenant_id: i32) -> Result<Option<DateTime<Utc>>, DbErr> {
+    let row = db.query_one_raw(statement("SELECT min(started_at) FROM alpha.runs WHERE tenant_id = $1", [tenant_id.into()])).await?;
+    Ok(row.map(|row| row.try_get_by::<Option<DateTime<Utc>>, _>(0_usize)).transpose()?.flatten())
+}
+
+/// Deletes runs with `sql`, whose last parameter is the most runs of a batch after `values`, a
+/// batch at a time, each batch in a transaction of its own; answers how many runs.
+async fn delete_batches(db: &DatabaseConnection, sql: &str, values: &[Value]) -> Result<u64, DbErr> {
     let mut deleted = 0;
     loop {
         let transaction = bounded(db).await?;
-        let batch = transaction.execute_raw(statement(EXPIRED_RUNS, [successful.into(), failed.into(), i64::from(RUNS_PER_BATCH).into()])).await?.rows_affected();
+        let bound = values.iter().cloned().chain([i64::from(RUNS_PER_BATCH).into()]);
+        let batch = transaction.execute_raw(statement(sql, bound)).await?.rows_affected();
         transaction.commit().await?;
         deleted += batch;
         if batch < u64::from(RUNS_PER_BATCH) {
@@ -144,7 +169,7 @@ async fn delete_runs(db: &DatabaseConnection, now: DateTime<Utc>, row: &settings
 /// already is the one case left: the ingest takes a shared lock on it before it links it, and a
 /// locked picture is skipped. [`BLOB_MARGIN`] keeps the young pictures anyway, so a writer that
 /// stores a picture before its link, in another transaction, has that much time.
-async fn sweep_blobs(db: &DatabaseConnection, now: DateTime<Utc>) -> Result<u64, DbErr> {
+pub(crate) async fn sweep_blobs(db: &DatabaseConnection, now: DateTime<Utc>) -> Result<u64, DbErr> {
     let older_than = now - BLOB_MARGIN;
     let mut deleted = 0;
     // A round goes from the newest picture to the oldest. A delta frame is newer than its base, so

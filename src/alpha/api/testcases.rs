@@ -164,10 +164,11 @@ pub async fn list_testcases(scope: Tenant<Read>, ValidQuery(paging): ValidQuery<
         (status = 201, body = TestcaseInfo), (status = 401, body = ErrorBody), (status = 403, body = ErrorBody),
         (status = 409, description = "The name is taken (`name_taken`), or a test case has the identifier of the file (`testcase_exists`)", body = ErrorBody),
         (status = 413, body = ErrorBody),
-        (status = 422, description = "The name or the file is not valid, or its requirements.txt asks for packages that the allow list of the tenant does not have (`package_not_allowed`, `requirements_invalid`): the details name them", body = ErrorBody)
+        (status = 422, description = "The name or the file is not valid, or its requirements.txt asks for packages that the allow list of the tenant does not have (`package_not_allowed`, `requirements_invalid`): the details name them; or the tenant uses all of its storage quota (`storage_full`)", body = ErrorBody)
     )
 )]
 pub async fn create_testcase(scope: Tenant<Write>, ValidQuery(query): ValidQuery<TestcaseCreate>, State(state): State<AppState>, bytes: Bytes) -> ApiResult<(StatusCode, Json<TestcaseInfo>)> {
+    super::storage::room(&state, scope.tenant.id).await?;
     Ok((StatusCode::CREATED, Json(create(&state.db, scope.tenant.id, &query.name, bytes).await?)))
 }
 
@@ -260,11 +261,12 @@ pub async fn read_graph(scope: Tenant<Read>, ValidPath(path): ValidPath<Revision
         (status = 401, body = ErrorBody), (status = 403, body = ErrorBody), (status = 404, body = ErrorBody),
         (status = 412, description = "The head is not the revision of If-Match: someone else saved in the meantime (`head_changed`)", body = ErrorBody),
         (status = 413, body = ErrorBody),
-        (status = 422, description = "The file is not valid, of another test case, or its requirements.txt asks for packages that the allow list of the tenant does not have (`package_not_allowed`, `requirements_invalid`): the details name them", body = ErrorBody),
+        (status = 422, description = "The file is not valid, of another test case, or its requirements.txt asks for packages that the allow list of the tenant does not have (`package_not_allowed`, `requirements_invalid`): the details name them; or the tenant uses all of its storage quota (`storage_full`)", body = ErrorBody),
         (status = 428, description = "If-Match is missing or not a content hash", body = ErrorBody)
     )
 )]
 pub async fn save_head(scope: Tenant<Write>, ValidPath(path): ValidPath<TestcasePath>, State(state): State<AppState>, headers: HeaderMap, bytes: Bytes) -> ApiResult<Json<RevisionInfo>> {
+    super::storage::room(&state, scope.tenant.id).await?;
     Ok(Json(save(&state.db, scope.tenant.id, path.testcase_id, &headers, bytes).await?))
 }
 

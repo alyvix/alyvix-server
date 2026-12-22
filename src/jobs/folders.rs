@@ -334,7 +334,7 @@ mod tests {
     use super::*;
 
     fn tenant(id: i32, name: &str) -> tenants::Model {
-        tenants::Model { id, name: name.to_owned(), description: None, folder_name: None }
+        tenants::Model { id, name: name.to_owned(), description: None, folder_name: None, storage_quota_mb: None, storage_used_bytes: 0 }
     }
 
     #[test]

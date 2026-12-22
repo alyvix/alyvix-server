@@ -549,6 +549,17 @@ Every TLS configuration of the program uses an explicitly chosen crypto provider
   `/alpha/v1/{tenant_name}/files`) are stored in the database in clear, and so are in its dumps
   and backups. They are test data that a run gives to a page; no route gives their content back.
   A password or a key belongs in a secret of the tenant, which lives in the secrets store.
+- **A storage quota for each tenant**, so that one tenant cannot fill the disk of the database and
+  stop the server for every tenant: by default 50 GiB (`server.tenant_storage_quota_mb`), or the
+  quota that an administrator gives the tenant. It counts the test case files of the revisions,
+  the files of the tenant, the screenshots and artifacts of the runs and the screenshots of the
+  measures of Alyvix 4. A tenant at its quota stores nothing more that counts (its uploads are
+  refused, its runs are stored as failed without their report, the measures of its agents are
+  stored without their screenshots), and the
+  cleaner removes its oldest runs above 90 % (`docs/alpha.md`, "Storage quota of a tenant"). It
+  does not cover the tenant folders on disk, which the accounts of the agents write (the quota of
+  the file system is the tool there), nor the table `log`, which has no tenant and keeps its own
+  retention.
 - Only the orchestrator changes the schema; the web server waits until no migration is pending.
 - **Enabling TLS on PostgreSQL** is done by the installer or the admin. `alyvix-server --db-tls-init
   DIR` creates a private CA (`root.crt`) and a server certificate for `localhost`, `127.0.0.1` and
@@ -1084,6 +1095,9 @@ volume is protected and backed up like the master key it holds.
 - **Domain controller unreachable**: resolving a domain agent account needs the domain controller or
   a cached logon; while it fails the agent is refused.
 - **Memory**: secrets are not wiped from memory after use.
+- **Disk space of a tenant**: the storage quota of a tenant (section 9) is checked before a write,
+  so writes of one tenant at the same moment can go over it by their own size; the tenant folders
+  on disk and the table `log` are outside it.
 - **Runs of the new test cases** (`docs/alpha.md`): a run has the account of the process that
   starts it and an environment of its own. On Windows it is inside a job object with limits,
   which nothing it starts can leave. On Linux it leads a session and a process group of its

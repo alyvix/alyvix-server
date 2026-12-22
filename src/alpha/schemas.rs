@@ -1313,6 +1313,53 @@ impl PackagesBody {
     }
 }
 
+/// The highest storage quota of a tenant, in MiB: 1 PiB.
+const STORAGE_QUOTA_MAX_MB: i32 = 1 << 30;
+
+/// The storage quota of a tenant in MiB, 0 for no limit, checked when the body is read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(try_from = "i64")]
+pub struct StorageQuota(i32);
+
+impl TryFrom<i64> for StorageQuota {
+    type Error = &'static str;
+
+    fn try_from(value: i64) -> Result<Self, Self::Error> {
+        i32::try_from(value).ok().filter(|quota| (0..=STORAGE_QUOTA_MAX_MB).contains(quota)).map(Self).ok_or("A storage quota is 0 (no limit) to 1073741824 MiB.")
+    }
+}
+
+impl StorageQuota {
+    pub fn get(self) -> i32 {
+        self.0
+    }
+}
+
+/// Body of `PUT /alpha/v1/super-admin/tenants/{tenant_id}/storage`.
+#[derive(Debug, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct StorageBody {
+    /// The quota of the tenant in MiB, 0 for no limit. `null` or missing: the default of the
+    /// server (`server.tenant_storage_quota_mb` of `config.json`).
+    #[schema(value_type = Option<i32>, minimum = 0, maximum = 1073741824, example = 102400)]
+    pub quota_mb: Option<StorageQuota>,
+}
+
+/// The storage of a tenant in the database: what it may use and what it uses.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct TenantStorage {
+    /// The own quota of the tenant in MiB, 0 for no limit; `null` when it takes the default of the
+    /// server.
+    pub quota_mb: Option<i32>,
+    /// The quota that applies, in MiB: the own one or the default of the server. 0: no limit.
+    #[schema(example = 51200)]
+    pub effective_quota_mb: i64,
+    /// The bytes that the tenant stores: the archives of its revisions, its files, the pictures
+    /// and artifacts of its runs and the pictures of its measures of Alyvix 4. The cleaner counts
+    /// them again every 20 minutes; each write adds its own in between.
+    pub used_bytes: i64,
+}
+
 /// A package of the allow list of a tenant.
 #[derive(Debug, Serialize, ToSchema)]
 pub struct PackageInfo {

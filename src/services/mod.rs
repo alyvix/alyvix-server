@@ -10,3 +10,4 @@ pub mod cleaner;
 pub mod files;
 pub mod measures;
 pub mod publication;
+pub mod storage;

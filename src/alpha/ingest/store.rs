@@ -18,6 +18,7 @@ use crate::alpha::repositories::partitions::{Month, ensure_month};
 use crate::alpha::repositories::runs::{self, Table};
 use crate::db::statement;
 use crate::platform::identity::hex;
+use crate::repositories::storage;
 
 /// The largest piece of an artifact, as the table of the pieces allows.
 const CHUNK_BYTES: usize = 4 * 1024 * 1024;
@@ -88,8 +89,9 @@ fn bytea(hash: &[u8]) -> String {
 
 /// The revision that the run points to. For a run of this server it is the one that was given,
 /// and the report must hold exactly it. For another run it is the newest revision of the test
-/// case with the same logic, or the test case of the report stored as a new revision.
-async fn revision(db: &impl ConnectionTrait, assigned: Option<&Assigned>, report: &mut Report) -> Result<Uuid, StoreError> {
+/// case with the same logic, or the test case of the report stored as a new revision. With the
+/// revision, the bytes of its archive when it is new.
+async fn revision(db: &impl ConnectionTrait, assigned: Option<&Assigned>, report: &mut Report) -> Result<(Uuid, i64), StoreError> {
     let (testcase_id, content) = (report.manifest.testcase_id, report.manifest.content_sha256.0);
     if let Some(assigned) = assigned {
         let stored: Option<Vec<u8>> = testcase_revisions::Entity::find_by_id(assigned.revision_id)
@@ -99,7 +101,7 @@ async fn revision(db: &impl ConnectionTrait, assigned: Option<&Assigned>, report
             .into_tuple()
             .one(db)
             .await?;
-        return if stored.as_deref() == Some(content.as_slice()) { Ok(assigned.revision_id) } else { refused("the report holds another test case than the one that was given to the run") };
+        return if stored.as_deref() == Some(content.as_slice()) { Ok((assigned.revision_id, 0)) } else { refused("the report holds another test case than the one that was given to the run") };
     }
     let known: Option<Uuid> = testcase_revisions::Entity::find()
         .filter(testcase_revisions::Column::TestcaseId.eq(testcase_id))
@@ -111,15 +113,16 @@ async fn revision(db: &impl ConnectionTrait, assigned: Option<&Assigned>, report
         .one(db)
         .await?;
     if let Some(id) = known {
-        return Ok(id);
+        return Ok((id, 0));
     }
     let archive = std::mem::take(&mut report.definition.archive);
+    let size_bytes = i64::try_from(archive.len()).unwrap_or(i64::MAX);
     let new = testcase_revisions::ActiveModel {
         id: ActiveValue::Set(Uuid::new_v4()),
         testcase_id: ActiveValue::Set(testcase_id),
         logic_sha256: ActiveValue::Set(report.manifest.logic_sha256.0.to_vec()),
         content_sha256: ActiveValue::Set(content.to_vec()),
-        size_bytes: ActiveValue::Set(i64::try_from(archive.len()).unwrap_or(i64::MAX)),
+        size_bytes: ActiveValue::Set(size_bytes),
         archive: ActiveValue::Set(archive),
         graph: ActiveValue::Set(report.definition.graph.take()),
         required_capabilities: ActiveValue::Set(std::mem::take(&mut report.definition.required_capabilities)),
@@ -127,15 +130,17 @@ async fn revision(db: &impl ConnectionTrait, assigned: Option<&Assigned>, report
         origin: ActiveValue::Set(RevisionOrigin::Run),
         ..Default::default()
     };
-    Ok(new.insert(db).await?.id)
+    Ok((new.insert(db).await?.id, size_bytes))
 }
 
 /// Stores the frames that the tenant does not have yet. The answer has the row of each frame of
-/// the report, in the order of the report.
-async fn pictures(db: &impl ConnectionTrait, tenant_id: i32, frames: Vec<Frame>) -> Result<Vec<i64>, DbErr> {
+/// the report, in the order of the report, and the bytes of the frames that were new.
+async fn pictures(db: &impl ConnectionTrait, tenant_id: i32, frames: Vec<Frame>) -> Result<(Vec<i64>, i64), DbErr> {
     let mut ids: Vec<i64> = Vec::with_capacity(frames.len());
+    let mut stored_bytes = 0_i64;
     for frame in frames {
         let sha256 = frame.sha256.to_vec();
+        let size_bytes = i64::try_from(frame.data.len()).unwrap_or(i64::MAX);
         let new = blobs::ActiveModel {
             tenant_id: ActiveValue::Set(tenant_id),
             sha256: ActiveValue::Set(sha256.clone()),
@@ -158,7 +163,9 @@ async fn pictures(db: &impl ConnectionTrait, tenant_id: i32, frames: Vec<Frame>)
         let insert = blobs::Entity::insert(new).on_conflict(same).into_query();
         let mut id: Option<i64> = None;
         for _ in 0..2 {
-            db.execute(&insert).await?;
+            if db.execute(&insert).await?.rows_affected() > 0 {
+                stored_bytes += size_bytes;
+            }
             id = blobs::Entity::find()
                 .filter(blobs::Column::TenantId.eq(tenant_id))
                 .filter(blobs::Column::Sha256.eq(sha256.clone()))
@@ -174,7 +181,7 @@ async fn pictures(db: &impl ConnectionTrait, tenant_id: i32, frames: Vec<Frame>)
         }
         ids.push(id.ok_or_else(|| DbErr::RecordNotFound("a picture that was just stored".to_owned()))?);
     }
-    Ok(ids)
+    Ok((ids, stored_bytes))
 }
 
 fn span_row(run_id: &str, started_at: DateTime<Utc>, span: Span) -> Value {
@@ -242,7 +249,7 @@ pub async fn store(db: &DatabaseConnection, origin: &Origin<'_>, assigned: Optio
     if owned.is_none() {
         return refused("the tenant has no test case with the identifier of the report");
     }
-    let revision_id = revision(&transaction, assigned, &mut report).await?;
+    let (revision_id, revision_bytes) = revision(&transaction, assigned, &mut report).await?;
 
     let id = run_id.to_string();
     let run = report.run;
@@ -282,7 +289,8 @@ pub async fn store(db: &DatabaseConnection, origin: &Origin<'_>, assigned: Optio
         other => other?,
     }
 
-    let frames = pictures(&transaction, origin.tenant_id, std::mem::take(&mut report.frames)).await?;
+    let (frames, picture_bytes) = pictures(&transaction, origin.tenant_id, std::mem::take(&mut report.frames)).await?;
+    let mut stored_bytes = revision_bytes + picture_bytes;
     let (mut metrics, mut screenshots) = (Vec::new(), Vec::new());
     for span in &report.spans {
         metrics.extend(span.metrics.iter().map(|(name, value)| json!({"run_id": id, "span_id": span.span_id, "name": name, "value": value, "started_at": started_at})));
@@ -320,7 +328,9 @@ pub async fn store(db: &DatabaseConnection, origin: &Origin<'_>, assigned: Optio
         for (piece, seq) in artifact.data.chunks(CHUNK_BYTES).zip(0_i32..) {
             runs::insert_chunk(&transaction, artifact_id, seq, piece, started_at).await?;
         }
+        stored_bytes += i64::try_from(artifact.data.len()).unwrap_or(i64::MAX);
     }
+    storage::add(&transaction, origin.tenant_id, stored_bytes).await?;
     transaction.commit().await?;
     Ok(run_id)
 }

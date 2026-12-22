@@ -285,6 +285,85 @@ pub async fn insert_values(
     Ok(())
 }
 
+/// The measures tables of the database, by name.
+pub async fn tables(db: &impl ConnectionTrait) -> Result<Vec<String>, DbErr> {
+    let rows = db
+        .query_all_raw(statement(
+            "SELECT table_name::text FROM information_schema.tables \
+             WHERE table_schema = 'public' AND table_name LIKE $1 ORDER BY table_name",
+            [format!("{TABLE_PREFIX}%").into()],
+        ))
+        .await?;
+    let mut tables = Vec::new();
+    for row in rows {
+        let table: String = row.try_get_by(0usize)?;
+        if is_measures_table(&table) {
+            tables.push(table);
+        }
+    }
+    Ok(tables)
+}
+
+/// The bytes of the pictures of a measure as it is stored: what a new row adds to the storage of
+/// its tenant.
+pub fn picture_bytes(row: &Row) -> i64 {
+    COLUMNS
+        .iter()
+        .zip(row)
+        .filter(|((column, _), _)| SCREENSHOT_COLUMNS.contains(column))
+        .map(|(_, value)| match value {
+            Value::String(Some(text)) => i64::try_from(text.len()).unwrap_or(i64::MAX),
+            _ => 0,
+        })
+        .sum()
+}
+
+/// Takes the pictures out of a measure: how it is stored for a tenant without room.
+pub fn drop_pictures(row: &mut Row) {
+    for ((column, kind), value) in COLUMNS.iter().zip(row) {
+        if SCREENSHOT_COLUMNS.contains(column) {
+            *value = null_value(*kind);
+        }
+    }
+}
+
+/// The bytes that the pictures of the measures of each tenant take in a measures table, as the
+/// database keeps them (`pg_column_size`, after its compression), so the pictures are not read.
+pub async fn picture_bytes_by_tenant(db: &impl ConnectionTrait, table: &str) -> Result<Vec<(i32, i64)>, DbErr> {
+    let sizes = SCREENSHOT_COLUMNS
+        .iter()
+        .map(|column| format!("COALESCE(pg_column_size({}), 0)", quote_identifier(column)))
+        .collect::<Vec<_>>()
+        .join(" + ");
+    let sql = format!(
+        "SELECT tenant_id, SUM({sizes})::BIGINT FROM {} WHERE tenant_id IS NOT NULL GROUP BY tenant_id",
+        quote_identifier(table)
+    );
+    db.query_all_raw(statement(sql, []))
+        .await?
+        .iter()
+        .map(|row| Ok((row.try_get_by(0usize)?, row.try_get_by(1usize)?)))
+        .collect()
+}
+
+/// When the oldest measure of the tenant in a measures table was taken, in nanoseconds of Unix
+/// time.
+pub async fn oldest_of_tenant(db: &impl ConnectionTrait, table: &str, tenant_id: i32) -> Result<Option<i64>, DbErr> {
+    let sql = format!("SELECT MIN(timestamp_epoch) FROM {} WHERE tenant_id = $1", quote_identifier(table));
+    scalar::<i64>(db, statement(sql, [tenant_id.into()])).await
+}
+
+/// Deletes the measures of the tenant in a measures table taken before `before_ns`, with the
+/// other measures of their runs; answers how many rows.
+pub async fn delete_runs_before(db: &impl ConnectionTrait, table: &str, tenant_id: i32, before_ns: i64) -> Result<u64, DbErr> {
+    let name = quote_identifier(table);
+    let sql = format!(
+        "DELETE FROM {name} WHERE tenant_id = $1 AND (timestamp_epoch < $2 OR test_case_execution_code IN \
+         (SELECT test_case_execution_code FROM {name} WHERE tenant_id = $1 AND timestamp_epoch < $2))"
+    );
+    Ok(db.execute_raw(statement(sql, [tenant_id.into(), before_ns.into()])).await?.rows_affected())
+}
+
 /// Type of a measures table column, `id` included.
 pub fn column_kind(column: &str) -> Option<Kind> {
     if column == ID_COLUMN {

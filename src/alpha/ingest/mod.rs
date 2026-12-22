@@ -27,6 +27,7 @@ use crate::alpha::runs::run::{Executed, Failure, REPORT_MAX_BYTES};
 use crate::alpha::scheduler::{End, Ended, in_timeperiod};
 use crate::alpha::session::messages::Trigger;
 use crate::entities::settings;
+use crate::repositories::storage::{self, STORAGE_FULL};
 use crate::services::publication::MeasuresPublisher;
 
 /// The clock of a runner may differ from the one of the server by this much.
@@ -67,15 +68,16 @@ fn bounded<'a>(code: &'a str, message: &str) -> (&'a str, String) {
 /// Stores the runs that leave the scheduler, one at a time, until `shutdown`. A run that the stop
 /// of the server interrupts is not stored: it says nothing of its test case. While the database
 /// does not answer, the run that is being stored waits and the next ones wait behind it. Each
-/// stored run is published by `publisher`, which this job never waits for.
-pub async fn run(db: DatabaseConnection, server: Server, publisher: MeasuresPublisher, mut ended: mpsc::Receiver<Ended>, shutdown: CancellationToken) {
+/// stored run is published by `publisher`, which this job never waits for. `quota_mb` is the
+/// storage quota of a tenant that has none of its own (`server.tenant_storage_quota_mb`).
+pub async fn run(db: DatabaseConnection, server: Server, quota_mb: u32, publisher: MeasuresPublisher, mut ended: mpsc::Receiver<Ended>, shutdown: CancellationToken) {
     loop {
         let next = tokio::select! {
             () = shutdown.cancelled() => return,
             next = ended.recv() => next,
         };
         let Some(next) = next else { return };
-        take(&db, &server, &publisher, next, DATABASE_RETRY, &shutdown).await;
+        take(&db, &server, quota_mb, &publisher, next, DATABASE_RETRY, &shutdown).await;
     }
 }
 
@@ -83,7 +85,7 @@ pub async fn run(db: DatabaseConnection, server: Server, publisher: MeasuresPubl
 /// the database loses no run: while the database does not answer, it is asked again every `retry`
 /// until the server stops. A run is given up when the database answers and still gives an error
 /// for it.
-async fn take(db: &DatabaseConnection, server: &Server, publisher: &MeasuresPublisher, ended: Ended, retry: std::time::Duration, shutdown: &CancellationToken) {
+async fn take(db: &DatabaseConnection, server: &Server, quota_mb: u32, publisher: &MeasuresPublisher, ended: Ended, retry: std::time::Duration, shutdown: &CancellationToken) {
     let report = match &ended.end {
         End::Executed(Executed { report: Some(path), .. }) => Some(path.as_path()),
         _ => None,
@@ -92,7 +94,7 @@ async fn take(db: &DatabaseConnection, server: &Server, publisher: &MeasuresPubl
     let ended_at = Utc::now();
     let mut refusals = 0;
     let error = 'stored: loop {
-        let error = match stored(db, server, &ended, report, ended_at).await {
+        let error = match stored(db, server, quota_mb, &ended, report, ended_at).await {
             Ok(run_id) => {
                 if let Some(request) = &ended.run.request {
                     request.ended(request_status(&ended.end, run_id));
@@ -162,8 +164,10 @@ fn request_status(end: &End, stored: Option<Uuid>) -> RequestStatus {
 }
 
 /// `Ok`: the run has its row, or it must have none. The run that got its row now, if one did; a
-/// run that was stored already is not one. An error is of the database only.
-async fn stored(db: &DatabaseConnection, server: &Server, ended: &Ended, report: Option<&Path>, ended_at: DateTime<Utc>) -> Result<Option<Uuid>, DbErr> {
+/// run that was stored already is not one. An error is of the database only. The report of a
+/// tenant that has no room left is not read: the run is stored as failed with
+/// [`STORAGE_FULL`].
+async fn stored(db: &DatabaseConnection, server: &Server, quota_mb: u32, ended: &Ended, report: Option<&Path>, ended_at: DateTime<Utc>) -> Result<Option<Uuid>, DbErr> {
     let run = &ended.run;
     // The schedule may be deleted while its run goes on: the run is stored without it.
     let schedule = match run.schedule_id {
@@ -209,19 +213,25 @@ async fn stored(db: &DatabaseConnection, server: &Server, ended: &Ended, report:
             let message = finished.error_message.clone().unwrap_or_else(|| "The run ended without a report.".to_owned());
             (finished.error_code.as_deref().unwrap_or(REPORT_INVALID), message, i64::try_from(finished.duration_us).unwrap_or(i64::MAX))
         }
-        (End::Executed(executed), Some(path)) => {
-            let assigned = Assigned { testcase_id: run.testcase_id, revision_id: run.revision_id, run_id: executed.finished.run_id };
-            let believed = ended.started_at - CLOCK_MARGIN..=ended_at + CLOCK_MARGIN;
-            let refusal = match store_report(db, &origin, &assigned, path, believed).await? {
-                Ok(stored) => {
-                    tracing::debug!("The run {} of the test case \"{}\" is stored", assigned.run_id, run.testcase_name);
-                    return Ok(stored);
-                }
-                Err(refusal) => refusal,
-            };
-            tracing::warn!("The report of a run of the test case \"{}\" was refused: {refusal}", run.testcase_name);
-            (REPORT_INVALID, refusal, since_start)
-        }
+        (End::Executed(executed), Some(path)) => match storage::room(db, run.tenant_id, quota_mb).await? {
+            Err(full) => {
+                tracing::warn!("The report of a run of the test case \"{}\" was not stored: tenant {} has no room left ({})", run.testcase_name, run.tenant_id, full.numbers());
+                (STORAGE_FULL, format!("The run ended, but its report was not stored: this tenant has no room left on the server ({}). The server removes its oldest runs to make room. If it happens again, an administrator of the server can raise the storage quota of the tenant.", full.numbers()), since_start)
+            }
+            Ok(()) => {
+                let assigned = Assigned { testcase_id: run.testcase_id, revision_id: run.revision_id, run_id: executed.finished.run_id };
+                let believed = ended.started_at - CLOCK_MARGIN..=ended_at + CLOCK_MARGIN;
+                let refusal = match store_report(db, &origin, &assigned, path, believed).await? {
+                    Ok(stored) => {
+                        tracing::debug!("The run {} of the test case \"{}\" is stored", assigned.run_id, run.testcase_name);
+                        return Ok(stored);
+                    }
+                    Err(refusal) => refusal,
+                };
+                tracing::warn!("The report of a run of the test case \"{}\" was refused: {refusal}", run.testcase_name);
+                (REPORT_INVALID, refusal, since_start)
+            }
+        },
     };
     let (code, message) = bounded(code, &message);
     let failed = Failed { testcase_id: run.testcase_id, revision_id: run.revision_id, hostname: &server.hostname, started_at: ended.started_at, duration_us, code, message: &message, arguments: &run.arguments };
@@ -367,7 +377,7 @@ mod tests {
         let db = DatabaseConnection::from(pool.connect_lazy_with(PgConnectOptions::new().host("127.0.0.1").port(1)));
         let (ended, path) = ended_with_file(1);
         let (server, shutdown, (_store, _, _, publisher)) = (server(), CancellationToken::new(), publisher(&db));
-        let take = take(&db, &server, &publisher, ended, SOON, &shutdown);
+        let take = take(&db, &server, 0, &publisher, ended, SOON, &shutdown);
         tokio::pin!(take);
         // It still waits after many times the time between two tries.
         assert!(tokio::time::timeout(std::time::Duration::from_millis(600), &mut take).await.is_err());
@@ -388,7 +398,7 @@ mod tests {
         let request = requests.queued(i32::MAX);
         ended.run.request = Some(request.clone());
         let (server, shutdown, (_store, _, _, publisher)) = (server(), CancellationToken::new(), publisher(db));
-        tokio::time::timeout(std::time::Duration::from_secs(30), take(db, &server, &publisher, ended, SOON, &shutdown)).await.expect("a refused run does not wait");
+        tokio::time::timeout(std::time::Duration::from_secs(30), take(db, &server, 0, &publisher, ended, SOON, &shutdown)).await.expect("a refused run does not wait");
         let runs: i64 = db.query_one_raw(statement("SELECT count(*) FROM alpha.runs", [])).await.unwrap().unwrap().try_get_by(0_usize).unwrap();
         assert_eq!((runs, path.exists()), (0, true));
         // Who asked for the run learns that it was not stored.
@@ -514,7 +524,7 @@ mod tests {
         // With no sender left the job ends after the last run.
         drop(sender);
         let (_store, _, _, publisher) = publisher(db);
-        run(db.clone(), server(), publisher, receiver, CancellationToken::new()).await;
+        run(db.clone(), server(), 0, publisher, receiver, CancellationToken::new()).await;
 
         let sql = "SELECT string_agg(concat_ws('|', trigger, error_code, runner_id, location, schedule_id, hostname, server_id, duration_us > 0, arguments->>'city'), ';' ORDER BY trigger, error_code, error_message) FROM alpha.runs";
         let rows: String = db.query_one_raw(statement(sql, [])).await.unwrap().unwrap().try_get_by(0_usize).unwrap();
@@ -536,6 +546,50 @@ mod tests {
         let spans: i64 = db.query_one_raw(statement("SELECT count(*) FROM alpha.run_spans", [])).await.unwrap().unwrap().try_get_by(0_usize).unwrap();
         assert_eq!((spans, std::fs::read_dir(&spool).unwrap().count()), (7, 0));
         std::fs::remove_dir(&spool).unwrap();
+        database.drop().await;
+    }
+
+    #[tokio::test]
+    #[ignore = "needs ALYVIX_TEST_DATABASE_URL"]
+    async fn the_run_of_a_tenant_without_room_is_stored_as_failed_and_its_report_file_is_deleted() {
+        let database = TestDatabase::with_alpha().await;
+        let db = &database.db;
+        let Fixture { bytes, manifest, reported_start, tenant_id, revision_id } = fixture(db).await;
+        // The tenant uses 2 MiB of its 1 MiB.
+        let full = "UPDATE tenants SET storage_quota_mb = 1, storage_used_bytes = $1 WHERE id = $2";
+        db.execute_raw(statement(full, [(2 * 1024 * 1024_i64).into(), tenant_id.into()])).await.unwrap();
+        let report = std::env::temp_dir().join(format!("alyvix-ingest-test-{}.alyvix-report", Uuid::new_v4().simple()));
+        std::fs::write(&report, &bytes).unwrap();
+        let wanted = Wanted {
+            tenant_id,
+            testcase_id: manifest.testcase_id,
+            testcase_name: "portal_login".to_owned(),
+            revision_id,
+            required_capabilities: Vec::new(),
+            schedule_id: None,
+            trigger: Trigger::Manual,
+            location: None,
+            arguments: Map::new(),
+            secrets: Vec::new(),
+            packages: Vec::new(),
+            files: Vec::new(),
+            queued_at: reported_start,
+            request: None,
+        };
+        let finished = RunFinished { run_id: manifest.run_id, exit: RunExit::Failed, state: 3, duration_us: 7, error_code: None, error_message: None, report_path: None };
+        let end = End::Executed(Executed { finished, report: Some(report.clone()) });
+        let (sender, receiver) = mpsc::channel(1);
+        sender.send(Ended { run: wanted, place: None, started_at: reported_start, end }).await.unwrap();
+        drop(sender);
+        let (_store, _, _, publisher) = publisher(db);
+        run(db.clone(), server(), 51_200, publisher, receiver, CancellationToken::new()).await;
+
+        let row: String = db.query_one_raw(statement("SELECT concat_ws('|', error_code, error_message) FROM alpha.runs", [])).await.unwrap().unwrap().try_get_by(0_usize).unwrap();
+        assert!(row.starts_with("storage_full|The run ended, but its report was not stored") && row.contains("(2 of 1 MiB)"), "{row}");
+        // Nothing of the report is stored, and its file is gone from the spool.
+        let used: i64 = db.query_one_raw(statement("SELECT storage_used_bytes FROM tenants WHERE id = $1", [tenant_id.into()])).await.unwrap().unwrap().try_get_by(0_usize).unwrap();
+        let spans: i64 = db.query_one_raw(statement("SELECT count(*) FROM alpha.run_spans", [])).await.unwrap().unwrap().try_get_by(0_usize).unwrap();
+        assert_eq!((used, spans, report.exists()), (2 * 1024 * 1024, 0, false));
         database.drop().await;
     }
 
@@ -641,7 +695,7 @@ mod tests {
         drop(sender);
 
         // The job does not wait for the collectors: both runs are stored at once.
-        let stored = run(db.clone(), server(), publisher.clone(), receiver, CancellationToken::new());
+        let stored = run(db.clone(), server(), 0, publisher.clone(), receiver, CancellationToken::new());
         tokio::time::timeout(std::time::Duration::from_secs(10), stored).await.expect("the runs are stored without waiting for the publication");
         let ids: Vec<String> = db.query_all_raw(statement("SELECT id::text FROM alpha.runs ORDER BY error_code", [])).await.unwrap().iter().map(|row| row.try_get_by(0_usize).unwrap()).collect();
         assert_eq!(ids.len(), 2);

@@ -10,6 +10,7 @@ use sea_orm::{ActiveValue, ColumnTrait, ConnectionTrait, DatabaseConnection, DbE
 
 use crate::alpha::entities::tenant_files::{self, Column};
 use crate::entities::tenants;
+use crate::repositories::storage;
 
 /// The largest file of a tenant.
 pub const FILE_MAX_BYTES: u64 = 10 * 1024 * 1024;
@@ -64,21 +65,23 @@ pub async fn put(db: &DatabaseConnection, tenant_id: i32, file: NewFile) -> Resu
     let transaction = db.begin().await?;
     // Two uploads of the tenant at the same time take turns, so each one counts the other.
     tenants::Entity::find_by_id(tenant_id).lock(LockType::NoKeyUpdate).one(&transaction).await?;
-    let others: Vec<i64> = tenant_files::Entity::find()
+    let stored: Vec<(String, i64)> = tenant_files::Entity::find()
         .filter(Column::TenantId.eq(tenant_id))
-        .filter(Column::Name.ne(file.name.as_str()))
         .select_only()
-        .column(Column::SizeBytes)
+        .columns([Column::Name, Column::SizeBytes])
         .into_tuple()
         .all(&transaction)
         .await?;
+    let (replaced, others): (Vec<_>, Vec<_>) = stored.into_iter().partition(|(name, _)| *name == file.name);
     if others.len() >= COUNT_MAX {
         return Ok(Put::TooMany);
     }
-    let total: u64 = others.iter().map(|size| u64::try_from(*size).unwrap_or(0)).sum::<u64>() + file.content.len() as u64;
+    let total: u64 = others.iter().map(|(_, size)| u64::try_from(*size).unwrap_or(0)).sum::<u64>() + file.content.len() as u64;
     if total > TOTAL_MAX_BYTES {
         return Ok(Put::TooLarge);
     }
+    // The tenant stores the new file in the place of the one with its name.
+    let added = i64::try_from(file.content.len()).unwrap_or(i64::MAX) - replaced.iter().map(|(_, size)| *size).sum::<i64>();
     let row = tenant_files::ActiveModel {
         tenant_id: ActiveValue::Set(tenant_id),
         name: ActiveValue::Set(file.name),
@@ -91,6 +94,7 @@ pub async fn put(db: &DatabaseConnection, tenant_id: i32, file: NewFile) -> Resu
     };
     let replace = OnConflict::columns([Column::TenantId, Column::Name]).update_columns([Column::FileName, Column::Sha256, Column::SizeBytes, Column::Content, Column::UpdatedAt]).to_owned();
     tenant_files::Entity::insert(row).on_conflict(replace).exec_without_returning(&transaction).await?;
+    storage::add(&transaction, tenant_id, added).await?;
     transaction.commit().await?;
     Ok(Put::Stored)
 }

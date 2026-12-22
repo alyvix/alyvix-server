@@ -5,6 +5,7 @@
 
 pub mod agents;
 pub mod channels;
+pub mod storage;
 pub mod tags;
 pub mod tenants;
 pub mod testcases;

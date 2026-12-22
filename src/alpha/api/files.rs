@@ -56,10 +56,11 @@ pub async fn list_files(scope: Tenant<Write>, State(state): State<AppState>) -> 
     request_body(content = Vec<u8>, content_type = "application/octet-stream", description = "The bytes of the file, 1 byte to 10 MiB"),
     responses(
         (status = 204), (status = 401, body = ErrorBody), (status = 403, body = ErrorBody), (status = 413, body = ErrorBody),
-        (status = 422, description = "The name, the file name or the file is not valid; or the tenant has 100 files already (`too_many_files`), or its files would take more than 64 MiB (`files_too_large`)", body = ErrorBody)
+        (status = 422, description = "The name, the file name or the file is not valid; or the tenant has 100 files already (`too_many_files`), or its files would take more than 64 MiB (`files_too_large`), or it uses all of its storage quota (`storage_full`)", body = ErrorBody)
     )
 )]
 pub async fn put_file(scope: Tenant<Write>, ValidPath(path): ValidPath<FilePath>, ValidQuery(query): ValidQuery<FileUpload>, State(state): State<AppState>, bytes: Bytes) -> ApiResult<StatusCode> {
+    super::storage::room(&state, scope.tenant.id).await?;
     store(&state.db, scope.tenant.id, path.name, query.file_name, bytes).await?;
     Ok(StatusCode::NO_CONTENT)
 }

@@ -320,7 +320,7 @@ async fn performances(
         row.insert("user_id".to_owned(), Value::from(agent.id));
         row.insert("tenant_id".to_owned(), agent.tenant_id.map_or(Value::Null, Value::from));
     }
-    let stored = measures::ingest(&state.db, testcase_id, &payload.performances)
+    let stored = measures::ingest(&state.db, testcase_id, agent.tenant_id, state.settings.server.tenant_storage_quota_mb, &payload.performances)
         .await
         .map_err(|err| Refusal::Internal(anyhow::anyhow!("measures not stored: {err}")))?;
     if stored {

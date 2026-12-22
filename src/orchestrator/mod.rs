@@ -308,7 +308,7 @@ pub async fn run(overrides: Overrides, on_ready: Option<Box<dyn FnOnce() + Send>
     let nats = Arc::new(NatsPublisher::new(secrets.clone()));
     let otel = Arc::new(OtelExporter::new());
     let publisher = MeasuresPublisher::new(db.clone(), secrets.clone(), Arc::clone(&nats), Arc::clone(&otel));
-    let cleaner = Arc::new(Cleaner::new(db.clone(), vec![paths.orchestrator_log_dir(), paths.webserver_log_dir()], settings.alpha.enabled));
+    let cleaner = Arc::new(Cleaner::new(db.clone(), vec![paths.orchestrator_log_dir(), paths.webserver_log_dir()], settings.alpha.enabled, settings.server.tenant_storage_quota_mb));
     let folders = Arc::new(TenantFolders::new(settings.testcase_path()));
     let orchestrator_identity = ca.issue_client(pki::ORCHESTRATOR_NAME)?;
     let server_leaf = ca.issue_server()?;
@@ -371,7 +371,7 @@ pub async fn run(overrides: Overrides, on_ready: Option<Box<dyn FnOnce() + Send>
             store_screenshots: true,
         };
         let (scheduler, ended) = Scheduler::new(db.clone(), secrets.clone(), places, licensed_sessions, run_settings);
-        let tasks = vec![tokio::spawn(Arc::clone(&scheduler).run(shutdown.clone())), tokio::spawn(ingest::run(db.clone(), server, publisher.clone(), ended, shutdown.clone()))];
+        let tasks = vec![tokio::spawn(Arc::clone(&scheduler).run(shutdown.clone())), tokio::spawn(ingest::run(db.clone(), server, settings.server.tenant_storage_quota_mb, publisher.clone(), ended, shutdown.clone()))];
         (Some(scheduler), tasks)
     } else {
         (None, Vec::new())

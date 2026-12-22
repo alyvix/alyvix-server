@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 //! Retention of measures and logs, and with the switch `alpha.enabled` on, of the runs of the new
-//! test cases (`alpha::retention`).
+//! test cases (`alpha::retention`); then the storage quota of the tenants (`services::storage`).
 //!
 //! Runs periodically and after a change of the retention settings; a lock prevents two
 //! concurrent runs.
@@ -16,7 +16,7 @@ use sea_orm::{
 };
 use tokio::sync::Mutex;
 
-use crate::db::performances::{TABLE_PREFIX, is_measures_table};
+use crate::db::performances;
 use crate::db::{quote_identifier, statement};
 use crate::entities::{log, settings};
 
@@ -66,15 +66,18 @@ pub struct Cleaner {
     log_dirs: Vec<PathBuf>,
     /// The switch `alpha.enabled`: the schema of the new test cases exists.
     alpha: bool,
+    /// `server.tenant_storage_quota_mb`: the quota of a tenant that has none of its own.
+    storage_quota_mb: u32,
     lock: Mutex<()>,
 }
 
 impl Cleaner {
-    pub fn new(db: DatabaseConnection, log_dirs: Vec<PathBuf>, alpha: bool) -> Self {
+    pub fn new(db: DatabaseConnection, log_dirs: Vec<PathBuf>, alpha: bool, storage_quota_mb: u32) -> Self {
         Self {
             db,
             log_dirs,
             alpha,
+            storage_quota_mb,
             lock: Mutex::new(()),
         }
     }
@@ -97,22 +100,13 @@ impl Cleaner {
             .exec(&transaction)
             .await?;
 
-        let tables = transaction
-            .query_all_raw(statement(
-                "SELECT table_name::text FROM information_schema.tables \
-                 WHERE table_schema = 'public' AND table_name LIKE $1 ORDER BY table_name",
-                [format!("{TABLE_PREFIX}%").into()],
-            ))
-            .await?;
-        for row in tables {
-            let table: String = row.try_get_by(0usize)?;
-            if !is_measures_table(&table) {
-                continue;
-            }
+        for table in performances::tables(&transaction).await? {
             clean_table(&transaction, &table, setting.successful_retention_period, true).await?;
             clean_table(&transaction, &table, setting.failed_retention_period, false).await?;
         }
         transaction.commit().await?;
+        // After both retentions, so it counts what they left. It logs its own failures.
+        crate::services::storage::pass(&self.db, self.alpha, self.storage_quota_mb, Utc::now()).await;
 
         let log_dirs = self.log_dirs.clone();
         let file_cutoff = log_cutoff.naive_local();

@@ -33,7 +33,8 @@ As every key, they can be set with a variable: `ALYVIX_ALPHA__ENABLED=true`,
 
 | Folder or file | Holds |
 | --- | --- |
-| `src/alpha/api/` | The routes of `/alpha/v1` (`server.rs`, `runners.rs`, `packages.rs`, `testcases.rs`, `schedules.rs`, `parameters.rs` with the secrets, `files.rs`, `runs.rs` with the upload of a report, `measures.rs`, `tokens.rs`), their errors (`error.rs`) and their OpenAPI document (`AlphaApi`) |
+| `src/repositories/storage.rs`, `src/services/storage.rs` | The storage quota of a tenant: the check before a write (`room`), the bytes that a write adds (`add`), the count again from the tables (`count`), and the pass of the cleaner that trims a tenant near its quota (`pass`). See [Storage quota of a tenant](#storage-quota-of-a-tenant) |
+| `src/alpha/api/` | The routes of `/alpha/v1` (`server.rs`, `runners.rs`, `packages.rs`, `storage.rs`, `testcases.rs`, `schedules.rs`, `parameters.rs` with the secrets, `files.rs`, `runs.rs` with the upload of a report, `measures.rs`, `tokens.rs`), their errors (`error.rs`) and their OpenAPI document (`AlphaApi`) |
 | `src/alpha/packages.rs` | `requirements.txt` read with the rule of the runtime (`pinned`), and checked against the allow list of a tenant (`check`, `Refused`) |
 | `src/alpha/tenant_secrets.rs` | The secrets of a tenant in the secrets store of the orchestrator: names, values for a run, set and delete |
 | `src/alpha/schemas.rs` | The JSON bodies of those routes |
@@ -263,6 +264,7 @@ _Where an error of `/alpha/v1` gets its body. The route does not know the reques
 | `package_not_allowed`, `requirements_invalid` | 422 | See [The package allow list](#the-package-allow-list) |
 | `too_many_secrets` | 422 | See [Parameters and secrets of a tenant](#parameters-and-secrets-of-a-tenant) |
 | `too_many_files`, `files_too_large` | 422 | See [Files of a tenant](#files-of-a-tenant) |
+| `storage_full` | 422 | The tenant uses all of its storage quota: a new test case, a revision, a file or an uploaded run is refused. See [Storage quota of a tenant](#storage-quota-of-a-tenant) |
 | `if_match_missing` | 428 | See [Saving a new head](#saving-a-new-head) |
 | `internal_error` | 500 | Anything else; the details are in the log |
 | `queue_full` | 503 | See [Schedules in the API](#schedules-in-the-api) |
@@ -2217,6 +2219,123 @@ Four tests need the database (`cargo test -- --ignored alpha::retention` with
 Not tried: the ingest that stores a picture again because the sweep deleted it between its two
 statements, and a drop of a month at the same moment as a run being stored; both depend on the
 timing of two connections.
+
+## Storage quota of a tenant
+
+Each tenant has a limit on the disk space that it uses in the database, so that one tenant cannot
+fill the disk and stop the server for every tenant. The limit is in MiB: the column
+`tenants.storage_quota_mb` of the tenant, or when it is `NULL` the default of the server,
+`server.tenant_storage_quota_mb` of `config.json` (51200, 50 GiB). 0, in either place, is no
+limit. An administrator of the server reads and sets it:
+
+| Route | Who | What |
+| --- | --- | --- |
+| `GET /alpha/v1/super-admin/tenants/{tenant_id}/storage` | administrator | `quota_mb` (the own value or `null`), `effective_quota_mb` (the one that applies), `used_bytes` |
+| `PUT /alpha/v1/super-admin/tenants/{tenant_id}/storage` | administrator | Body `{"quota_mb": 102400}`: 0 to 1073741824 MiB, or `null` for the default of the server. The answer is the one of `GET` |
+
+**What counts** (`src/repositories/storage.rs`): the archives of the revisions
+(`testcase_revisions.size_bytes`), the files of the tenant (`tenant_files.size_bytes`), the pictures
+of the runs (`blobs.size_bytes`, a column that the database computes from `data`, so the count
+does not read the pictures), the artifacts of the runs (`run_artifacts.size_bytes`), and the
+pictures of the measures of Alyvix 4 (the three picture columns of `performances_<testcase_id>`).
+The other rows of a run (spans, values, metrics), the table `log` and the tenant folders on disk do
+not count: the folders are written by the accounts of the agents, not by the server, and the quota
+of the file system is the tool for them.
+
+**The count** is kept in `tenants.storage_used_bytes`. Every write adds what it stores, in its own
+transaction and as its last step (`storage::add`, which locks the row of the tenant until the
+commit): a revision its archive, a file its size less the file it replaces, a stored run the
+archive of a new revision, the pictures that the tenant did not have and its artifacts, the
+measures of Alyvix 4 the length of their pictures as they were sent. The cleaner counts again from
+the tables in every pass (`storage::count`), which takes away what the retention, the trim and the
+deletions removed; for the measures it takes the size that PostgreSQL keeps for each picture
+(`pg_column_size`, after its compression), so the count reads no picture.
+
+**At the limit** (a limit above zero and `used >= limit`) the tenant stores nothing more of what counts:
+
+| Write | What happens |
+| --- | --- |
+| A new test case, a saved revision, a file, an uploaded report | 422 `storage_full`, with the numbers and what to do: "This tenant has no room left on the server (51200 of 51200 MiB). The server removes its oldest runs to make room: try again in some minutes. If it happens again, an administrator of the server can raise the storage quota of the tenant." |
+| A run of the scheduler with a report in the spool | The report is not read: the run is stored as failed with the code `storage_full` and a message of the same kind, and the report file is deleted |
+| The measures of an agent of Alyvix 4 (`/agent/v1/performances/{testcase_id}`) | The measures are stored, because their rows do not count, but without their pictures (the three picture columns are `NULL`), and they are published as always. The agent does not send them again, so a refusal would lose them. The log has one warning for a tenant in each pass of the cleaner, not one for each request |
+
+The check is made before the write (`storage::room`), not in its transaction: writes of one tenant
+that run at the same moment may each pass it and go over the limit by their own size.
+
+**The pass** (`src/services/storage.rs: pass`) is a step of the cleaner, after the retention of the
+new test cases and of the measures of Alyvix 4, so it counts what they left. A tenant above 90 % of
+its limit loses its oldest runs until it is at 90 %. One cut-off time is used for both stores: the
+runs of the new test cases (`alpha.runs.started_at`, deleted in batches of 500 as the retention
+deletes them; the foreign keys take the rest) and the runs of the measures of Alyvix 4 (every
+measure of a run that has a measure before the cut-off). The cut-off keeps the newest part of the
+time since the oldest run, in proportion to the room that the runs may take: with 100 bytes of runs
+and room for 60, the newest 60 % of the time stays. When the bytes are not spread evenly, a second
+and a third round in the same pass go on, and the next pass after them. The pictures that no run
+shows any more are swept in the same pass, then every tenant is counted again. The archives of the
+revisions and the files are never removed: when they alone are above 90 %, no run is removed and
+the log says once in a pass that the tenant needs a higher quota.
+
+```mermaid
+sequenceDiagram
+    participant C as services/cleaner.rs: Cleaner::clean
+    participant S as services/storage.rs: pass
+    participant Q as repositories/storage.rs
+    participant R as alpha/retention.rs
+    participant D as PostgreSQL
+    C->>R: retention::pass (switch on), then the measures of Alyvix 4 by their retention
+    C->>S: pass(db, alpha, server.tenant_storage_quota_mb, now)
+    S->>Q: count: the bytes of each tenant from the tables
+    Q->>D: SUM of size_bytes and of pg_column_size, UPDATE tenants.storage_used_bytes
+    loop at most 3 rounds, while a round removed something
+        Note over S: a tenant above 90 % of its limit, whose revisions and files are below it
+        S->>D: when its oldest run started (alpha.runs and performances_*)
+        S->>R: delete_runs_before(tenant, cut-off): batches of 500 runs
+        S->>D: DELETE of its measures of the runs before the cut-off
+        S->>R: sweep_blobs: the pictures that no run shows, older than one hour
+        S->>Q: count again
+    end
+    S-->>C: nothing: a failure is logged, the cleaning of the logs goes on
+```
+
+_One pass of the storage quota. The count first, then the trim of the tenants near their limit,
+the sweep of the pictures that the trimmed runs showed, and the count again. The info line of the
+log says for each trimmed tenant how many runs and measures went and the cut-off._
+
+With the switch `alpha.enabled` off only the measures of Alyvix 4 count, and the route that sets the
+quota of a tenant is not there: `config.json` sets the limit.
+
+### Limits
+
+- A picture younger than one hour is never swept (the rule of `UNUSED_BLOBS`): the pictures of
+  runs trimmed in their first hour go in a later pass.
+- Writes of one tenant at the same moment can each pass the check and go over the limit by their
+  own size; the next writes are refused.
+- A deletion (a file, a test case) frees its room at the next pass of the cleaner, not at once.
+  The count after a pass can miss a write that was being stored during the pass until the next
+  pass.
+- The measures of a test case of Alyvix 4 without a tenant count for no tenant.
+- The tenant folders on disk and the table `log` are not part of the quota.
+
+### Tests
+
+`cargo test repositories::storage services::storage` checks the quota that applies (own, default,
+0) and the cut-off. With the database (`cargo test -- --ignored storage`, and the test of the spool
+in `alpha::ingest`):
+
+- Each write adds what it stores (a test case, a new revision, the same content again, a file and a
+  smaller one in its place, a report with its revision, pictures and log, measures of Alyvix 4),
+  and the pass counts the same bytes from the tables; a count that went wrong is set right.
+- A tenant at 2 MB of runs and measures with a quota of 1 MiB (the default of the server) keeps its
+  four newest runs and its newer measures, its pictures of the runs that went are swept in the same
+  pass, and it ends below 90 %; a tenant with a quota of its own and one with 0 lose nothing; a
+  second pass removes nothing.
+- A tenant whose revisions alone are above its quota loses no run, and its measures of Alyvix 4
+  are stored without their pictures; without the schema only the measures count.
+- A run of the spool of a tenant without room is stored as failed with `storage_full` and the
+  numbers, nothing of its report is stored and the file is deleted.
+- Over HTTP (`alpha::api::over_http`): only an administrator reads and sets the quota, a wrong
+  quota is 422, an unknown tenant 404; at the limit a new test case, a revision, a file and an
+  upload are refused with `storage_full` and the numbers; with 0 the upload is stored.
 
 ## Runners
 

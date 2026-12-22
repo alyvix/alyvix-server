@@ -17,6 +17,7 @@ mod runners;
 mod runs;
 mod schedules;
 mod server;
+mod storage;
 mod testcases;
 mod tokens;
 
@@ -64,6 +65,8 @@ async fn rebuilding_turn() -> ApiResult<SemaphorePermit<'static>> {
     runners::revoke_runner,
     packages::list_packages,
     packages::replace_packages,
+    storage::read_storage,
+    storage::replace_storage,
     testcases::list_testcases,
     testcases::create_testcase,
     testcases::read_testcase,
@@ -127,6 +130,7 @@ pub fn router() -> Router<AppState> {
             .route("/super-admin/runners/{runner_id}", put(runners::update_runner).delete(runners::revoke_runner))
             .route("/super-admin/runners/{runner_id}/enrolment-token", post(runners::new_enrolment_token))
             .route("/super-admin/tenants/{tenant_id}/packages", get(packages::list_packages).put(packages::replace_packages))
+            .route("/super-admin/tenants/{tenant_id}/storage", get(storage::read_storage).put(storage::replace_storage))
             .route("/{tenant_name}/testcases", get(testcases::list_testcases).post(testcases::create_testcase).layer(archive_limit))
             .route("/{tenant_name}/testcases/{testcase_id}", get(testcases::read_testcase).patch(testcases::rename_testcase).delete(testcases::delete_testcase))
             .route("/{tenant_name}/testcases/{testcase_id}/revisions", get(testcases::list_revisions))

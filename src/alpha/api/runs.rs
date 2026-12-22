@@ -279,11 +279,12 @@ pub async fn list_runs(scope: Tenant<Read>, ValidQuery(query): ValidQuery<RunQue
         (status = 401, body = ErrorBody), (status = 403, body = ErrorBody),
         (status = 409, description = "A run with the identifier of the report is stored already, not in this tenant (`run_exists`)", body = ErrorBody),
         (status = 413, body = ErrorBody),
-        (status = 422, description = "The report is not valid or cannot be true (`report_invalid`), or the tenant has no test case with its identifier (`testcase_unknown`)", body = ErrorBody)
+        (status = 422, description = "The report is not valid or cannot be true (`report_invalid`), the tenant has no test case with its identifier (`testcase_unknown`), or the tenant uses all of its storage quota (`storage_full`)", body = ErrorBody)
     )
 )]
 pub async fn upload_run(scope: Tenant<Upload>, State(state): State<AppState>, bytes: Bytes) -> ApiResult<(StatusCode, Json<RunUploaded>)> {
     let server_id = state.server_id.as_deref().context("the id of this server was not read when the web server started")?;
+    super::storage::room(&state, scope.tenant.id).await?;
     let (status, uploaded) = upload(&state.db, scope.tenant.id, server_id, bytes, Utc::now()).await?;
     Ok((status, Json(uploaded)))
 }

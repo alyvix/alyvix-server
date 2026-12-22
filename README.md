@@ -265,6 +265,7 @@ Write it with `alyvix-server --setup` or `--configure` (below), or by hand.
 | `server.log_level` | `error` | `error`, `debug` or `off`. Any other value means `error`. |
 | `server.access_log` | `false` | Print one line per HTTP request on the console (not stored in the `log` table). |
 | `server.webapi_payload_MB` | 10 | Largest answer of the measure routes of the old test cases, in MB. The largest request body is fixed at 64 MiB. |
+| `server.tenant_storage_quota_mb` | 51200 | Disk space that a tenant may use in the database, in MiB, when it has no quota of its own; 0 is no limit (see `wiki/Configuration.md`, "Storage quota of a tenant"). |
 | `server.port` | 443 | HTTPS port of the web server. `--port` overrides it. |
 | `alpha.enabled` | `false` | Turns on the new test cases, which run headless. While it is `false` the server works exactly as before. See [The new test cases](docs/alpha.md). |
 | `alpha.runtime_home` | empty | Folder of the Python executable of the runtime of the new test cases, apart from `system.python_home`. Today it is only read to report the version of the runtime: the server runs no new test case on its own machine, every run goes to a runner. |

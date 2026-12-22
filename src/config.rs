@@ -123,6 +123,10 @@ pub struct ServerConfig {
     pub webapi_payload_mb: f64,
     #[serde(default = "default_port")]
     pub port: u16,
+    /// The disk space that a tenant may use in the database, in MiB, when the tenant has no
+    /// quota of its own. 0: no limit.
+    #[serde(default = "default_tenant_storage_quota_mb")]
+    pub tenant_storage_quota_mb: u32,
     /// Removed: every request needs a valid token. Read only to warn that it is ignored.
     #[serde(default)]
     pub jwt_bypass_address: Option<serde_json::Value>,
@@ -243,6 +247,9 @@ fn default_payload_mb() -> f64 {
 }
 fn default_port() -> u16 {
     443
+}
+fn default_tenant_storage_quota_mb() -> u32 {
+    51_200
 }
 fn default_orchestrator_port() -> u16 {
     7443

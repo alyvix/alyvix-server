@@ -64,6 +64,15 @@ writes it in its log.
 
 The agents restart with their desktop. The orchestrator rewrites the logon tasks at its start.
 
+**The storage quota of the tenants.** A version that brings it limits each tenant to
+`server.tenant_storage_quota_mb` of the database, 51200 MiB (50 GiB) when the setting is missing.
+At its first pass, when the orchestrator starts, the cleaner counts what every tenant stores, and a tenant above
+90 % of its quota loses its oldest runs and measures until it is at 90 %. If a tenant stores more
+than that and must keep it, raise `server.tenant_storage_quota_mb` in `config.json`, or set it to
+`0` for no limit, **before the first start of the new version**; give a single tenant a quota of
+its own later with `PUT /alpha/v1/super-admin/tenants/{tenant_id}/storage`. See
+[Configuration](Configuration#storage-quota-of-a-tenant).
+
 ## From the old Python server or the C# service
 
 The old installations kept their data in the database **`alyvix_service`**, their secrets in clear

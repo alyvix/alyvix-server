@@ -18,6 +18,7 @@ use uuid::Uuid;
 
 use crate::alpha::entities::enums::RevisionOrigin;
 use crate::alpha::entities::{edit_leases, testcase_revisions, testcases};
+use crate::repositories::storage;
 
 /// The unique index of the names of the test cases of a tenant that are not deleted.
 const NAME_INDEX: &str = "testcases_tenant_id_name_key";
@@ -147,16 +148,18 @@ pub async fn heads_and_leases(db: &impl ConnectionTrait, listed: &[testcases::Mo
     Ok((heads.into_iter().map(|head| (head.testcase_id, head)).collect(), leases.into_iter().map(|lease| (lease.testcase_id, lease)).collect()))
 }
 
-/// Stores a revision made in an editor. Nothing is read back: the database would send the file.
-async fn insert_revision(db: &impl ConnectionTrait, testcase_id: Uuid, parent_revision_id: Option<Uuid>, new: NewRevision) -> Result<Uuid, DbErr> {
+/// Stores a revision made in an editor, and counts its file in the storage of the tenant. Nothing
+/// is read back: the database would send the file.
+async fn insert_revision(db: &impl ConnectionTrait, tenant_id: i32, testcase_id: Uuid, parent_revision_id: Option<Uuid>, new: NewRevision) -> Result<Uuid, DbErr> {
     let id = Uuid::new_v4();
+    let size_bytes = i64::try_from(new.archive.len()).unwrap_or(i64::MAX);
     let revision = testcase_revisions::ActiveModel {
         id: ActiveValue::Set(id),
         testcase_id: ActiveValue::Set(testcase_id),
         parent_revision_id: ActiveValue::Set(parent_revision_id),
         logic_sha256: ActiveValue::Set(new.logic_sha256.to_vec()),
         content_sha256: ActiveValue::Set(new.content_sha256.to_vec()),
-        size_bytes: ActiveValue::Set(i64::try_from(new.archive.len()).unwrap_or(i64::MAX)),
+        size_bytes: ActiveValue::Set(size_bytes),
         archive: ActiveValue::Set(new.archive),
         graph: ActiveValue::Set(new.graph),
         required_capabilities: ActiveValue::Set(new.required_capabilities),
@@ -165,6 +168,7 @@ async fn insert_revision(db: &impl ConnectionTrait, testcase_id: Uuid, parent_re
         ..Default::default()
     };
     testcase_revisions::Entity::insert(revision).exec_without_returning(db).await?;
+    storage::add(db, tenant_id, size_bytes).await?;
     Ok(id)
 }
 
@@ -183,7 +187,7 @@ fn written<T>(row: Option<T>) -> Result<T, DbErr> {
 pub async fn create(db: &DatabaseConnection, tenant_id: i32, testcase_id: Uuid, name: &str, new: NewRevision) -> Result<(testcases::Model, Revision), DbErr> {
     let transaction = db.begin().await?;
     testcases::ActiveModel { id: ActiveValue::Set(testcase_id), tenant_id: ActiveValue::Set(tenant_id), name: ActiveValue::Set(name.to_owned()), ..Default::default() }.insert(&transaction).await?;
-    let revision_id = insert_revision(&transaction, testcase_id, None, new).await?;
+    let revision_id = insert_revision(&transaction, tenant_id, testcase_id, None, new).await?;
     set_head(&transaction, testcase_id, revision_id).await?;
     let testcase = written(find(&transaction, tenant_id, testcase_id).await?)?;
     let head = written(revision(&transaction, tenant_id, testcase_id, revision_id).await?)?;
@@ -274,7 +278,7 @@ pub async fn save_head(db: &DatabaseConnection, tenant_id: i32, testcase_id: Uui
         .await?;
     let revision_id = match same {
         Some(id) => id,
-        None => insert_revision(&transaction, testcase_id, Some(head.id), new).await?,
+        None => insert_revision(&transaction, tenant_id, testcase_id, Some(head.id), new).await?,
     };
     set_head(&transaction, testcase_id, revision_id).await?;
     let saved = written(revision(&transaction, tenant_id, testcase_id, revision_id).await?)?;

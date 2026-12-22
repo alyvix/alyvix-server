@@ -101,6 +101,7 @@ time of the search, and `server.access_log` to `true` to see every request of th
 | --- | --- |
 | 503 `server_busy`: `The server is handling too many large uploads and downloads at this moment. Try again in a minute.` | Too many test case files, report files or other large bodies arrived together, or too many screenshots and report files were asked for together, and this one waited 30 seconds for its turn. Send it again. If it happens often, look in the log for who sends the uploads |
 | 413 `too_large` | The body is over the limit of the route: 64 MiB for a test case file or a report file, 10 MiB for a file of a tenant |
+| 422 `storage_full`: `This tenant has no room left on the server (51200 of 51200 MiB)...`; a run failed with `storage_full`; the measures of Alyvix 4 have no screenshots and the log says that the measures of the agents of a tenant are stored without them | The tenant uses all of its storage quota. The cleaner removes its oldest runs when it is above 90 % (every 20 minutes): try again later. If the log says that the tenant needs a higher quota (its test cases and files alone fill it), or it happens again, raise the quota: `PUT /alpha/v1/super-admin/tenants/{tenant_id}/storage` or `server.tenant_storage_quota_mb` (see [Configuration](Configuration#storage-quota-of-a-tenant)) |
 
 ## Checking tools
 

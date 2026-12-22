@@ -17,6 +17,16 @@ pub struct Model {
     #[serde(skip)]
     #[schema(ignore)]
     pub folder_name: Option<String>,
+    /// The storage quota of the tenant in MiB: `None` takes `server.tenant_storage_quota_mb`, 0
+    /// is no limit. Set by the routes of the new test cases only.
+    #[serde(skip)]
+    #[schema(ignore)]
+    pub storage_quota_mb: Option<i32>,
+    /// The bytes that the tenant stores: each write adds its own, and the cleaner counts them
+    /// again in every pass. Not part of the public API.
+    #[serde(skip)]
+    #[schema(ignore)]
+    pub storage_used_bytes: i64,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]

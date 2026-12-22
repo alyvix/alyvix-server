@@ -133,6 +133,7 @@ it. It stays when the services are removed, so that a later installation propose
 | `log_level` | `error` | `off`, `error` or `debug`. Any other value means `error` |
 | `access_log` | `false` | One line for each HTTP request on the console. These lines never go to the `log` table |
 | `webapi_payload_MB` | `10` | The largest answer of the measure routes of Alyvix 4, in megabytes. The largest request body is fixed at 64 MiB |
+| `tenant_storage_quota_mb` | `51200` | The disk space that a tenant may use in the database, in MiB (50 GiB), when the tenant has no quota of its own. `0`: no limit. See [Storage quota of a tenant](#storage-quota-of-a-tenant) |
 | `web_api.timeout_ext_to_int` | `60` | Seconds that a request to an agent may take |
 | `jwt_bypass_address` | | Removed. When it is present, the server writes a warning and ignores it: every request needs a token |
 
@@ -245,6 +246,45 @@ Some settings are changed in the API, not in a file:
 | `private_key` | same | The key of encrypted Alyvix 4 test cases, for every tenant. It is kept in the secrets store and shown only as `********` |
 | Channels | `/v6/super-admin/nats-influxdb`, `/v6/super-admin/otel` | See [Performance data](Performance-data#where-the-channels-are-configured) |
 | Runners, tokens, package lists | `/alpha/v1/super-admin/...` | See [Running new test cases](Running-new-test-cases) |
+| The storage quota of one tenant | `/alpha/v1/super-admin/tenants/{tenant_id}/storage` | See [Storage quota of a tenant](#storage-quota-of-a-tenant) |
 
 `PUT /v6/{tenant_name}/settings` takes the same fields and, today, changes the same settings of
 the whole server; only an administrator may call it.
+
+## Storage quota of a tenant
+
+Each tenant may use a limited disk space in the database, so that one tenant cannot fill the disk
+and stop the server for the others. What counts: the test case files of the revisions, the files
+of the tenant, the screenshots and artifacts of the runs (new test cases), and the screenshots of
+the measures of Alyvix 4. The other rows of a run, the table `log` and the tenant folders on disk
+do not count: the folders are written by the accounts of the agents, so the quota of the file
+system is the tool for them.
+
+The limit is `server.tenant_storage_quota_mb` (default 51200 MiB, `0` for no limit), or the quota
+of the tenant when an administrator gave it one. With the new test cases turned on
+(`alpha.enabled`), an administrator of the server reads and sets it:
+
+```sh
+curl -H "Authorization: Bearer $TOKEN" https://alyvix.example.com/alpha/v1/super-admin/tenants/3/storage
+# {"quota_mb": null, "effective_quota_mb": 51200, "used_bytes": 1287345152}
+curl -X PUT -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+     -d '{"quota_mb": 102400}' https://alyvix.example.com/alpha/v1/super-admin/tenants/3/storage
+```
+
+`quota_mb` is 0 (no limit) to 1073741824, or `null` to take the default of the server again.
+`used_bytes` is counted again by the cleaner every 20 minutes; each write adds its own in between.
+
+What happens near and at the limit:
+
+- **Above 90 %** the cleaner removes the oldest runs of the tenant, new test cases and measures of
+  Alyvix 4 alike, until it is at 90 %, and writes one line in the log for the tenant. Test cases,
+  their revisions and the files of the tenant are never removed: when they alone are above 90 %,
+  nothing is removed and the log says that the tenant needs a higher quota.
+- **At the limit** the tenant stores nothing more that counts until there is room again: saving or
+  creating a test case, storing a file and uploading a run answer 422 `storage_full` with the
+  numbers; a scheduled run is stored as failed with the error `storage_full`; the measures of its
+  Alyvix 4 agents are still stored, but without their screenshots, with one warning in the log for
+  each pass of the cleaner. See [Troubleshooting](Troubleshooting).
+
+With the new test cases turned off, only the measures of Alyvix 4 count and only
+`server.tenant_storage_quota_mb` sets the limit.
