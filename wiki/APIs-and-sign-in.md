@@ -83,7 +83,7 @@ is an editor of the tenant `demo`.
 Without NetEye, make a key pair once, keep the private key away from the server, and sign
 short-lived tokens with it. The server only needs the public key.
 
-**With Python** (any system; on a server of shape 1 the Python of Alyvix 4 already has the package
+**With Python** (any system; on a server of shape 1 the Python of Alyvix 3 already has the package
 `cryptography`). Save this as `alyvix_token.py`:
 
 ```python

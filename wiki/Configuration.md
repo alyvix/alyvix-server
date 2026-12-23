@@ -123,8 +123,8 @@ it. It stays when the services are removed, so that a later installation propose
 
 | Key | Default | Meaning |
 | --- | --- | --- |
-| `test_case_path` | empty | The folder under which the orchestrator makes `tenants/<tenant>` for the Alyvix 4 test cases. Empty: no Alyvix 4 test case runs |
-| `python_home` | empty | The folder of the Python of Alyvix 4 (`python.exe` on Windows, `python3` on Linux). Empty: `python.exe` on the `PATH` (Windows) or `/usr/bin/python3` (Linux). `server.python_home` of earlier versions is still read when this is empty |
+| `test_case_path` | empty | The folder under which the orchestrator makes `tenants/<tenant>` for the Alyvix 3 test cases. Empty: no Alyvix 3 test case runs |
+| `python_home` | empty | The folder of the Python of Alyvix 3 (`python.exe` on Windows, `python3` on Linux). Empty: `python.exe` on the `PATH` (Windows) or `/usr/bin/python3` (Linux). `server.python_home` of earlier versions is still read when this is empty |
 
 ### server
 
@@ -133,7 +133,7 @@ it. It stays when the services are removed, so that a later installation propose
 | `port` | `443` | The HTTPS port of the web server, on every address |
 | `log_level` | `error` | `off`, `error` or `debug`. Any other value means `error` |
 | `access_log` | `false` | One line for each HTTP request on the console. These lines never go to the `log` table |
-| `webapi_payload_MB` | `10` | The largest answer of the measure routes of Alyvix 4, in megabytes. The largest request body is fixed at 64 MiB |
+| `webapi_payload_MB` | `10` | The largest answer of the measure routes of Alyvix 3, in megabytes. The largest request body is fixed at 64 MiB |
 | `tenant_storage_quota_mb` | `51200` | The disk space that a tenant may use in the database, in MiB (50 GiB), when the tenant has no quota of its own. `0`: no limit. See [Storage quota of a tenant](#storage-quota-of-a-tenant) |
 | `web_api.timeout_ext_to_int` | `60` | Seconds that a request to an agent may take |
 | `jwt_bypass_address` | | Removed. When it is present, the server writes a warning and ignores it: every request needs a token |
@@ -244,7 +244,7 @@ Some settings are changed in the API, not in a file:
 | --- | --- | --- |
 | `successful_retention_period`, `failed_retention_period` | `PUT /v6/super-admin/settings` | Hours that the measures and runs are kept, for successful and failed ones. They hold for every tenant, for the old and the new test cases |
 | `log_retention_period` | same | Hours that the rows of the log are kept |
-| `private_key` | same | The key of encrypted Alyvix 4 test cases, for every tenant. It is kept in the secrets store and shown only as `********` |
+| `private_key` | same | The key of encrypted Alyvix 3 test cases, for every tenant. It is kept in the secrets store and shown only as `********` |
 | Channels | `/v6/super-admin/nats-influxdb`, `/v6/super-admin/otel` | See [Performance data](Performance-data#where-the-channels-are-configured) |
 | Runners, tokens, package lists | `/alpha/v1/super-admin/...` | See [Running new test cases](Running-new-test-cases) |
 | The storage quota of one tenant | `/alpha/v1/super-admin/tenants/{tenant_id}/storage` | See [Storage quota of a tenant](#storage-quota-of-a-tenant) |
@@ -257,7 +257,7 @@ the whole server; only an administrator may call it.
 Each tenant may use a limited disk space in the database, so that one tenant cannot fill the disk
 and stop the server for the others. What counts: the test case files of the revisions, the files
 of the tenant, the screenshots and artifacts of the runs (new test cases), and the screenshots of
-the measures of Alyvix 4. The other rows of a run, the table `log` and the tenant folders on disk
+the measures of Alyvix 3. The other rows of a run, the table `log` and the tenant folders on disk
 do not count: the folders are written by the accounts of the agents, so the quota of the file
 system is the tool for them.
 
@@ -278,14 +278,14 @@ curl -X PUT -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json
 What happens near and at the limit:
 
 - **Above 90 %** the cleaner removes the oldest runs of the tenant, new test cases and measures of
-  Alyvix 4 alike, until it is at 90 %, and writes one line in the log for the tenant. Test cases,
+  Alyvix 3 alike, until it is at 90 %, and writes one line in the log for the tenant. Test cases,
   their revisions and the files of the tenant are never removed: when they alone are above 90 %,
   nothing is removed and the log says that the tenant needs a higher quota.
 - **At the limit** the tenant stores nothing more that counts until there is room again: saving or
   creating a test case, storing a file and uploading a run answer 422 `storage_full` with the
   numbers; a scheduled run is stored as failed with the error `storage_full`; the measures of its
-  Alyvix 4 agents are still stored, but without their screenshots, with one warning in the log for
+  Alyvix 3 agents are still stored, but without their screenshots, with one warning in the log for
   each pass of the cleaner. See [Troubleshooting](Troubleshooting).
 
-With the new test cases turned off, only the measures of Alyvix 4 count and only
+With the new test cases turned off, only the measures of Alyvix 3 count and only
 `server.tenant_storage_quota_mb` sets the limit.

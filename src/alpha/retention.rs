@@ -6,7 +6,7 @@
 //! [`pass`] is a step of the cleaner (`services/cleaner.rs`): it runs when the cleaner runs, on
 //! every tenant, with the two retention periods of the settings row. A run is successful when its
 //! exit is `ok`, `warning` or `critical`, and failed when its exit is `failed`, as `test_case_exit`
-//! of Alyvix 4 is `true` or `false`. A run is expired when it started longer ago than the period of
+//! of Alyvix 3 is `true` or `false`. A run is expired when it started longer ago than the period of
 //! its kind. The rows of a run are written only when it has ended, so no run is in progress here.
 
 use chrono::{DateTime, Duration, Utc};

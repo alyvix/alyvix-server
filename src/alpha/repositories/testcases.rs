@@ -91,7 +91,7 @@ pub enum Leased {
 fn living(tenant_id: i32, testcase_id: Uuid) -> SelectStatement {
     Query::select()
         .column(testcases::Column::Id)
-        // With its schema: the public schema of Alyvix 4 has a table with the same name.
+        // With its schema: the public schema of Alyvix 3 has a table with the same name.
         .from(testcases::Entity.table_ref())
         .and_where(testcases::Column::Id.eq(testcase_id))
         .and_where(testcases::Column::TenantId.eq(tenant_id))

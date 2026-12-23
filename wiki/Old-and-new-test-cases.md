@@ -8,12 +8,12 @@ SPDX-License-Identifier: AGPL-3.0-or-later
 One server runs two kinds of test cases. They are made with different tools, need different
 things and run in different places.
 
-| | Alyvix 4 test cases (old) | New test cases |
+| | Alyvix 3 test cases (old) | New test cases |
 | --- | --- | --- |
 | File | A `.alyvix` file | A test case archive (`application/vnd.alyvix.testcase+zip`) |
 | Where the file lives | In the tenant folder on the server: `<test_case_path>/tenants/<tenant folder>` | In the database, sent through the API |
 | Who runs it | The **agent**, inside a desktop session of the server machine | A **runner**, with the Alyvix runtime and a browser, without a desktop |
-| What the server machine needs | The Python of Alyvix 4, Remote Desktop (Windows) or xrdp (Linux), one operating system account for each agent | Nothing more. The runner needs the runtime and its browsers |
+| What the server machine needs | The Python of Alyvix 3, Remote Desktop (Windows) or xrdp (Linux), one operating system account for each agent | Nothing more. The runner needs the runtime and its browsers |
 | How runs are planned | Each agent runs its enabled test cases one after the other, in a loop, while its control is `play` | A schedule of the test case (an interval, a location, a time period) |
 | API | `/v4`, `/v5`, `/v6` | `/alpha/v1` |
 | Switch | Always on | `alpha.enabled` in `config.json` |
@@ -22,11 +22,11 @@ things and run in different places.
 
 ```mermaid
 flowchart LR
-    subgraph old["Alyvix 4 test case"]
+    subgraph old["Alyvix 3 test case"]
         file4[".alyvix file in the tenant folder"]
         worker["Orchestrator: worker of the agent<br/>and internal endpoint"]
         agent["Agent in a desktop session"]
-        python4["Python of Alyvix 4"]
+        oldpython["Python of Alyvix 3"]
     end
     subgraph new["New test case"]
         archive["Test case archive in the database"]
@@ -39,7 +39,7 @@ flowchart LR
 
     file4 -->|"path sent with the run request"| worker
     worker -->|"HTTPS: run"| agent
-    agent -->|"starts"| python4
+    agent -->|"starts"| oldpython
     agent -->|"measures"| worker
     archive -->|"due run"| scheduler
     scheduler -->|"TLS: start, test case file"| runner
@@ -57,7 +57,7 @@ the tenant; see [Performance data](Performance-data) for what is sent._
 ## What the old test cases need
 
 - A server with desktop sessions: **shape 1**, on Windows or Linux.
-- The Python of Alyvix 4 on the server, with the packages that the agent needs (see
+- The Python of Alyvix 3 on the server, with the packages that the agent needs (see
   [Requirements](Requirements)). `system.python_home` in `config.json` names its folder.
 - The agent script, `alyvix_client/alyvix_client.py`, in the installation folder of the server.
 - `system.test_case_path`: the folder under which the orchestrator makes one protected folder for

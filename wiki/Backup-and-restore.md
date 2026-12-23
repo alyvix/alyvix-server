@@ -14,7 +14,7 @@ SPDX-License-Identifier: AGPL-3.0-or-later
 | Configuration folder | `C:\ProgramData\Alyvix` or `/etc/alyvix`, volume `alyvix-config` | `config.json`, `mapping.json`, `runners.json`, token key, web certificates, `server_id` (Linux) | `runners.json` holds only the SHA-256 of the tokens of the runners |
 | State folder | `C:\ProgramData\Alyvix` or `/var/lib/alyvix`, volume `alyvix-state` | The store, the license, the local key, the internal authority | On Linux it holds the raw master key: protect the backup like the secrets themselves |
 | Server id (Windows) | Registry `HKLM\Software\Alyvix\server_id` | The license is bound to it | `reg export HKLM\Software\Alyvix alyvix.reg` |
-| Test case folders | `<test_case_path>/tenants` | The `.alyvix` files of the Alyvix 4 test cases | |
+| Test case folders | `<test_case_path>/tenants` | The `.alyvix` files of the Alyvix 3 test cases | |
 | State of each runner | `state_dir`, volume of the runner | Its key and certificate, and its packages | Optional: a runner can enrol again with a new token and its new line in `runners.json` |
 | PostgreSQL TLS files | `root.crt`, `server.crt`, `server.key` | The database connection | Or make new ones with `--db-tls-init` |
 

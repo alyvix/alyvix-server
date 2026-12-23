@@ -174,7 +174,7 @@ async fn stored(db: &DatabaseConnection, server: &Server, quota_mb: u32, ended: 
         Some(id) => schedules::Entity::find_by_id(id).one(db).await?,
         None => None,
     };
-    // The second look at the timeperiod: a run that ends outside it is not stored, as in Alyvix 4.
+    // The second look at the timeperiod: a run that ends outside it is not stored, as in Alyvix 3.
     if run.trigger == Trigger::Schedule
         && let Some(schedule) = &schedule
         && !in_timeperiod(db, schedule).await?

@@ -5,7 +5,7 @@ SPDX-License-Identifier: AGPL-3.0-or-later
 
 # Desktop sessions and agents
 
-Alyvix 4 test cases need a real desktop. On a server of shape 1 the orchestrator keeps one desktop
+Alyvix 3 test cases need a real desktop. On a server of shape 1 the orchestrator keeps one desktop
 session open for each **agent**, starts the agent program in it, and gives it the test cases to
 run. This page explains how.
 
@@ -17,7 +17,7 @@ run. This page explains how.
 | Agent | A row of the API (`/v6/{tenant_name}/sessions`): the account, its password, the screen size, the control, the test cases that it runs. It belongs to one tenant |
 | Desktop keeper | A job of the orchestrator that keeps the desktop of each licensed agent connected, with its own RDP client |
 | Logon task | What starts the agent program when the account logs on: a Task Scheduler task on Windows, an XDG autostart entry on Linux |
-| Agent program | `alyvix_client.py` in the installation folder, run by the Python of Alyvix 4 as the agent account |
+| Agent program | `alyvix_client.py` in the installation folder, run by the Python of Alyvix 3 as the agent account |
 | Worker | A job of the orchestrator, one for each licensed agent, that asks the agent to run its test cases, one after the other |
 
 ```mermaid
@@ -31,7 +31,7 @@ sequenceDiagram
     K->>T: create the logon task of the account
     K->>S: RDP to 127.0.0.2:3389 as the account, with its password
     S->>T: the account logs on
-    T->>A: start the Python of Alyvix 4 with alyvix_client.py
+    T->>A: start the Python of Alyvix 3 with alyvix_client.py
     A->>O: handshake: its port (5000 and up) and its certificate
     O->>O: check that this account listens on that port
     loop while the control is play
@@ -97,7 +97,7 @@ The orchestrator rewrites the tasks at its start, so a new `python_home` applies
   `GET /v6/{tenant_name}/sessions/{session_id}/screenshot-grab`).
 - It runs each test case in a process of its own and posts the measures to the orchestrator.
 
-It needs, in the Python of `python_home`: Alyvix 4, `gevent`, `flask`, `requests`, `cryptography`,
+It needs, in the Python of `python_home`: Alyvix 3, `gevent`, `flask`, `requests`, `cryptography`,
 `opencv-python` and `numpy` (see [Requirements](Requirements#python-shape-1-only)).
 
 ## Accounts and passwords
@@ -117,7 +117,7 @@ Rules:
   On Linux leave the domain empty; a directory account may be found as `user@domain`.
 - When you change the password of the account in the system, change it in the agent too
   (`PUT /v6/{tenant_name}/sessions/{session_id}` with `password`).
-- The agent account runs the Python of Alyvix 4 and the test cases. Give it no more rights than the
+- The agent account runs the Python of Alyvix 3 and the test cases. Give it no more rights than the
   test cases need.
 
 ## The control of an agent

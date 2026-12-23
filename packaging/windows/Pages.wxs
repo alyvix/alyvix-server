@@ -7,7 +7,7 @@ SPDX-License-Identifier: AGPL-3.0-or-later
 <!--
 The pages of the Windows installer of Alyvix Server and the way from one to the next.
 
-A first installation:  Welcome > What to install > Folder > Database > Alyvix 4 test cases >
+A first installation:  Welcome > What to install > Folder > Database > Alyvix 3 test cases >
                        New test cases > Ports and log > Ready
 A new version:         the same without "What to install"; every page shows the current value
 The installed version: Change, repair or remove > (Change) Database > ... > Ready
@@ -118,9 +118,9 @@ pages of this file and the ones taken from WiX look the same.
         <Control Id="Description" Type="Text" X="25" Y="23" Width="340" Height="15" Transparent="yes" NoPrefix="yes" Text="How the server reaches its PostgreSQL database." />
       </Dialog>
 
-      <!-- The test cases made with Alyvix 4, which agents run in desktop sessions. -->
+      <!-- The test cases made with Alyvix 3, which agents run in desktop sessions. -->
       <Dialog Id="OldCasesDlg" Width="370" Height="270" Title="Alyvix Server Setup">
-        <Control Id="Intro" Type="Text" X="20" Y="52" Width="330" Height="20" NoPrefix="yes" Text="The agents run the test cases made with Alyvix 4, each in its own desktop session. Leave both fields empty if this server runs only new test cases." />
+        <Control Id="Intro" Type="Text" X="20" Y="52" Width="330" Height="20" NoPrefix="yes" Text="The agents run the test cases made with Alyvix 3, each in its own desktop session. Leave both fields empty if this server runs only new test cases." />
         <Control Id="PythonLabel" Type="Text" X="20" Y="85" Width="100" Height="12" Text="&amp;Python folder:" />
         <Control Id="Python" Type="Edit" X="125" Y="82" Width="170" Height="16" Property="PYTHON_HOME" />
         <Control Id="PythonBrowse" Type="PushButton" X="298" Y="81" Width="52" Height="17" Text="B&amp;rowse...">
@@ -128,7 +128,7 @@ pages of this file and the ones taken from WiX look the same.
           <Publish Event="DoAction" Value="AlyvixBrowseFolder" Order="2" />
           <Publish Property="PYTHON_HOME" Value="[PYTHON_HOME]" Order="3" />
         </Control>
-        <Control Id="PythonText" Type="Text" X="125" Y="100" Width="225" Height="30" NoPrefix="yes" Text="The folder with python.exe of the Python where Alyvix 4 and the packages of the agent are installed. Only administrators may be able to change it." />
+        <Control Id="PythonText" Type="Text" X="125" Y="100" Width="225" Height="30" NoPrefix="yes" Text="The folder with python.exe of the Python where Alyvix 3 and the packages of the agent are installed. Only administrators may be able to change it." />
         <Control Id="CasesLabel" Type="Text" X="20" Y="143" Width="100" Height="12" Text="&amp;Test cases folder:" />
         <Control Id="Cases" Type="Edit" X="125" Y="140" Width="170" Height="16" Property="TEST_CASE_PATH" />
         <Control Id="CasesBrowse" Type="PushButton" X="298" Y="139" Width="52" Height="17" Text="Br&amp;owse...">
@@ -145,14 +145,14 @@ pages of this file and the ones taken from WiX look the same.
         <Control Id="BannerBitmap" Type="Bitmap" X="0" Y="0" Width="370" Height="44" TabSkip="no" Text="!(loc.InstallDirDlgBannerBitmap)" />
         <Control Id="BannerLine" Type="Line" X="0" Y="44" Width="370" Height="0" />
         <Control Id="BottomLine" Type="Line" X="0" Y="234" Width="370" Height="0" />
-        <Control Id="Title" Type="Text" X="15" Y="6" Width="340" Height="15" Transparent="yes" NoPrefix="yes" Text="{\WixUI_Font_Title}Alyvix 4 test cases" />
-        <Control Id="Description" Type="Text" X="25" Y="23" Width="340" Height="15" Transparent="yes" NoPrefix="yes" Text="Where the Python of Alyvix 4 and its test cases are." />
+        <Control Id="Title" Type="Text" X="15" Y="6" Width="340" Height="15" Transparent="yes" NoPrefix="yes" Text="{\WixUI_Font_Title}Alyvix 3 test cases" />
+        <Control Id="Description" Type="Text" X="25" Y="23" Width="340" Height="15" Transparent="yes" NoPrefix="yes" Text="Where the Python of Alyvix 3 and its test cases are." />
       </Dialog>
 
       <!-- The new test cases, which runners execute. -->
       <Dialog Id="NewCasesDlg" Width="370" Height="270" Title="Alyvix Server Setup">
         <Control Id="Enabled" Type="CheckBox" X="20" Y="54" Width="330" Height="16" Property="ALPHA_CHECK" CheckBoxValue="1" Text="This server also runs the &amp;new test cases" />
-        <Control Id="EnabledText" Type="Text" X="33" Y="72" Width="317" Height="20" NoPrefix="yes" Text="Runners execute them: programs on this or on other machines, or containers, which connect to this server. The Alyvix 4 test cases do not need this." />
+        <Control Id="EnabledText" Type="Text" X="33" Y="72" Width="317" Height="20" NoPrefix="yes" Text="Runners execute them: programs on this or on other machines, or containers, which connect to this server. The Alyvix 3 test cases do not need this." />
         <Control Id="Unknown" Type="Text" X="20" Y="212" Width="330" Height="20" NoPrefix="yes" Hidden="yes" ShowCondition="EXISTING_DATA" Text="The installer cannot read the configuration of this machine: a box that is not ticked and a field left empty keep what is there." />
         <Control Id="ListenLabel" Type="Text" X="20" Y="105" Width="100" Height="12" Text="&amp;Runner endpoint:" />
         <Control Id="Listen" Type="Edit" X="125" Y="102" Width="150" Height="16" Property="RUNNER_LISTEN" />

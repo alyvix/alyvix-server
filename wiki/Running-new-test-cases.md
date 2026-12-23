@@ -45,7 +45,7 @@ that waits more than 60 seconds for a seat or a slot is written in the log._
 
 ## Seats of the license
 
-Each run in progress holds one seat of the license. The agents of the Alyvix 4 test cases hold
+Each run in progress holds one seat of the license. The agents of the Alyvix 3 test cases hold
 their seats first. So the runs that can go at the same time are:
 
 ```text

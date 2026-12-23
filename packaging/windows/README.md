@@ -164,5 +164,5 @@ the package needs no redistributable on a new Windows Server; the workflow check
 
 - The package is **not signed**: Windows shows "Unknown publisher" in the elevation prompt.
 - The pages are in English only, with the pictures of WiX.
-- The installer does not install PostgreSQL, Python or Alyvix 4, and does not turn TLS on in
+- The installer does not install PostgreSQL, Python or Alyvix 3, and does not turn TLS on in
   PostgreSQL: the wiki says how.

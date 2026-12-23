@@ -1315,7 +1315,7 @@ pub struct TenantStorage {
     #[schema(example = 51200)]
     pub effective_quota_mb: i64,
     /// The bytes that the tenant stores: the archives of its revisions, its files, the pictures
-    /// and artifacts of its runs and the pictures of its measures of Alyvix 4. The cleaner counts
+    /// and artifacts of its runs and the pictures of its measures of Alyvix 3. The cleaner counts
     /// them again every 20 minutes; each write adds its own in between.
     pub used_bytes: i64,
 }

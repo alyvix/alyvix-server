@@ -196,7 +196,7 @@ pub struct AlphaConfig {
     #[serde(default)]
     pub enabled: bool,
     /// Folder of the Python executable of the runtime of the new test cases: its own environment,
-    /// apart from `system.python_home` of Alyvix 4. Empty: no test case runs on this machine.
+    /// apart from `system.python_home` of Alyvix 3. Empty: no test case runs on this machine.
     #[serde(default)]
     pub runtime_home: String,
     /// The longest time of one run, in minutes. After it the run is killed and stored as failed.

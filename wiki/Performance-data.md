@@ -11,7 +11,7 @@ whom they are sent, what is inside, and what never leaves the server.
 ## In short
 
 - **The orchestrator is always the sender.** No agent and no runner talks to your monitoring.
-- It receives the measures from the **agent** (Alyvix 4 test cases) or inside the **report** that a
+- It receives the measures from the **agent** (Alyvix 3 test cases) or inside the **report** that a
   **runner** sends back (new test cases).
 - It stores them in PostgreSQL first, then sends them to every **channel of the tenant**:
   - **NATS**, with messages in the InfluxDB line protocol;
@@ -22,7 +22,7 @@ whom they are sent, what is inside, and what never leaves the server.
 ```mermaid
 flowchart LR
     subgraph sources["Where the measures come from"]
-        agent["Agent in a desktop session<br/>(Alyvix 4 test case)"]
+        agent["Agent in a desktop session<br/>(Alyvix 3 test case)"]
         runner["Runner<br/>(new test case)"]
     end
     subgraph server["Orchestrator"]
@@ -82,7 +82,7 @@ jq --null-input --rawfile ca collector-ca.crt '{
     --header "Content-Type: application/json" --data @- https://alyvix.example.com/v6/super-admin/otel
 ```
 
-## Alyvix 4 test cases
+## Alyvix 3 test cases
 
 ```mermaid
 sequenceDiagram
@@ -92,7 +92,7 @@ sequenceDiagram
     participant N as NATS
     participant T as OpenTelemetry collector
     O->>A: run the test case (HTTPS, port 5000 and up)
-    A->>A: Alyvix 4 runs the test case
+    A->>A: Alyvix 3 runs the test case
     A->>O: POST /agent/v1/performances/<id> (the measures of every transaction)
     O->>O: replace domain, user and tenant with the account that the system names
     O->>D: store, unless the time period of the test case says outside
@@ -100,7 +100,7 @@ sequenceDiagram
     O->>T: one trace: a span for the test case, a child span for each transaction with a time
 ```
 
-_One run of an Alyvix 4 test case. The orchestrator does not trust the identity in the message:
+_One run of an Alyvix 3 test case. The orchestrator does not trust the identity in the message:
 it uses the account of the process that sent it._
 
 **NATS line, version 1.** One line for each transaction, on the subject `nats_subject_name`,
@@ -184,17 +184,17 @@ The resource of every span and every point of a channel says who sent it:
 
 ## What is never sent
 
-- **Screenshots**, and the annotation and definition of an Alyvix 4 test case. They stay in the
+- **Screenshots**, and the annotation and definition of an Alyvix 3 test case. They stay in the
   database.
 - For the new test cases: the **arguments** of a run, the **values** of a run, the **text
   attributes** of a span, the screenshots and the **artifacts** (video, network log, trace). Only
   numbers and the words of the server leave, with the names of the test case and of its spans.
-- Measures of an Alyvix 4 test case that arrive **outside its time period**: they are discarded,
+- Measures of an Alyvix 3 test case that arrive **outside its time period**: they are discarded,
   neither stored nor sent.
 - Measures of an agent **without a tenant**: they are stored, not sent.
 - Anything to a tenant without a channel.
 
-Note that `records` of the version 1 line carries the text that an Alyvix 4 transaction extracted
+Note that `records` of the version 1 line carries the text that an Alyvix 3 transaction extracted
 from the screen, when the test case extracts one.
 
 ## When a channel fails

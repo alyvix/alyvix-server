@@ -531,7 +531,7 @@ async fn upload_license(State(state): State<Shared>, Json(body): Json<LicenseUpl
 
 async fn version(State(state): State<Shared>) -> Answer<Version> {
     let python_home = state.settings.python_home().to_owned();
-    Ok(Json(Version { alyvix_core_version: core_version::installed_version(&python_home, core_version::ALYVIX_4).await }))
+    Ok(Json(Version { alyvix_core_version: core_version::installed_version(&python_home, core_version::ALYVIX_3).await }))
 }
 
 async fn alpha_capabilities(State(state): State<Shared>) -> Answer<Detected> {

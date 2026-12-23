@@ -8,7 +8,7 @@ SPDX-License-Identifier: AGPL-3.0-or-later
 Alyvix Server runs Alyvix test cases on a schedule and keeps their measures.
 
 - It is one program, `alyvix-server`, that runs as two or three services.
-- It runs the **Alyvix 4 test cases** inside desktop sessions of the server machine. A small
+- It runs the **Alyvix 3 test cases** inside desktop sessions of the server machine. A small
   program in each session, the agent, starts them.
 - It runs the **new test cases** on **runners**: services or containers that execute a test
   case with the Alyvix runtime and a browser, without a desktop.
@@ -28,14 +28,14 @@ There are three shapes of installation. Choose the one that matches your test ca
 
 | Shape | What you get | Test cases | Page |
 | --- | --- | --- | --- |
-| 1. Server with desktop sessions | Orchestrator, web server, PostgreSQL, the Python of Alyvix 4, the agent, Remote Desktop (Windows) or xrdp (Linux) | Alyvix 4 test cases. The new ones too, when you add a runner | [Install on Windows](Install-on-Windows) or [Install on Linux](Install-on-Linux) |
+| 1. Server with desktop sessions | Orchestrator, web server, PostgreSQL, the Python of Alyvix 3, the agent, Remote Desktop (Windows) or xrdp (Linux) | Alyvix 3 test cases. The new ones too, when you add a runner | [Install on Windows](Install-on-Windows) or [Install on Linux](Install-on-Linux) |
 | 2. Server in containers | PostgreSQL, the server, one or more runners, with Compose or Kubernetes | Only the new test cases | [Install with containers](Install-with-containers) |
 | 3. Runner on one more machine | The service `AlyvixRunner` (Windows), the unit `alyvix-runner.service` (Linux), or the runner image | Only the new test cases. Added to shape 1 or 2 | [Add a runner](Add-a-runner) |
 
 ```mermaid
 flowchart TD
     start["Which test cases do you run?"]
-    old["Alyvix 4 test cases<br/>(desktop applications, the agent)"]
+    old["Alyvix 3 test cases<br/>(desktop applications, the agent)"]
     new["Only new test cases<br/>(runtime and browser, no desktop)"]
     shape1["Shape 1: server with desktop sessions<br/>Install-on-Windows or Install-on-Linux"]
     shape2["Shape 2: server in containers<br/>Install-with-containers"]
@@ -48,7 +48,7 @@ flowchart TD
     shape2 -->|"more capacity or another place: add"| shape3
 ```
 
-_How to choose. Shape 1 is needed as soon as one Alyvix 4 test case must run. A runner (shape 3)
+_How to choose. Shape 1 is needed as soon as one Alyvix 3 test case must run. A runner (shape 3)
 can be added to either of the other two._
 
 If you are not sure what the old and the new test cases are, read

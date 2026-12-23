@@ -5,7 +5,7 @@ SPDX-License-Identifier: AGPL-3.0-or-later
 
 # Install on Windows
 
-This page installs **shape 1 on Windows**: a server with desktop sessions that runs Alyvix 4 test
+This page installs **shape 1 on Windows**: a server with desktop sessions that runs Alyvix 3 test
 cases. At the end, one agent runs one test case. To run the new test cases too, add a runner
 afterwards ([Add a runner](Add-a-runner)).
 
@@ -17,8 +17,8 @@ The example values used on this page:
 | --- | --- |
 | Installation folder | `C:\Program Files\Alyvix` |
 | Configuration and state folder | `C:\ProgramData\Alyvix` (fixed) |
-| Folder of the Alyvix 4 test cases | `C:\AlyvixTestCases` |
-| Python of Alyvix 4 | `C:\Program Files\Python312` |
+| Folder of the Alyvix 3 test cases | `C:\AlyvixTestCases` |
+| Python of Alyvix 3 | `C:\Program Files\Python312` |
 | Database role and database | `alyvix`, `alyvix_server` |
 | Tenant | `demo` |
 | Agent account | `alyvix01` |
@@ -26,7 +26,7 @@ The example values used on this page:
 ```mermaid
 flowchart TD
     s1["1. PostgreSQL with TLS"]
-    s2["2. Python with Alyvix 4 and a browser"]
+    s2["2. Python with Alyvix 3 and a browser"]
     s3["3. Remote Desktop"]
     s4["4. Files of the server"]
     s5["5. config.json"]
@@ -35,7 +35,7 @@ flowchart TD
     s8["8. Administrator token"]
     s9["9. First agent account"]
     s10["10. First test case"]
-    s1 -->|"database ready"| s2 -->|"agents can run Alyvix 4"| s3 -->|"desktops can open"| s4
+    s1 -->|"database ready"| s2 -->|"agents can run Alyvix 3"| s3 -->|"desktops can open"| s4
     s4 -->|"executable and agent in place"| s5 -->|"settings written"| s6
     s6 -->|"server id exists"| s7 -->|"seats available"| s8 -->|"API usable"| s9 -->|"desktop open"| s10
 ```
@@ -46,14 +46,14 @@ _The order of the steps. Each step needs the one before it._
 
 The installer `alyvix-server-<version>-x64.msi` does steps 4, 5 and 6 for you: it copies the
 files, asks the settings, writes `config.json`, registers the two services and starts them. You
-still do steps 1 to 3 before it (the installer does not install PostgreSQL, Python or Alyvix 4)
+still do steps 1 to 3 before it (the installer does not install PostgreSQL, Python or Alyvix 3)
 and steps 7 to 10 after it.
 
 Until a release is published, the installer is an artifact of the workflow **Windows installer**
 of the repository (Actions > Windows installer > the last run > Artifacts). The download holds
 the `.msi` and `alyvix-server.exe`; the executable alone is what step 1.3 needs.
 
-1. Do steps [1](#1-postgresql-with-tls), [2](#2-python-with-alyvix-4-and-a-browser) and
+1. Do steps [1](#1-postgresql-with-tls), [2](#2-python-with-alyvix-3-and-a-browser) and
    [3](#3-remote-desktop).
 2. Open the `.msi`. Windows asks for an administrator when the installation starts. The package
    is not signed yet, so Windows shows "Unknown publisher".
@@ -65,7 +65,7 @@ the `.msi` and `alyvix-server.exe`; the executable alone is what step 1.3 needs.
    | What to install | The server, or only the files of a runner for a server on another machine | Alyvix Server |
    | Destination Folder | The installation folder | `C:\Program Files\Alyvix` |
    | Database | Host, port, database, role, password, and the `root.crt` of the authority that signed the certificate of PostgreSQL | `localhost`, `5432`, `alyvix_server`, `alyvix`, the password of step 1.2, `C:\ProgramData\Alyvix\db-tls\root.crt` |
-   | Alyvix 4 test cases | The Python folder of step 2 and the folder of the test cases. Empty both if this server runs only new test cases | `C:\Program Files\Python312`, `C:\AlyvixTestCases` |
+   | Alyvix 3 test cases | The Python folder of step 2 and the folder of the test cases. Empty both if this server runs only new test cases | `C:\Program Files\Python312`, `C:\AlyvixTestCases` |
    | New test cases | Whether the server also runs the new test cases, and where the runners connect | not ticked (see [Add a runner](Add-a-runner) later) |
    | Ports and log | The HTTPS port, the internal port, the log level | `443`, `7443`, `error` |
 
@@ -178,11 +178,11 @@ finds the server as it was.
 More on the database, a remote PostgreSQL and the move from the old database:
 [Database](Database).
 
-## 2. Python with Alyvix 4 and a browser
+## 2. Python with Alyvix 3 and a browser
 
 1. Install Python **for all users** in a folder that only administrators can change, for example
    `C:\Program Files\Python312`. Every agent account runs this Python.
-2. Install Alyvix 4 into it as its guide says:
+2. Install Alyvix 3 into it as its guide says:
    [Get started with Alyvix](https://alyvix.com/learn/getting_started.html).
 3. Install the packages that the agent needs:
 
@@ -190,7 +190,7 @@ More on the database, a remote PostgreSQL and the move from the old database:
    & "C:\Program Files\Python312\python.exe" -m pip install gevent flask requests cryptography opencv-python numpy playwright
    ```
 
-4. Give Alyvix 4 a browser for its web steps. It starts the Chromium of Playwright and, when it
+4. Give Alyvix 3 a browser for its web steps. It starts the Chromium of Playwright and, when it
    is missing, Google Chrome. The simplest choice for many agent accounts is Google Chrome
    installed for all users. To use the Chromium of Playwright instead, install it into a shared
    folder that every agent account reads:
@@ -401,7 +401,7 @@ Invoke-RestMethod -Headers $headers "$api/super-admin/license_status"
 
 ## 10. First test case
 
-1. Copy a test case made with Alyvix 4 (`login.alyvix`) into the folder of the tenant, which the
+1. Copy a test case made with Alyvix 3 (`login.alyvix`) into the folder of the tenant, which the
    orchestrator has created and protected:
 
    ```powershell

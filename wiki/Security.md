@@ -52,7 +52,7 @@ up to 30 seconds and then get the answer 503, which says to try again.
 - **Linux:** the master key is a raw file, `root:root 0600`. Whoever reads it decrypts every
   secret.
 - In the store: the database password (when it came from `config.json`), the agent passwords, the
-  keys of encrypted Alyvix 4 test cases, the certificates, keys and headers of the channels, the
+  keys of encrypted Alyvix 3 test cases, the certificates, keys and headers of the channels, the
   secrets of the tenants of the new test cases.
 - The database holds no secret. The API never shows a secret again: it shows `********`.
 - Logs print `********` in place of a secret.
@@ -110,7 +110,7 @@ otherwise.
    enrolled: whoever holds them can connect as that runner and receive the runs of its tenant,
    with their secrets. And **`runners.json`** of the server: whoever can change it decides which
    runners get the runs of a tenant.
-5. **The folders of the programs**: the installation folder, the Python of Alyvix 4, the runtime
+5. **The folders of the programs**: the installation folder, the Python of Alyvix 3, the runtime
    and the browsers of the runners. Whoever can change them runs code as the agents, the runners or
    the orchestrator.
 6. **The backups of the database**: they hold the measures and the screenshots.

@@ -7,9 +7,9 @@ SPDX-License-Identifier: AGPL-3.0-or-later
 
 | Word | Meaning |
 | --- | --- |
-| **Agent** | The program `alyvix_client.py` that runs in a desktop session as an agent account and runs the Alyvix 4 test cases. Also the row of the API that describes it (`/v6/{tenant_name}/sessions`) |
+| **Agent** | The program `alyvix_client.py` that runs in a desktop session as an agent account and runs the Alyvix 3 test cases. Also the row of the API that describes it (`/v6/{tenant_name}/sessions`) |
 | **Agent account** | The operating system account, with a password, in whose desktop an agent runs. One account for one agent |
-| **Alyvix 4 test case** | A test case made with Alyvix 4, a `.alyvix` file in the tenant folder. Run by an agent in a desktop. Also called an old test case |
+| **Alyvix 3 test case** | A test case made with Alyvix 3, a `.alyvix` file in the tenant folder. Run by an agent in a desktop. Also called an old test case |
 | **Alyvix runtime** | The Python package `alyvix_alpha` with its browsers, which executes a new test case on a runner |
 | **Allow list** | The Python packages, with their hashes, that the new test cases of a tenant may use |
 | **Channel** | Where the measures of a tenant are sent: a NATS server (line protocol) or an OpenTelemetry collector (OTLP). A tenant may have several |
@@ -22,7 +22,7 @@ SPDX-License-Identifier: AGPL-3.0-or-later
 | **Logon task** | What starts the agent when the agent account logs on: a Task Scheduler task on Windows, an XDG autostart entry on Linux |
 | **mapping.json** | The rules that turn the claims of a signed token into roles and tenants |
 | **Master key** | The key that encrypts the secrets store |
-| **Measure** | A timed step of a test case: a transaction of an Alyvix 4 test case, or a span with an item of a new one |
+| **Measure** | A timed step of a test case: a transaction of an Alyvix 3 test case, or a span with an item of a new one |
 | **New test case** | A test case made with the new Alyvix tools, stored in the server, run by a runner without a desktop. Its routes are under `/alpha/v1` |
 | **Orchestrator** | The role of `alyvix-server` that holds the secrets and does all the work that needs them. Runs as LocalSystem or root |
 | **Personal access token** | A token that starts with `axp_`, made by a user for scripts, valid for `/alpha/v1` only |

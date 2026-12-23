@@ -3,7 +3,7 @@
 
 //! The pass of the cleaner that keeps every tenant within its storage quota
 //! (`repositories::storage`). It counts again what each tenant stores; a tenant above
-//! [`ROOM_PERCENT`] of its quota loses its oldest runs, of the new test cases and of Alyvix 4,
+//! [`ROOM_PERCENT`] of its quota loses its oldest runs, of the new test cases and of Alyvix 3,
 //! until it is back there; then the pictures that no run shows any more are swept and the tenants
 //! are counted again. The archives of the revisions and the files of a tenant are never removed.
 
@@ -80,7 +80,7 @@ async fn make_room(db: &DatabaseConnection, alpha: bool, default_mb: u32, now: D
             if runs + measures > 0 {
                 trimmed = true;
                 tracing::info!(
-                    "Tenant {tenant_id} ({name}) used {} of its {quota_mb} MiB: {runs} runs and {measures} measures of Alyvix 4 that started before {before} were removed to bring it to {ROOM_PERCENT} %",
+                    "Tenant {tenant_id} ({name}) used {} of its {quota_mb} MiB: {runs} runs and {measures} measures of Alyvix 3 that started before {before} were removed to bring it to {ROOM_PERCENT} %",
                     used.total() / MIB
                 );
             }
@@ -96,7 +96,7 @@ async fn make_room(db: &DatabaseConnection, alpha: bool, default_mb: u32, now: D
     Ok(())
 }
 
-/// When the oldest run of the tenant started, of the new test cases or of Alyvix 4.
+/// When the oldest run of the tenant started, of the new test cases or of Alyvix 3.
 async fn oldest_run(db: &DatabaseConnection, alpha: bool, tenant_id: i32) -> Result<Option<DateTime<Utc>>, DbErr> {
     let mut oldest: Option<DateTime<Utc>> = None;
     if alpha {
@@ -161,7 +161,7 @@ mod tests {
         db.query_all_raw(statement(sql, values)).await.unwrap().iter().map(|row| row.try_get_by(0_usize).unwrap()).collect()
     }
 
-    /// A run of Alyvix 4 of the tenant in the measures of the test case 7, `hours` before now: two
+    /// A run of Alyvix 3 of the tenant in the measures of the test case 7, `hours` before now: two
     /// measures, each with a picture of 100 characters.
     async fn measures_of(db: &DatabaseConnection, tenant_id: i32, hours: i64) {
         let taken = (now() - Duration::hours(hours)).timestamp_nanos_opt().unwrap();
@@ -210,7 +210,7 @@ mod tests {
         let written = used(db, ours).await;
         assert!(written > 2200 + 1000, "{written}");
 
-        // The pictures of the measures of Alyvix 4, as they were sent.
+        // The pictures of the measures of Alyvix 3, as they were sent.
         measures_of(db, ours, 1).await;
         assert_eq!(used(db, ours).await, written + 200);
 
@@ -297,7 +297,7 @@ mod tests {
         assert_eq!(hours_of_runs(db, acme).await, ["1", "2", "3"]);
         let used_bytes = 1_100_000 + 3 * (16 + 3);
         assert_eq!(room(db, acme, 51_200).await.unwrap(), Err(Full { used_bytes, quota_mb: 1 }));
-        // Its measures of Alyvix 4 are kept, without their pictures, which alone would count.
+        // Its measures of Alyvix 3 are kept, without their pictures, which alone would count.
         measures_of(db, acme, 1).await;
         let bare = "SELECT count(*)::text FROM performances_7 WHERE tenant_id = $1 AND transaction_screenshot IS NULL";
         assert_eq!((texts(db, bare, vec![acme.into()]).await, used(db, acme).await), (vec!["2".to_owned()], used_bytes));

@@ -83,7 +83,7 @@ expiration date and `licensed_sessions`.
 
 ## Seats
 
-- Each **agent** (Alyvix 4 test cases) holds one seat, also when idle. The first agents by id, up
+- Each **agent** (Alyvix 3 test cases) holds one seat, also when idle. The first agents by id, up
   to the number of seats, are licensed; the others get no desktop.
 - Each **run of a new test case** in progress holds one seat, from the seats that the agents leave
   free, and never more than the slots of the runners.

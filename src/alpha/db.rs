@@ -80,7 +80,7 @@ pub mod testing {
     }
 
     impl TestDatabase {
-        /// A new database with the public schema of Alyvix 4 and nothing else.
+        /// A new database with the public schema of Alyvix 3 and nothing else.
         pub async fn create() -> Self {
             let options = PgConnectOptions::from_str(&std::env::var("ALYVIX_TEST_DATABASE_URL").expect(NEEDS_SERVER)).unwrap();
             let server = connect(options.clone()).await;
@@ -176,7 +176,7 @@ pub(crate) mod tests {
         let schemas = "SELECT count(*) FROM pg_namespace WHERE nspname = 'alpha'";
         let public = "SELECT count(*) FROM public.seaql_migrations";
 
-        // Without the switch nobody calls `migrate`: the database is the one of Alyvix 4.
+        // Without the switch nobody calls `migrate`: the database is the one of Alyvix 3.
         assert!(!schema_is_current(db).await.unwrap());
         assert_eq!(count(db, schemas, vec![]).await, 0);
         let applied = count(db, public, vec![]).await;

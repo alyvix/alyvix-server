@@ -25,7 +25,7 @@ only what an administrator of a container installation needs, and links to the r
 | The capability set of the server container                                  | **Checked**  |
 | A runner container that enrols, connects outwards and relays one command    | **Checked** with a stand-in for the orchestrator (runtime repository, `spikes/s7-runner-containers`) |
 | The role `runner` in the server executable, the runner endpoint, the scheduler of headless runs | **Designed** |
-| Agents in desktop sessions (Alyvix 4 test cases)                            | **Host**; not supported in a container |
+| Agents in desktop sessions (Alyvix 3 test cases)                            | **Host**; not supported in a container |
 | The two images `alyvix-server` and `alyvix-runner`, Compose file, Helm chart | **Designed** |
 
 So today a container installation starts, serves the public API and keeps its data safe, but it
@@ -325,7 +325,7 @@ There are two kinds of test case, and they execute in different places.
 
 | Kind | Executed by | Where | Mark |
 | --- | --- | --- | --- |
-| Alyvix 4 test cases (they drive a real desktop) | An **agent** inside the desktop session of an operating system account | Windows and Linux hosts | **Host** |
+| Alyvix 3 test cases (they drive a real desktop) | An **agent** inside the desktop session of an operating system account | Windows and Linux hosts | **Host** |
 | New test cases (browser automation, vision and text on pages) | A **run** started by a **runner** | Runner containers; on hosts also as local runs | **Designed** |
 
 ### 5.1 Agents in desktop sessions (hosts only)

@@ -7,7 +7,7 @@
 //!
 //! What counts is what grows with the use of a tenant: the archives of the revisions, the files of
 //! the tenant, the pictures and the artifacts of the runs (schema `alpha`), and the pictures of
-//! the measures of Alyvix 4. The other rows of a run, the table `log` and the tenant folders on
+//! the measures of Alyvix 3. The other rows of a run, the table `log` and the tenant folders on
 //! disk do not count. Every write adds what it stores, in its own transaction ([`add`]); the
 //! cleaner counts again from the tables in every pass ([`count`]), which takes away what the
 //! retention and the trim removed.

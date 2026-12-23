@@ -281,7 +281,7 @@ impl Queue {
 /// A slot of the pool of the orchestrator, with the connection of its runner.
 type Taken = Slot<oneshot::Sender<Job>>;
 
-/// Whether now is inside the timeperiod of the schedule, with the function that Alyvix 4 uses.
+/// Whether now is inside the timeperiod of the schedule, with the function that Alyvix 3 uses.
 /// A schedule without one is always inside; one whose timeperiod cannot be read never is.
 pub async fn in_timeperiod(db: &impl ConnectionTrait, schedule: &Schedule) -> Result<bool, DbErr> {
     let Some(id) = schedule.timeperiod_id else {

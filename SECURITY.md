@@ -554,7 +554,7 @@ Every TLS configuration of the program uses an explicitly chosen crypto provider
   stop the server for every tenant: by default 50 GiB (`server.tenant_storage_quota_mb`), or the
   quota that an administrator gives the tenant. It counts the test case files of the revisions,
   the files of the tenant, the screenshots and artifacts of the runs and the screenshots of the
-  measures of Alyvix 4. A tenant at its quota stores nothing more that counts (its uploads are
+  measures of Alyvix 3. A tenant at its quota stores nothing more that counts (its uploads are
   refused, its runs are stored as failed without their report, the measures of its agents are
   stored without their screenshots), and the
   cleaner removes its oldest runs above 90 % (`docs/alpha.md`, "Storage quota of a tenant"). It

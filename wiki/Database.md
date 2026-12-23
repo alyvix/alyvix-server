@@ -5,7 +5,7 @@ SPDX-License-Identifier: AGPL-3.0-or-later
 
 # Database
 
-The server keeps its data in PostgreSQL: the configuration, the measures of the Alyvix 4 test
+The server keeps its data in PostgreSQL: the configuration, the measures of the Alyvix 3 test
 cases, the runs of the new test cases and the log. It never keeps a secret there: passwords, keys
 and certificates of channels are in the secrets store of the orchestrator (see [Security](Security)).
 
@@ -83,7 +83,7 @@ The connections use the search path `"$user",public,alpha`.
 
 Main tables of `public`: `tenants`, `agents` (the agent accounts), `testcases`, `agent_testcases`
 (which test case runs on which agent), `tags`, `tags_testcases`, `timeperiods`, `settings`, `log`, the channel tables
-`nats_influx` and `open_telemetry`, and one table of measures for each Alyvix 4 test case.
+`nats_influx` and `open_telemetry`, and one table of measures for each Alyvix 3 test case.
 
 The schema `alpha` holds the test cases and their revisions, the schedules, the runners, the
 personal access tokens, the parameters, files and package lists of the tenants, and the runs. The

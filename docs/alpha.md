@@ -3,7 +3,7 @@
 Back to the [README](../README.md).
 
 The new test cases are graphs that run headless: they need no desktop and no agent. Their code is
-in `src/alpha`, next to the code of Alyvix 4, which is not changed.
+in `src/alpha`, next to the code of Alyvix 3, which is not changed.
 
 ## The switch
 
@@ -21,7 +21,7 @@ Everything of the new test cases is behind one key of `config.json`:
 | Key | Default | Meaning |
 | --- | --- | --- |
 | `alpha.enabled` | `false` | Turns the new test cases on. While it is `false` the server works exactly as before: no route under `/alpha/v1`, no route of the internal endpoint, no detection at start, no schema `alpha` in the database. |
-| `alpha.runtime_home` | empty | Folder of the Python executable of the runtime of the new test cases. It is an environment of its own, apart from `system.python_home` of Alyvix 4. Empty: no test case runs on this machine. |
+| `alpha.runtime_home` | empty | Folder of the Python executable of the runtime of the new test cases. It is an environment of its own, apart from `system.python_home` of Alyvix 3. Empty: no test case runs on this machine. |
 | `alpha.runner.listen` | empty | Address and port where the orchestrator listens for runners, for example `0.0.0.0:7444`. Empty: no runner can connect. See [Runners](#runners). |
 
 As every key, they can be set with a variable: `ALYVIX_ALPHA__ENABLED=true`,
@@ -99,12 +99,12 @@ web server through the internal endpoint, as every other thing the web server ca
 - **Nothing is started to find them.** The orchestrator is LocalSystem or root and never starts a
   program from a path that a configuration value chooses. The version of the runtime is read from
   the file `alyvix_alpha-<version>.dist-info/METADATA` of its `site-packages`
-  (`src/integrations/core_version.rs`, the code that reads the version of Alyvix 4).
+  (`src/integrations/core_version.rs`, the code that reads the version of Alyvix 3).
 - **A container** is known by a file that the engine leaves (`/.dockerenv`, `/run/.containerenv`,
   `/run/systemd/container`) or by a variable (`KUBERNETES_SERVICE_HOST`, `container`). An image
   for an engine that leaves no mark sets `container` itself.
 - **In a container the desktop jobs do not start**: the watcher of the desktops, the keeper and
-  its logon tasks. Nothing else of Alyvix 4 changes, and on a host they start as before, whether
+  its logon tasks. Nothing else of Alyvix 3 changes, and on a host they start as before, whether
   `xrdp` was found or not.
 - **The report** is written once at every start on standard error, whatever `server.log_level`
   is, so the journal of systemd and the log of a container have it:
@@ -1250,7 +1250,7 @@ the web server.
 
 ## Database: the schema `alpha`
 
-The new test cases use the database of Alyvix 4 and a schema of their own. Tenants and
+The new test cases use the database of Alyvix 3 and a schema of their own. Tenants and
 timeperiods are the tables of the public schema, so there is one place for tenants. Everything
 else is in `alpha`, and `DROP SCHEMA alpha CASCADE` takes all of it away.
 
@@ -1601,7 +1601,7 @@ gives away the seats and the slots that are free._
   missed.
 - **One run for each schedule.** A schedule that is due while its run before waits or goes on is
   skipped, and the log says so. "Run now" is never skipped for that.
-- **The timeperiod** is evaluated with the function of Alyvix 4, on the local clock of the server.
+- **The timeperiod** is evaluated with the function of Alyvix 3, on the local clock of the server.
   Outside it nothing is queued. A schedule whose timeperiod was deleted runs always.
 - **The license** is read through one function, `parallel_runs`:
   `min(slots, sessions_number - desktop sessions that hold a seat)`. The slots are the local ones
@@ -1881,7 +1881,7 @@ A database that answers again after an outage was not tried.
 
 After a run got its row, the orchestrator sends it to the channels of the tenant of the run: the
 OpenTelemetry channels get a trace and a gauge for each measure, the NATS channels get version 2
-of the line protocol. The channels are the ones of Alyvix 4 (`/super-admin/otel`,
+of the line protocol. The channels are the ones of Alyvix 3 (`/super-admin/otel`,
 `/super-admin/nats-influxdb`), with their credentials from the secrets store. The code is in
 `src/alpha/publication.rs` (what is sent), `src/services/publication.rs: schedule_run` (when) and
 `src/integrations/` (how: `nats.rs: publish_v2`, `otel.rs: send_metric`).
@@ -1918,7 +1918,7 @@ task; the reading of the database and every channel have their own time limit._
   outside the timeperiod of its schedule has no row and is not published, and a report that was
   stored already is not published again. An uploaded run is not published (see
   [Uploading a report](#uploading-a-report)).
-- **A task of its own for each run**, as the measures of Alyvix 4: the job that stores the runs
+- **A task of its own for each run**, as the measures of Alyvix 3: the job that stores the runs
   never waits for a channel, so a collector that does not answer delays no run. The task ends
   within 60 seconds, so the tasks under way are at most the runs stored in the last minute. When
   the server stops, it waits for them at most 15 seconds after the last run is stored.
@@ -1954,13 +1954,13 @@ the attribute `status`.
 | `warning_ms`, `critical_ms`, `timeout_ms` | measure | The limits that the measure has |
 | `metric.<name>` | measure | Each metric of the span, for example `metric.ttfb`, or `metric.score.c1` for the score of a component of a step of vision: the name of the metric is kept as it is, dots included |
 
-The resource of each signal is the one of the traces of Alyvix 4: `service.name`,
+The resource of each signal is the one of the traces of Alyvix 3: `service.name`,
 `service.version`, `host.name`, `deployment.environment` and `tenant_secret` of the channel.
 
 ### OpenTelemetry: the gauge
 
 Traces and gauges go to the same collector. The endpoint of a channel is the address of the
-collector: the traces go to `<endpoint>/v1/traces`, as for Alyvix 4, and the gauges to
+collector: the traces go to `<endpoint>/v1/traces`, as for Alyvix 3, and the gauges to
 `<endpoint>/v1/metrics`, OTLP over HTTP with protobuf.
 
 | Metric | Unit | Value | Attributes |
@@ -2094,11 +2094,11 @@ protocol.
 ## Retention
 
 The runs of the new test cases, their pictures and the editing leases are deleted by
-`src/alpha/retention.rs: pass`, a step of the cleaner of Alyvix 4 (`src/services/cleaner.rs`,
+`src/alpha/retention.rs: pass`, a step of the cleaner of Alyvix 3 (`src/services/cleaner.rs`,
 see `docs/data.md`), only with the switch on. It is a step of the cleaner and not a job of its
 own, so it runs when the cleaner runs (when the orchestrator starts, every 20 minutes, and right
 after a change of a retention period), with the same two settings of the settings row, and the
-lock of the cleaner keeps two passes apart. It runs before the measures of Alyvix 4 are cleaned;
+lock of the cleaner keeps two passes apart. It runs before the measures of Alyvix 3 are cleaned;
 it logs each of its failures and gives none back, so neither part stops the other.
 
 | Step | What is deleted | When |
@@ -2108,7 +2108,7 @@ it logs each of its failures and gives none back, so neither part stops the othe
 | Pictures | A row of `blobs` | No screenshot of a run shows it, it is not the base of another picture, and it was stored more than `BLOB_MARGIN` (1 hour) ago |
 | Leases | A row of `edit_leases` | The lease has ended: nothing reads it any more |
 
-- **Successful and failed.** The cleaner of Alyvix 4 tells them apart by `test_case_exit`
+- **Successful and failed.** The cleaner of Alyvix 3 tells them apart by `test_case_exit`
   (`true` or not). Here a run is successful when its exit is `ok`, `warning` or `critical`, and
   failed when it is `failed`: the same line that the publication draws, where only a `failed` run
   has the error status. A run that never started, lost its runner or had its report refused is
@@ -2116,7 +2116,7 @@ it logs each of its failures and gives none back, so neither part stops the othe
 - **The start counts, not the end.** A run expires by `started_at`, the column of the partitions
   and of the check of an upload, so a month, a run and an upload are measured on the same clock.
   A run is at most `alpha.run_time_limit_minutes` long.
-- **Every tenant, the global settings.** As in Alyvix 4, the two periods are the ones of the
+- **Every tenant, the global settings.** As in Alyvix 3, the two periods are the ones of the
   settings row and hold for every tenant.
 - **No run in progress.** The rows of a run are written when the run has ended, in one
   transaction, so nothing that the retention reads is a run in progress.
@@ -2125,9 +2125,9 @@ it logs each of its failures and gives none back, so neither part stops the othe
   large backlog is so many small transactions, and the batches go on until one is not full.
 - **No `VACUUM FULL`.** A dropped month gives its space back at once; the space of deleted rows is
   used again after the autovacuum of PostgreSQL. (After a change of a retention period the cleaner
-  of Alyvix 4 still ends with `VACUUM (FULL, ANALYZE)` of the whole database, and that includes
+  of Alyvix 3 still ends with `VACUUM (FULL, ANALYZE)` of the whole database, and that includes
   the tables of `alpha`.)
-- **A retention of zero or less.** The cleaner of Alyvix 4 deletes every row up to now with zero,
+- **A retention of zero or less.** The cleaner of Alyvix 3 deletes every row up to now with zero,
   and also rows of the future with a negative value. Here a negative value counts as zero, as for
   the check of an upload: every run that started before now is deleted, and every month but the
   one of now is dropped (and the month before it, in the first hour of a month). A retention so
@@ -2185,7 +2185,7 @@ sequenceDiagram
     end
     P->>D: delete the edit_leases that ended
     P-->>C: nothing: a step that fails is logged once and the next step goes on
-    C->>D: the log rows and the measures of Alyvix 4, as before
+    C->>D: the log rows and the measures of Alyvix 3, as before
 ```
 
 _One pass of the retention. Each step stands alone: when one fails it is logged, and the pass
@@ -2237,7 +2237,7 @@ limit. An administrator of the server reads and sets it:
 (`testcase_revisions.size_bytes`), the files of the tenant (`tenant_files.size_bytes`), the pictures
 of the runs (`blobs.size_bytes`, a column that the database computes from `data`, so the count
 does not read the pictures), the artifacts of the runs (`run_artifacts.size_bytes`), and the
-pictures of the measures of Alyvix 4 (the three picture columns of `performances_<testcase_id>`).
+pictures of the measures of Alyvix 3 (the three picture columns of `performances_<testcase_id>`).
 The other rows of a run (spans, values, metrics), the table `log` and the tenant folders on disk do
 not count: the folders are written by the accounts of the agents, not by the server, and the quota
 of the file system is the tool for them.
@@ -2246,7 +2246,7 @@ of the file system is the tool for them.
 transaction and as its last step (`storage::add`, which locks the row of the tenant until the
 commit): a revision its archive, a file its size less the file it replaces, a stored run the
 archive of a new revision, the pictures that the tenant did not have and its artifacts, the
-measures of Alyvix 4 the length of their pictures as they were sent. The cleaner counts again from
+measures of Alyvix 3 the length of their pictures as they were sent. The cleaner counts again from
 the tables in every pass (`storage::count`), which takes away what the retention, the trim and the
 deletions removed; for the measures it takes the size that PostgreSQL keeps for each picture
 (`pg_column_size`, after its compression), so the count reads no picture.
@@ -2257,16 +2257,16 @@ deletions removed; for the measures it takes the size that PostgreSQL keeps for 
 | --- | --- |
 | A new test case, a saved revision, a file, an uploaded report | 422 `storage_full`, with the numbers and what to do: "This tenant has no room left on the server (51200 of 51200 MiB). The server removes its oldest runs to make room: try again in some minutes. If it happens again, an administrator of the server can raise the storage quota of the tenant." |
 | A run of the scheduler with a report in the spool | The report is not read: the run is stored as failed with the code `storage_full` and a message of the same kind, and the report file is deleted |
-| The measures of an agent of Alyvix 4 (`/agent/v1/performances/{testcase_id}`) | The measures are stored, because their rows do not count, but without their pictures (the three picture columns are `NULL`), and they are published as always. The agent does not send them again, so a refusal would lose them. The log has one warning for a tenant in each pass of the cleaner, not one for each request |
+| The measures of an agent of Alyvix 3 (`/agent/v1/performances/{testcase_id}`) | The measures are stored, because their rows do not count, but without their pictures (the three picture columns are `NULL`), and they are published as always. The agent does not send them again, so a refusal would lose them. The log has one warning for a tenant in each pass of the cleaner, not one for each request |
 
 The check is made before the write (`storage::room`), not in its transaction: writes of one tenant
 that run at the same moment may each pass it and go over the limit by their own size.
 
 **The pass** (`src/services/storage.rs: pass`) is a step of the cleaner, after the retention of the
-new test cases and of the measures of Alyvix 4, so it counts what they left. A tenant above 90 % of
+new test cases and of the measures of Alyvix 3, so it counts what they left. A tenant above 90 % of
 its limit loses its oldest runs until it is at 90 %. One cut-off time is used for both stores: the
 runs of the new test cases (`alpha.runs.started_at`, deleted in batches of 500 as the retention
-deletes them; the foreign keys take the rest) and the runs of the measures of Alyvix 4 (every
+deletes them; the foreign keys take the rest) and the runs of the measures of Alyvix 3 (every
 measure of a run that has a measure before the cut-off). The cut-off keeps the newest part of the
 time since the oldest run, in proportion to the room that the runs may take: with 100 bytes of runs
 and room for 60, the newest 60 % of the time stays. When the bytes are not spread evenly, a second
@@ -2282,7 +2282,7 @@ sequenceDiagram
     participant Q as repositories/storage.rs
     participant R as alpha/retention.rs
     participant D as PostgreSQL
-    C->>R: retention::pass (switch on), then the measures of Alyvix 4 by their retention
+    C->>R: retention::pass (switch on), then the measures of Alyvix 3 by their retention
     C->>S: pass(db, alpha, server.tenant_storage_quota_mb, now)
     S->>Q: count: the bytes of each tenant from the tables
     Q->>D: SUM of size_bytes and of pg_column_size, UPDATE tenants.storage_used_bytes
@@ -2301,7 +2301,7 @@ _One pass of the storage quota. The count first, then the trim of the tenants ne
 the sweep of the pictures that the trimmed runs showed, and the count again. The info line of the
 log says for each trimmed tenant how many runs and measures went and the cut-off._
 
-With the switch `alpha.enabled` off only the measures of Alyvix 4 count, and the route that sets the
+With the switch `alpha.enabled` off only the measures of Alyvix 3 count, and the route that sets the
 quota of a tenant is not there: `config.json` sets the limit.
 
 ### Limits
@@ -2313,7 +2313,7 @@ quota of a tenant is not there: `config.json` sets the limit.
 - A deletion (a file, a test case) frees its room at the next pass of the cleaner, not at once.
   The count after a pass can miss a write that was being stored during the pass until the next
   pass.
-- The measures of a test case of Alyvix 4 without a tenant count for no tenant.
+- The measures of a test case of Alyvix 3 without a tenant count for no tenant.
 - The tenant folders on disk and the table `log` are not part of the quota.
 
 ### Tests
@@ -2323,13 +2323,13 @@ quota of a tenant is not there: `config.json` sets the limit.
 in `alpha::ingest`):
 
 - Each write adds what it stores (a test case, a new revision, the same content again, a file and a
-  smaller one in its place, a report with its revision, pictures and log, measures of Alyvix 4),
+  smaller one in its place, a report with its revision, pictures and log, measures of Alyvix 3),
   and the pass counts the same bytes from the tables; a count that went wrong is set right.
 - A tenant at 2 MB of runs and measures with a quota of 1 MiB (the default of the server) keeps its
   four newest runs and its newer measures, its pictures of the runs that went are swept in the same
   pass, and it ends below 90 %; a tenant with a quota of its own and one with 0 lose nothing; a
   second pass removes nothing.
-- A tenant whose revisions alone are above its quota loses no run, and its measures of Alyvix 4
+- A tenant whose revisions alone are above its quota loses no run, and its measures of Alyvix 3
   are stored without their pictures; without the schema only the measures count.
 - A run of the spool of a tenant without room is stored as failed with `storage_full` and the
   numbers, nothing of its report is stored and the file is deleted.

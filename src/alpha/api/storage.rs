@@ -58,7 +58,7 @@ pub async fn read_storage(_: RequireAdmin, ValidPath(path): ValidPath<TenantPath
 
 #[utoipa::path(
     put, path = "/super-admin/tenants/{tenant_id}/storage", tag = "storage", summary = "Set the storage quota of a tenant",
-    description = "A tenant that uses all of its quota cannot create test cases, save revisions, store files or upload runs (`storage_full`), its runs are stored as failed with `storage_full`, and the measures of its agents of Alyvix 4 are refused. Above 90 % of its quota the cleaner removes its oldest runs; its test cases and files are never removed.",
+    description = "A tenant that uses all of its quota cannot create test cases, save revisions, store files or upload runs (`storage_full`), its runs are stored as failed with `storage_full`, and the measures of its agents of Alyvix 3 are refused. Above 90 % of its quota the cleaner removes its oldest runs; its test cases and files are never removed.",
     params(("tenant_id" = i32, Path)),
     request_body = StorageBody,
     responses((status = 200, body = TenantStorage), (status = 401, body = ErrorBody), (status = 403, body = ErrorBody), (status = 404, body = ErrorBody), (status = 422, body = ErrorBody))

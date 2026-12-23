@@ -39,7 +39,7 @@ impl Capability {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Capabilities {
-    /// The desktops of the agents can be kept (Alyvix 4 test cases).
+    /// The desktops of the agents can be kept (Alyvix 3 test cases).
     pub desktop_sessions: Capability,
 }
 

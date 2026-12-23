@@ -79,7 +79,7 @@ static KEYS: [Key; 14] = [
         name: "system.python_home",
         kind: Kind::Text,
         property: "PYTHON_HOME",
-        help: "Folder of the Python with Alyvix 4, which runs the old test cases",
+        help: "Folder of the Python with Alyvix 3, which runs the old test cases",
         required: false,
         value: |settings| Some(settings.python_home().to_owned()),
     },

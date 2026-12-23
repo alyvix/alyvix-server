@@ -37,7 +37,7 @@ fn existing_file(path: PathBuf) -> Option<String> {
 }
 
 /// Windows: the Python and the PostgreSQL that their installers wrote in the registry (64-bit
-/// view), and `C:\alyvix_testcases` when it exists. A Python that has Alyvix 4 comes before one
+/// view), and `C:\alyvix_testcases` when it exists. A Python that has Alyvix 3 comes before one
 /// that has not, then the newest version first.
 #[cfg(windows)]
 pub fn found() -> Found {

@@ -69,16 +69,16 @@ wheel on the same kind of system as the runner (Windows or Linux). How to instal
 
 ## Python (shape 1 only)
 
-- The Python of **Alyvix 4**, installed for every user of the machine, in a folder that only
+- The Python of **Alyvix 3**, installed for every user of the machine, in a folder that only
   administrators (Windows) or root (Linux) can change. The agents start it, and every agent
   account runs its code.
-- In that Python: Alyvix 4 and the packages that the agent imports: `gevent`, `flask`,
+- In that Python: Alyvix 3 and the packages that the agent imports: `gevent`, `flask`,
   `requests`, `cryptography`, `opencv-python` (`cv2`) and `numpy`.
-- For the web steps of Alyvix 4 test cases: the Python package `playwright`. Alyvix 4 starts the
+- For the web steps of Alyvix 3 test cases: the Python package `playwright`. Alyvix 3 starts the
   Chromium of Playwright and, when it is missing, the Google Chrome installed on the machine.
-- How to install Alyvix 4 itself is in its own guide:
+- How to install Alyvix 3 itself is in its own guide:
   [Get started with Alyvix](https://alyvix.com/learn/getting_started.html). The server does not
-  install Python or Alyvix 4.
+  install Python or Alyvix 3.
 
 The runners do not use this Python: a runner uses the Python of the Alyvix runtime (see
 [Add a runner](Add-a-runner)).

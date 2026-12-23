@@ -239,8 +239,8 @@ fn page_error(page: &str, property: &dyn Fn(&str) -> String) -> Option<String> {
             let home = property("PYTHON_HOME");
             (!home.is_empty() && !Path::new(&home).join("python.exe").is_file()).then(|| {
                 format!(
-                    "Python folder: {home} has no python.exe. Choose the folder where the Python with Alyvix 4 is installed, \
-                     or empty the field if this server runs no Alyvix 4 test case."
+                    "Python folder: {home} has no python.exe. Choose the folder where the Python with Alyvix 3 is installed, \
+                     or empty the field if this server runs no Alyvix 3 test case."
                 )
             })
         }

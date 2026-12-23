@@ -14,7 +14,7 @@ each desktop session, and PostgreSQL.
 | **Orchestrator** | Creates and upgrades the database. Holds the secrets store and the internal certificate authority. Reads the license. Keeps the desktop sessions open and starts the agents. Protects the tenant folders. Schedules the test cases. Receives the measures and sends them to the monitoring channels. Accepts the runners. Deletes old data. | Windows: `LocalSystem`. Linux: `root` | `127.0.0.1:7443` (internal, TLS). The runner endpoint, for example `0.0.0.0:7444`, only when runners are configured |
 | **Web server** | The public HTTPS API (`/v4`, `/v5`, `/v6`, `/alpha/v1`) and its documentation page. Checks the token of every request. Asks the orchestrator for everything that needs a secret or a privilege. | Windows: `NT SERVICE\AlyvixWebServer`, a virtual account with no privilege but `SeChangeNotifyPrivilege`. Linux: `alyvix-web`, with only `CAP_NET_BIND_SERVICE` | `0.0.0.0:443` (`server.port`) |
 | **Runner** | Executes the new test cases with the Alyvix runtime and its browser, and sends the report back. Serves exactly one tenant. | Windows: `NT SERVICE\AlyvixRunner`. Linux: `alyvix-runner`. Container: user `10001` | Nothing. It only connects out to the runner endpoint |
-| **Agent** (`alyvix_client.py`) | Runs inside each desktop session of the server as the account of that session. Runs an Alyvix 4 test case when the orchestrator asks, and sends its measures to the orchestrator. | The operating system account of the agent | `127.0.0.1`, the first free port from 5000 on (HTTPS, client certificate required) |
+| **Agent** (`alyvix_client.py`) | Runs inside each desktop session of the server as the account of that session. Runs an Alyvix 3 test case when the orchestrator asks, and sends its measures to the orchestrator. | The operating system account of the agent | `127.0.0.1`, the first free port from 5000 on (HTTPS, client certificate required) |
 | **PostgreSQL** | Stores the configuration, the measures of the old test cases and the runs of the new ones. | A database role that you create, not a superuser | `5432` (your choice), TLS only |
 
 The service names:
@@ -39,7 +39,7 @@ flowchart LR
         orch["Orchestrator<br/>LocalSystem / root"]
         subgraph desktop["Desktop session of one agent account"]
             agent["Agent<br/>alyvix_client.py"]
-            a4["Alyvix 4 test case"]
+            a4["Alyvix 3 test case"]
         end
         rdp["Remote Desktop / xrdp<br/>127.0.0.2:3389"]
     end

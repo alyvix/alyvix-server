@@ -2,16 +2,16 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 //! Version of an Alyvix package installed in a configured Python, read from the
-//! `<package>-<version>.dist-info/METADATA` file of its site-packages: the core of Alyvix 4
-//! ([`ALYVIX_4`]) or the runtime of the new test cases ([`RUNTIME`]).
+//! `<package>-<version>.dist-info/METADATA` file of its site-packages: the core of Alyvix 3
+//! ([`ALYVIX_3`]) or the runtime of the new test cases ([`RUNTIME`]).
 //!
 //! The file is only read: the orchestrator runs as LocalSystem / root and never starts a program
 //! from a path that a configuration value chooses.
 
 use std::path::{Path, PathBuf};
 
-/// Start of the name of the `.dist-info` folder of the core of Alyvix 4.
-pub const ALYVIX_4: &str = "alyvix-";
+/// Start of the name of the `.dist-info` folder of the core of Alyvix 3.
+pub const ALYVIX_3: &str = "alyvix-";
 /// The same for the runtime of the new test cases, which is another package.
 pub const RUNTIME: &str = "alyvix_alpha-";
 const DIST_INFO_SUFFIX: &str = ".dist-info";
@@ -106,15 +106,15 @@ mod tests {
         std::fs::create_dir_all(&dist_info).unwrap();
         std::fs::write(dist_info.join("METADATA"), "Name: alyvix\nVersion: 3.10.1\n").unwrap();
         let python_home = if cfg!(windows) { home.clone() } else { home.join("bin") };
-        assert_eq!(find_version(&python_home, ALYVIX_4).as_deref(), Some("3.10.1"));
+        assert_eq!(find_version(&python_home, ALYVIX_3).as_deref(), Some("3.10.1"));
         // The runtime of the new test cases is another package: one is never taken for the other.
         assert_eq!(find_version(&python_home, RUNTIME), None);
         let runtime = packages.join("alyvix_alpha-0.4.0.dist-info");
         std::fs::create_dir_all(&runtime).unwrap();
         std::fs::write(runtime.join("METADATA"), "Name: alyvix-alpha\nVersion: 0.4.0\n").unwrap();
         assert_eq!(find_version(&python_home, RUNTIME).as_deref(), Some("0.4.0"));
-        assert_eq!(find_version(&python_home, ALYVIX_4).as_deref(), Some("3.10.1"));
-        assert_eq!(find_version(Path::new("/no/such/python"), ALYVIX_4), None);
+        assert_eq!(find_version(&python_home, ALYVIX_3).as_deref(), Some("3.10.1"));
+        assert_eq!(find_version(Path::new("/no/such/python"), ALYVIX_3), None);
         // The executable of a virtual environment on Windows is one folder down.
         if cfg!(windows) {
             let scripts = home.join("Scripts");

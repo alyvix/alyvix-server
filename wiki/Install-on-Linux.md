@@ -5,7 +5,7 @@ SPDX-License-Identifier: AGPL-3.0-or-later
 
 # Install on Linux
 
-This page installs **shape 1 on Linux**: a server with desktop sessions (xrdp) that runs Alyvix 4
+This page installs **shape 1 on Linux**: a server with desktop sessions (xrdp) that runs Alyvix 3
 test cases. At the end, one agent runs one test case. To run the new test cases too, add a runner
 afterwards ([Add a runner](Add-a-runner)).
 
@@ -17,8 +17,8 @@ The example values used on this page:
 | --- | --- |
 | Executable | `/usr/lib/alyvix/server/alyvix-server` (fixed by the units) |
 | Configuration, state, logs | `/etc/alyvix`, `/var/lib/alyvix`, `/var/log/alyvix` (fixed) |
-| Folder of the Alyvix 4 test cases | `/srv/alyvix/testcases` |
-| Python of Alyvix 4 | a virtual environment in `/opt/alyvix4` |
+| Folder of the Alyvix 3 test cases | `/srv/alyvix/testcases` |
+| Python of Alyvix 3 | a virtual environment in `/opt/alyvix3` |
 | Database role and database | `alyvix`, `alyvix_server` |
 | Tenant | `demo` |
 | Agent account | `alyvix01` |
@@ -27,7 +27,7 @@ The example values used on this page:
 flowchart TD
     s1["1. Packages of the distribution"]
     s2["2. PostgreSQL with TLS"]
-    s3["3. Python with Alyvix 4"]
+    s3["3. Python with Alyvix 3"]
     s4["4. xrdp and a desktop"]
     s5["5. Files, users and units"]
     s6["6. config.json"]
@@ -36,7 +36,7 @@ flowchart TD
     s9["9. Administrator token"]
     s10["10. First agent account"]
     s11["11. First test case"]
-    s1 -->|"programs installed"| s2 -->|"database ready"| s3 -->|"agents can run Alyvix 4"| s4
+    s1 -->|"programs installed"| s2 -->|"database ready"| s3 -->|"agents can run Alyvix 3"| s4
     s4 -->|"desktops can open"| s5 -->|"executable and units in place"| s6 -->|"settings written"| s7
     s7 -->|"server id exists"| s8 -->|"seats available"| s9 -->|"API usable"| s10 -->|"desktop open"| s11
 ```
@@ -149,24 +149,24 @@ Any desktop environment works if it starts the XDG autostart entries of the user
 
 More in [Database](Database).
 
-## 3. Python with Alyvix 4
+## 3. Python with Alyvix 3
 
 The agents run this Python, so only root may change it. The server checks this at every start
 and writes an error when another user can write the folder.
 
 ```bash
-python3 -m venv /opt/alyvix4
-/opt/alyvix4/bin/python -m pip install gevent flask requests cryptography opencv-python numpy playwright
+python3 -m venv /opt/alyvix3
+/opt/alyvix3/bin/python -m pip install gevent flask requests cryptography opencv-python numpy playwright
 ```
 
-Install Alyvix 4 into `/opt/alyvix4` as its guide says:
+Install Alyvix 3 into `/opt/alyvix3` as its guide says:
 [Get started with Alyvix](https://alyvix.com/learn/getting_started.html). For the web steps of
-Alyvix 4, install the Chromium of Playwright in a folder that every agent account reads, and give
+Alyvix 3, install the Chromium of Playwright in a folder that every agent account reads, and give
 the agents its path:
 
 ```bash
-PLAYWRIGHT_BROWSERS_PATH=/opt/alyvix4/ms-playwright /opt/alyvix4/bin/python -m playwright install --with-deps chromium
-echo 'PLAYWRIGHT_BROWSERS_PATH=/opt/alyvix4/ms-playwright' >> /etc/environment
+PLAYWRIGHT_BROWSERS_PATH=/opt/alyvix3/ms-playwright /opt/alyvix3/bin/python -m playwright install --with-deps chromium
+echo 'PLAYWRIGHT_BROWSERS_PATH=/opt/alyvix3/ms-playwright' >> /etc/environment
 ```
 
 ## 4. xrdp and a desktop
@@ -228,7 +228,7 @@ alyvix-server --setup
 
 It asks one value after the other. Enter takes the answer in brackets: the value already in the
 file, else one found on this machine, else the default of the server. For this guide answer
-`/opt/alyvix4/bin` for the Python, `/srv/alyvix/testcases` for the test cases, `alyvix` for the
+`/opt/alyvix3/bin` for the Python, `/srv/alyvix/testcases` for the test cases, `alyvix` for the
 role, the password of step 2 (it does not show while you type it), and
 `/etc/alyvix/db-tls/root.crt` for the certificate authority. At the end it shows the changes and
 writes them when you confirm. The orchestrator encrypts the password at its first start and
@@ -239,7 +239,7 @@ In a script, give the same values on the command line instead (see
 other users while the command runs):
 
 ```bash
-alyvix-server --configure system.python_home=/opt/alyvix4/bin system.test_case_path=/srv/alyvix/testcases \
+alyvix-server --configure system.python_home=/opt/alyvix3/bin system.test_case_path=/srv/alyvix/testcases \
     server.database.username=alyvix server.database.ssl_root_cert=/etc/alyvix/db-tls/root.crt \
     "server.database.password=<password of the role alyvix>"
 ```
@@ -250,7 +250,7 @@ Or write the file by hand, as root, with mode `0600`:
 {
   "system": {
     "test_case_path": "/srv/alyvix/testcases",
-    "python_home": "/opt/alyvix4/bin"
+    "python_home": "/opt/alyvix3/bin"
   },
   "server": {
     "port": 443,
@@ -340,7 +340,7 @@ How the desktop is kept open is in [Desktop sessions and agents](Desktop-session
 
 ## 11. First test case
 
-1. Copy a test case made with Alyvix 4 into the folder of the tenant, which the orchestrator has
+1. Copy a test case made with Alyvix 3 into the folder of the tenant, which the orchestrator has
    created and given to the agent accounts of the tenant:
 
    ```bash
